@@ -1,0 +1,1964 @@
+#!/usr/bin/env bash
+# pw-chrome: attach and drive Chrome/Edge profiles via playwright-cli + Playwright Extension.
+#
+#   pw-chrome profiles  [--browser CH] [--user-data-dir DIR] [--shared-session] [--json]
+#   pw-chrome init      [--browser CH] [--user-data-dir DIR] [--all]
+#   pw-chrome config    [--browser CH] [--user-data-dir DIR]
+#   pw-chrome attach    <profile> [options]
+#   pw-chrome run       <profile> [options] [--] <playwright-cli subcommand...>
+#   pw-chrome endpoint  <profile> [options] [--json]
+#   pw-chrome detach    [<profile>] [--browser CH] [--user-data-dir DIR] [--session NAME] [--shared-session] [--close-tabs] [--no-close-popups]
+#   pw-chrome cleanup   [--conversation ID] [--all] [--close-tabs | --keep-tabs]
+#   pw-chrome stop-hook [--runtime auto|antigravity|claude|codex|generic] (releases conversation sessions on turn end)
+#
+# <profile>: Chrome profile display name (e.g. Work, Person 1), directory name (e.g. Profile 1, Default),
+#            configured alias, or @default.
+# Options:   --browser CH, --user-data-dir DIR, --session/-s NAME, --shared-session, --color COLOR,
+#            --foreground, --background, --keep-open, --handoff, --close-on-stop, --allow-personal/--allow-protected,
+#            --allow-beforeunload, --suppress-beforeunload, --close-popups, --no-close-popups,
+#            --interactive, --no-tab-group, --idle-timeout MS (0 disables)
+# Config:    ${PW_CHROME_CONFIG_FILE:-~/.config/playwright-chrome/config.json} (profile-managed)
+#            ${PW_CHROME_LOCAL_CONFIG_FILE:-~/.config/playwright-chrome/config.local.json} (per-machine override)
+# Tokens:    ${PW_CHROME_TOKENS_FILE:-~/.config/playwright-chrome/tokens.env} (chmod 600, per-machine)
+# State:     ${PW_CHROME_STATE_DIR:-~/.local/state/pw-chrome} (conversation session registry)
+
+set -euo pipefail
+
+PW_CHROME_DEFAULT_EXT_ID="mmlmfjhmonkocbjadbfplnigmagldckm"
+PW_CHROME_DEFAULT_IDLE_TIMEOUT_MS="3600000"
+PW_CHROME_BIN="${PW_CHROME_BIN:-playwright-cli}"
+PW_CHROME_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/playwright-chrome"
+PW_CHROME_CONFIG_FILE="${PW_CHROME_CONFIG_FILE:-${PW_CHROME_CONFIG_DIR}/config.json}"
+PW_CHROME_LOCAL_CONFIG_FILE="${PW_CHROME_LOCAL_CONFIG_FILE:-${PW_CHROME_CONFIG_DIR}/config.local.json}"
+PW_CHROME_TOKENS_FILE="${PW_CHROME_TOKENS_FILE:-${PW_CHROME_CONFIG_DIR}/tokens.env}"
+PW_CHROME_STATE_DIR="${PW_CHROME_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pw-chrome}"
+_PW_CHROME_ACTIVE_LOCK_DIR=""
+
+EFFECTIVE_CONFIG_JSON=""
+_ENV_CHROME_USER_DATA_DIR="${CHROME_USER_DATA_DIR:-}"
+CHROME_BROWSER="chrome"
+CHROME_USER_DATA_DIR=""
+CUSTOM_USER_DATA_DIR=0
+CHROME_EXT_ID="$PW_CHROME_DEFAULT_EXT_ID"
+CHROME_BACKGROUND=1
+CHROME_DEFAULT_PROFILE=""
+CHROME_DEFAULT_COLOR=""
+CHROME_SESSION_SCOPE="auto"
+CHROME_SUPPRESS_BEFOREUNLOAD=1
+CHROME_CLOSE_POPUPS=1
+CHROME_IDLE_TIMEOUT_MS="$PW_CHROME_DEFAULT_IDLE_TIMEOUT_MS"
+
+die() {
+  echo "pw-chrome: $*" >&2
+  exit 1
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+require_playwright_cli() {
+  if ! command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
+    die "missing required command: $PW_CHROME_BIN (install with: npm install -g @playwright/cli@latest && playwright-cli install --skills=agents --global)"
+  fi
+}
+
+lower() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+trim() {
+  local s=$1
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+expand_tilde() {
+  local p=$1
+  # shellcheck disable=SC2088
+  case "$p" in
+    '~') printf '%s' "$HOME" ;;
+    '~/'*) printf '%s/%s' "$HOME" "${p#~/}" ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+
+parse_bool() {
+  case "$(lower "$1")" in
+    1|true|yes|on) printf '1' ;;
+    0|false|no|off) printf '0' ;;
+    *) die "invalid boolean value: $1" ;;
+  esac
+}
+
+parse_nonneg_int() {
+  local val=$1
+  case "$val" in
+    ''|*[!0-9]*) die "invalid non-negative integer value: $val" ;;
+  esac
+  printf '%s' "$val"
+}
+
+ensure_runtime_path() {
+  local d
+  for d in "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
+    if [[ -d "$d" && ":${PATH:-}:" != *":$d:"* ]]; then
+      PATH="${PATH:+${PATH}:}$d"
+    fi
+  done
+  export PATH
+}
+
+usage() {
+  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+default_user_data_dir_for_browser() {
+  local browser=$1
+  local os
+  os=$(uname -s)
+  if [[ "$os" == "Darwin" ]]; then
+    case "$browser" in
+      chrome) printf '%s/Library/Application Support/Google/Chrome' "$HOME" ;;
+      chrome-beta) printf '%s/Library/Application Support/Google/Chrome Beta' "$HOME" ;;
+      chrome-dev) printf '%s/Library/Application Support/Google/Chrome Dev' "$HOME" ;;
+      chrome-canary) printf '%s/Library/Application Support/Google/Chrome Canary' "$HOME" ;;
+      msedge) printf '%s/Library/Application Support/Microsoft Edge' "$HOME" ;;
+      msedge-beta) printf '%s/Library/Application Support/Microsoft Edge Beta' "$HOME" ;;
+      msedge-dev) printf '%s/Library/Application Support/Microsoft Edge Dev' "$HOME" ;;
+      msedge-canary) printf '%s/Library/Application Support/Microsoft Edge Canary' "$HOME" ;;
+      *) return 1 ;;
+    esac
+  else
+    if [[ -n "$_ENV_CHROME_USER_DATA_DIR" ]]; then
+      printf '%s' "$_ENV_CHROME_USER_DATA_DIR"
+      return 0
+    fi
+    local cfg_home="${CHROME_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}}"
+    case "$browser" in
+      chrome) printf '%s/google-chrome' "$cfg_home" ;;
+      chrome-beta) printf '%s/google-chrome-beta' "$cfg_home" ;;
+      chrome-dev) printf '%s/google-chrome-unstable' "$cfg_home" ;;
+      chrome-canary) printf '%s/google-chrome-canary' "$cfg_home" ;;
+      msedge) printf '%s/microsoft-edge' "$cfg_home" ;;
+      msedge-beta) printf '%s/microsoft-edge-beta' "$cfg_home" ;;
+      msedge-dev) printf '%s/microsoft-edge-dev' "$cfg_home" ;;
+      msedge-canary) printf '%s/microsoft-edge-canary' "$cfg_home" ;;
+      *) return 1 ;;
+    esac
+  fi
+}
+
+validate_json_object_file() {
+  local path=$1
+  jq -e 'type == "object"' "$path" >/dev/null 2>&1 \
+    || die "invalid JSON object in config file: $path"
+}
+
+# Load merged config from defaults -> config.json -> config.local.json -> env -> CLI overrides.
+# Merges config files and extracts all scalar fields in a single jq invocation.
+load_config() {
+  local cli_browser=${1:-}
+  local cli_user_data_dir=${2:-}
+
+  local -a cfg_files=()
+  [[ -f "$PW_CHROME_CONFIG_FILE" ]] && cfg_files+=("$PW_CHROME_CONFIG_FILE")
+  [[ -f "$PW_CHROME_LOCAL_CONFIG_FILE" ]] && cfg_files+=("$PW_CHROME_LOCAL_CONFIG_FILE")
+
+  local has_prot_env="0" prot_csv=""
+  if [[ "${PW_CHROME_PROTECTED_PROFILES+x}" == "x" ]]; then
+    has_prot_env="1"
+    prot_csv=$PW_CHROME_PROTECTED_PROFILES
+  fi
+
+  local jq_out
+  if ! jq_out=$(jq -rn \
+    --arg ext "$PW_CHROME_DEFAULT_EXT_ID" \
+    --argjson idle "$PW_CHROME_DEFAULT_IDLE_TIMEOUT_MS" \
+    --arg has_prot "$has_prot_env" \
+    --arg prot_csv "$prot_csv" \
+    '
+    {
+      browser: "chrome",
+      user_data_dir: "",
+      extension_id: $ext,
+      background: true,
+      default_profile: "",
+      default_color: "",
+      session_scope: "auto",
+      suppress_beforeunload: true,
+      close_popups: true,
+      idle_timeout_ms: $idle,
+      protected_profiles: [],
+      aliases: {},
+      session_colors: {}
+    } as $base
+    | reduce inputs as $cfg ($base;
+        if ($cfg | type) != "object" then error("config file must contain a JSON object") else . * $cfg end
+      )
+    | if $has_prot == "1" then
+        .protected_profiles = ($prot_csv | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))
+      else . end
+    | (tojson),
+      (.browser // "chrome"),
+      (.user_data_dir // ""),
+      (.extension_id // ""),
+      (if .background == false then "0" else "1" end),
+      (.default_profile // ""),
+      (.default_color // ""),
+      (.session_scope // "auto"),
+      (if .suppress_beforeunload == false then "0" else "1" end),
+      (if .close_popups == false then "0" else "1" end),
+      (if .idle_timeout_ms == null then ($idle | tostring) else (.idle_timeout_ms | tostring) end)
+    ' ${cfg_files[@]+"${cfg_files[@]}"} </dev/null 2>/dev/null); then
+    local f
+    for f in ${cfg_files[@]+"${cfg_files[@]}"}; do
+      validate_json_object_file "$f"
+    done
+    die "failed to load pw-chrome configuration"
+  fi
+
+  local cfg_browser cfg_user_data_dir cfg_ext_id cfg_bg cfg_default_profile cfg_default_color cfg_scope cfg_suppress_bu cfg_close_popups cfg_idle_ms
+  {
+    IFS= read -r EFFECTIVE_CONFIG_JSON
+    IFS= read -r cfg_browser
+    IFS= read -r cfg_user_data_dir
+    IFS= read -r cfg_ext_id
+    IFS= read -r cfg_bg
+    IFS= read -r cfg_default_profile
+    IFS= read -r cfg_default_color
+    IFS= read -r cfg_scope
+    IFS= read -r cfg_suppress_bu
+    IFS= read -r cfg_close_popups
+    IFS= read -r cfg_idle_ms
+  } <<<"$jq_out"
+
+  CHROME_BROWSER="${cli_browser:-${PW_CHROME_BROWSER:-$cfg_browser}}"
+  CHROME_EXT_ID="${PW_CHROME_EXT_ID:-${cfg_ext_id:-$PW_CHROME_DEFAULT_EXT_ID}}"
+  CHROME_DEFAULT_PROFILE="${PW_CHROME_DEFAULT_PROFILE:-$cfg_default_profile}"
+  CHROME_DEFAULT_COLOR="${PW_CHROME_DEFAULT_COLOR:-$cfg_default_color}"
+  CHROME_SESSION_SCOPE=$(lower "${PW_CHROME_SESSION_SCOPE:-$cfg_scope}")
+  case "$CHROME_SESSION_SCOPE" in
+    auto|conversation|profile) ;;
+    *) die "invalid session_scope '$CHROME_SESSION_SCOPE' (expected: auto, conversation, profile)" ;;
+  esac
+
+  if [[ -n "${PW_CHROME_BACKGROUND:-}" ]]; then
+    CHROME_BACKGROUND=$(parse_bool "$PW_CHROME_BACKGROUND")
+  else
+    CHROME_BACKGROUND=$cfg_bg
+  fi
+
+  if [[ -n "${PW_CHROME_SUPPRESS_BEFOREUNLOAD:-}" ]]; then
+    CHROME_SUPPRESS_BEFOREUNLOAD=$(parse_bool "$PW_CHROME_SUPPRESS_BEFOREUNLOAD")
+  else
+    CHROME_SUPPRESS_BEFOREUNLOAD=$cfg_suppress_bu
+  fi
+
+  if [[ -n "${PW_CHROME_CLOSE_POPUPS:-}" ]]; then
+    CHROME_CLOSE_POPUPS=$(parse_bool "$PW_CHROME_CLOSE_POPUPS")
+  else
+    CHROME_CLOSE_POPUPS=$cfg_close_popups
+  fi
+
+  if [[ -n "${PW_CHROME_IDLE_TIMEOUT:-}" ]]; then
+    CHROME_IDLE_TIMEOUT_MS=$(parse_nonneg_int "$PW_CHROME_IDLE_TIMEOUT")
+  else
+    CHROME_IDLE_TIMEOUT_MS=$(parse_nonneg_int "$cfg_idle_ms")
+  fi
+
+  local explicit_ud="${cli_user_data_dir:-${PW_CHROME_USER_DATA_DIR:-$cfg_user_data_dir}}"
+  if [[ -n "$explicit_ud" ]]; then
+    CHROME_USER_DATA_DIR=$(expand_tilde "$explicit_ud")
+    CUSTOM_USER_DATA_DIR=1
+  else
+    CUSTOM_USER_DATA_DIR=0
+    CHROME_USER_DATA_DIR=$(default_user_data_dir_for_browser "$CHROME_BROWSER") \
+      || die "unsupported browser channel '$CHROME_BROWSER'; set user_data_dir in $PW_CHROME_LOCAL_CONFIG_FILE or pass --user-data-dir"
+  fi
+}
+
+local_state_path() {
+  printf '%s/Local State' "$CHROME_USER_DATA_DIR"
+}
+
+extension_installed_in_dir() {
+  local dir=$1
+  local profile_path="${CHROME_USER_DATA_DIR}/${dir}"
+  if [[ -d "${profile_path}/Extensions/${CHROME_EXT_ID}" ]]; then
+    return 0
+  fi
+  local pref pref_path
+  for pref in Preferences "Secure Preferences"; do
+    pref_path="${profile_path}/${pref}"
+    # Fast literal pre-check avoids invoking jq on multi-MB Chrome preference files without the extension.
+    if [[ -f "$pref_path" ]] && grep -Fq "\"${CHROME_EXT_ID}\"" "$pref_path" 2>/dev/null; then
+      if jq -e --arg id "$CHROME_EXT_ID" '(.extensions.settings[$id] | type == "object" and (keys | length) > 0)' "$pref_path" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+is_protected_profile() {
+  local dir=$1 name=$2 alias_name=${3:-}
+  local dir_l name_l alias_l
+  dir_l=$(lower "$dir")
+  name_l=$(lower "$name")
+  alias_l=$(lower "$alias_name")
+  jq -e --arg d "$dir_l" --arg n "$name_l" --arg a "$alias_l" '
+    (.protected_profiles // [])
+    | any((. | ascii_downcase) as $p | $p == $d or $p == $n or ($a != "" and $p == $a))
+  ' <<<"$EFFECTIVE_CONFIG_JSON" >/dev/null 2>&1
+}
+
+conversation_raw_id() {
+  printf '%s' "${ANTIGRAVITY_CONVERSATION_ID:-${CODEX_THREAD_ID:-${CLAUDE_SESSION_ID:-}}}"
+}
+
+conversation_scope_id() {
+  local raw
+  raw=$(conversation_raw_id)
+  [[ -n "$raw" ]] || return 0
+  printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9' | cut -c1-6
+}
+
+sanitize_state_key() {
+  local clean
+  clean=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9._-]+/_/g; s/^_+//; s/_+$//')
+  [[ -n "$clean" ]] || clean="unknown"
+  printf '%s' "$clean"
+}
+
+state_conversation_dir() {
+  local conv_id=$1
+  printf '%s/conversations/%s' "$PW_CHROME_STATE_DIR" "$(sanitize_state_key "$conv_id")"
+}
+
+state_record_path() {
+  local conv_id=$1 session=$2 rec_cwd=$3
+  local conv_dir sess_key cwd_crc
+  conv_dir=$(state_conversation_dir "$conv_id")
+  sess_key=$(sanitize_state_key "$session")
+  cwd_crc=$(printf '%s' "$rec_cwd" | cksum | awk '{print $1}')
+  printf '%s/%s__%s.json' "$conv_dir" "$sess_key" "$cwd_crc"
+}
+
+warm_marker_path() {
+  local session=$1 rec_cwd=${2:-$PWD}
+  local sess_key cwd_crc
+  sess_key=$(sanitize_state_key "$session")
+  cwd_crc=$(printf '%s' "$rec_cwd" | cksum | awk '{print $1}')
+  printf '%s/sessions/%s__%s.open' "$PW_CHROME_STATE_DIR" "$sess_key" "$cwd_crc"
+}
+
+mark_session_warm() {
+  local session=$1 rec_cwd=${2:-$PWD}
+  local marker
+  marker=$(warm_marker_path "$session" "$rec_cwd")
+  mkdir -p "${PW_CHROME_STATE_DIR}/sessions" 2>/dev/null || return 0
+  chmod 700 "$PW_CHROME_STATE_DIR" "${PW_CHROME_STATE_DIR}/sessions" 2>/dev/null || true
+  : > "$marker" 2>/dev/null || true
+}
+
+clear_session_warm() {
+  local session=$1 rec_cwd=${2:-$PWD}
+  local marker
+  marker=$(warm_marker_path "$session" "$rec_cwd")
+  rm -f "$marker" 2>/dev/null || true
+}
+
+deliverable_marker_path() {
+  local conv_id=$1 session=$2 rec_cwd=$3
+  local conv_key sess_key cwd_crc
+  conv_key=$(sanitize_state_key "$conv_id")
+  sess_key=$(sanitize_state_key "$session")
+  cwd_crc=$(printf '%s' "$rec_cwd" | cksum | awk '{print $1}')
+  printf '%s/deliverables/%s__%s__%s' "$PW_CHROME_STATE_DIR" "$conv_key" "$sess_key" "$cwd_crc"
+}
+
+mark_session_deliverable() {
+  local conv_id=$1 session=$2 rec_cwd=$3
+  [[ -n "$conv_id" && -n "$session" && -n "$rec_cwd" ]] || return 0
+  local marker
+  marker=$(deliverable_marker_path "$conv_id" "$session" "$rec_cwd")
+  mkdir -p "${PW_CHROME_STATE_DIR}/deliverables" 2>/dev/null || return 0
+  chmod 700 "$PW_CHROME_STATE_DIR" "${PW_CHROME_STATE_DIR}/deliverables" 2>/dev/null || true
+  : > "$marker" 2>/dev/null || true
+}
+
+clear_session_deliverable() {
+  local conv_id=$1 session=$2 rec_cwd=$3
+  [[ -n "$conv_id" && -n "$session" && -n "$rec_cwd" ]] || return 0
+  local marker
+  marker=$(deliverable_marker_path "$conv_id" "$session" "$rec_cwd")
+  rm -f "$marker" 2>/dev/null || true
+}
+
+# Track sessions started inside an agent conversation so turn-end hooks can clean them up.
+# retention_mode:
+#   "deliverable" (or "1") -> keep tabs open across turns until explicitly closed
+#   "handoff"              -> keep tabs open for THIS turn only (user login/2FA/approval);
+#                             subsequent turns revert to temporary auto-close unless re-marked
+#   "temp" (or "0")        -> close tabs on turn end (and clear any prior deliverable mark)
+#   ""                     -> preserve existing turn state / sticky deliverable mark (default "temp")
+record_conversation_session() {
+  local session=$1 dir=$2 name=$3 retention_mode=${4:-}
+  local conv_id
+  conv_id=$(conversation_raw_id)
+  [[ -n "$conv_id" ]] || return 0
+
+  local rec_cwd=$PWD
+  local conv_dir rec_path deliv_marker
+  conv_dir=$(state_conversation_dir "$conv_id")
+  rec_path=$(state_record_path "$conv_id" "$session" "$rec_cwd")
+  # Hot-path: skip rewriting JSON when already recorded and retention flag did not change.
+  if [[ -z "$retention_mode" && -f "$rec_path" ]]; then
+    return 0
+  fi
+
+  mkdir -p "$conv_dir"
+  chmod 700 "$PW_CHROME_STATE_DIR" "$PW_CHROME_STATE_DIR/conversations" "$conv_dir" 2>/dev/null || true
+
+  local retention="temp" keep_open_json="false"
+  case "$retention_mode" in
+    1|deliverable)
+      retention="deliverable"
+      keep_open_json="true"
+      mark_session_deliverable "$conv_id" "$session" "$rec_cwd"
+      ;;
+    handoff)
+      retention="handoff"
+      keep_open_json="true"
+      clear_session_deliverable "$conv_id" "$session" "$rec_cwd"
+      ;;
+    0|temp)
+      retention="temp"
+      keep_open_json="false"
+      clear_session_deliverable "$conv_id" "$session" "$rec_cwd"
+      ;;
+    "")
+      if [[ -f "$rec_path" ]]; then
+        retention=$(jq -r '.retention // (if .keep_open == true then "deliverable" else "temp" end)' "$rec_path" 2>/dev/null || echo "temp")
+      else
+        deliv_marker=$(deliverable_marker_path "$conv_id" "$session" "$rec_cwd")
+        if [[ -f "$deliv_marker" ]]; then
+          retention="deliverable"
+        fi
+      fi
+      if [[ "$retention" == "deliverable" || "$retention" == "handoff" ]]; then
+        keep_open_json="true"
+      else
+        retention="temp"
+        keep_open_json="false"
+      fi
+      ;;
+  esac
+
+  local now created_at tmp_path
+  now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  created_at=$now
+  if [[ -f "$rec_path" ]]; then
+    local existing_created
+    existing_created=$(jq -r '.created_at // empty' "$rec_path" 2>/dev/null || true)
+    [[ -n "$existing_created" ]] && created_at=$existing_created
+  fi
+
+  tmp_path=$(mktemp "${rec_path}.tmp.XXXXXX")
+  jq -nc \
+    --arg conv "$conv_id" \
+    --arg session "$session" \
+    --arg dir "$dir" \
+    --arg name "$name" \
+    --arg cwd "$rec_cwd" \
+    --argjson keep_open "$keep_open_json" \
+    --arg retention "$retention" \
+    --arg created_at "$created_at" \
+    --arg updated_at "$now" \
+    '{
+      conversation_id: $conv,
+      session: $session,
+      profile_dir: $dir,
+      profile_name: $name,
+      cwd: $cwd,
+      keep_open: $keep_open,
+      retention: $retention,
+      created_at: $created_at,
+      updated_at: $updated_at
+    }' > "$tmp_path"
+  mv -f "$tmp_path" "$rec_path"
+}
+
+release_attach_lock() {
+  if [[ -n "${_PW_CHROME_ACTIVE_LOCK_DIR:-}" ]]; then
+    rm -rf "$_PW_CHROME_ACTIVE_LOCK_DIR" 2>/dev/null || true
+    _PW_CHROME_ACTIVE_LOCK_DIR=""
+  fi
+}
+
+# Serialize cold-start attach per (session, cwd) so parallel run_command calls
+# targeting the same new session do not race and spawn duplicate Tab Groups.
+acquire_attach_lock() {
+  local session=$1 rec_cwd=$2
+  local locks_root="${PW_CHROME_STATE_DIR}/locks"
+  mkdir -p "$locks_root" 2>/dev/null || return 0
+  chmod 700 "$PW_CHROME_STATE_DIR" "$locks_root" 2>/dev/null || true
+
+  local sess_key cwd_crc lock_dir
+  sess_key=$(sanitize_state_key "$session")
+  cwd_crc=$(printf '%s' "$rec_cwd" | cksum | awk '{print $1}')
+  lock_dir="${locks_root}/${sess_key}__${cwd_crc}.lock"
+
+  local attempts=0 owner_pid=""
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    if [[ -f "${lock_dir}/pid" ]]; then
+      owner_pid=$(cat "${lock_dir}/pid" 2>/dev/null || true)
+      if [[ -n "$owner_pid" ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
+        rm -rf "$lock_dir" 2>/dev/null || true
+        continue
+      fi
+    fi
+    attempts=$((attempts + 1))
+    if [[ "$attempts" -ge 75 ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+
+  _PW_CHROME_ACTIVE_LOCK_DIR=$lock_dir
+  printf '%s\n' "$$" > "${lock_dir}/pid" 2>/dev/null || true
+  trap 'release_attach_lock' EXIT INT TERM
+}
+
+remove_conversation_session() {
+  local session=$1 rec_cwd=${2:-$PWD} conv_id=${3:-} clear_deliverable=${4:-0}
+  [[ -n "$conv_id" ]] || conv_id=$(conversation_raw_id)
+  [[ -n "$conv_id" ]] || return 0
+
+  local conv_dir rec_path
+  conv_dir=$(state_conversation_dir "$conv_id")
+  rec_path=$(state_record_path "$conv_id" "$session" "$rec_cwd")
+  rm -f "$rec_path"
+  rmdir "$conv_dir" 2>/dev/null || true
+  if [[ "$clear_deliverable" == "1" ]]; then
+    clear_session_deliverable "$conv_id" "$session" "$rec_cwd"
+  fi
+}
+
+default_session_name() {
+  local dir=$1 name=$2 scope=${3:-$CHROME_SESSION_SCOPE}
+  local raw
+  raw=$(lower "${name:-$dir}")
+  raw=$(printf '%s' "$raw" | LC_ALL=C sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')
+  [[ -n "$raw" ]] || raw=$(lower "$dir" | LC_ALL=C tr ' ' '-')
+  if [[ "$scope" == "auto" || "$scope" == "conversation" ]]; then
+    local conv_id
+    conv_id=$(conversation_scope_id)
+    if [[ -n "$conv_id" ]]; then
+      raw="${raw}-${conv_id}"
+    fi
+  fi
+  printf '%s' "$raw"
+}
+
+# Build the PLAYWRIGHT_MCP_INIT_SCRIPT injected only into Playwright-controlled tabs.
+# - suppress_beforeunload=1: blocks native "Leave site?" beforeunload dialogs.
+# - close_popups=1: tracks window.open() and <a target="_blank"> handles so detach --close-tabs
+#   can close popups that Playwright Extension 0.6.0 claims into the Tab Group without attaching.
+ensure_init_script() {
+  local output_dir=$1 suppress_bu=$2 track_popups=$3
+  local filename=""
+  if [[ "$suppress_bu" == "1" && "$track_popups" == "1" ]]; then
+    filename="init-session.js"
+  elif [[ "$suppress_bu" == "1" ]]; then
+    filename="suppress-beforeunload.js"
+  elif [[ "$track_popups" == "1" ]]; then
+    filename="track-popups.js"
+  else
+    return 0
+  fi
+
+  local script_path="${output_dir}/${filename}"
+  local tmp_path
+  tmp_path=$(mktemp "${script_path}.tmp.XXXXXX")
+  {
+    printf '%s\n' '(() => {'
+    printf '%s\n' '  const origAdd = EventTarget.prototype.addEventListener;'
+    if [[ "$suppress_bu" == "1" ]]; then
+      cat <<'EOF'
+  try {
+    EventTarget.prototype.addEventListener = function(type, listener, options) {
+      if (typeof type === 'string' && type.toLowerCase() === 'beforeunload') {
+        return;
+      }
+      return origAdd.call(this, type, listener, options);
+    };
+    origAdd.call(window, 'beforeunload', (event) => {
+      try {
+        Object.defineProperty(event, 'returnValue', {
+          configurable: true,
+          get() { return ''; },
+          set() {},
+        });
+      } catch {}
+      try {
+        event.preventDefault = () => {};
+      } catch {}
+      event.stopImmediatePropagation();
+    }, { capture: true });
+  } catch {}
+  try {
+    Object.defineProperty(window, 'onbeforeunload', {
+      configurable: true,
+      enumerable: true,
+      get() { return null; },
+      set() {},
+    });
+  } catch {}
+EOF
+    fi
+    if [[ "$track_popups" == "1" ]]; then
+      cat <<'EOF'
+  try {
+    const list = Array.isArray(window.__pwChromeOpenedWindows) ? window.__pwChromeOpenedWindows : [];
+    window.__pwChromeOpenedWindows = list;
+    const track = (win) => {
+      if (!win || win === window || win === window.top) return win;
+      for (let i = list.length - 1; i >= 0; i--) {
+        try {
+          if (!list[i] || list[i].closed) list.splice(i, 1);
+        } catch {}
+      }
+      if (!list.includes(win)) {
+        if (list.length >= 64) list.shift();
+        list.push(win);
+      }
+      return win;
+    };
+    const stripNoopener = (features) => {
+      if (typeof features !== 'string' || !features) return features;
+      return features
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => {
+          const k = s.split('=')[0].trim().toLowerCase();
+          return k && k !== 'noopener' && k !== 'noreferrer';
+        })
+        .join(',');
+    };
+    const origOpen = window.open;
+    if (typeof origOpen === 'function') {
+      window.open = function(url, target, features) {
+        const win = origOpen.call(this, url, target, stripNoopener(features));
+        return track(win);
+      };
+    }
+    origAdd.call(window, 'click', (event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      let el = null;
+      if (typeof event.composedPath === 'function') {
+        for (const node of event.composedPath()) {
+          if (node && node.nodeType === 1 && typeof node.matches === 'function' && node.matches('a[href]')) {
+            el = node;
+            break;
+          }
+        }
+      }
+      if (!el && event.target && typeof event.target.closest === 'function') {
+        el = event.target.closest('a[href]');
+      }
+      if (!el || el.hasAttribute('download')) return;
+      const target = (el.getAttribute('target') || '').trim().toLowerCase();
+      if (target !== '_blank') return;
+      const href = el.href;
+      if (!href || !/^https?:/i.test(href)) return;
+      const win = window.open(href, '_blank');
+      if (win) event.preventDefault();
+    }, false);
+  } catch {}
+EOF
+    fi
+    printf '%s\n' '})();'
+  } > "$tmp_path"
+
+  if [[ -f "$script_path" ]] && cmp -s "$tmp_path" "$script_path"; then
+    rm -f "$tmp_path"
+  else
+    mv -f "$tmp_path" "$script_path"
+  fi
+  printf '%s' "$script_path"
+}
+
+close_session_popups() {
+  local session=$1
+  local js_code
+  js_code='async (page) => {
+    const pages = page.context().pages();
+    let closed = 0;
+    for (const p of pages) {
+      for (const frame of p.frames()) {
+        try {
+          const n = await Promise.race([
+            frame.evaluate(() => {
+              const list = Array.isArray(window.__pwChromeOpenedWindows) ? window.__pwChromeOpenedWindows : [];
+              let count = 0;
+              for (const w of list) {
+                try {
+                  if (w && !w.closed) {
+                    w.close();
+                    count++;
+                  }
+                } catch {}
+              }
+              window.__pwChromeOpenedWindows = [];
+              return count;
+            }),
+            new Promise((resolve) => setTimeout(() => resolve(0), 1500)),
+          ]);
+          closed += Number(n) || 0;
+        } catch {}
+      }
+    }
+    if (closed > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    return closed;
+  }'
+  "$PW_CHROME_BIN" -s="$session" run-code "$js_code" >/dev/null 2>&1 || true
+}
+
+default_session_color() {
+  local dir=$1 name=$2 alias_name=${3:-}
+  local dir_l name_l alias_l configured
+  dir_l=$(lower "$dir")
+  name_l=$(lower "$name")
+  alias_l=$(lower "$alias_name")
+
+  configured=$(jq -r --arg a "$alias_l" --arg n "$name_l" --arg d "$dir_l" '
+    (.session_colors // {}) as $colors
+    | ($colors | to_entries | map({k: (.key | ascii_downcase), v: .value})) as $entries
+    | (if $a != "" then ($entries | map(select(.k == $a)) | .[0].v) else null end)
+      // ($entries | map(select(.k == $n)) | .[0].v)
+      // ($entries | map(select(.k == $d)) | .[0].v)
+      // empty
+  ' <<<"$EFFECTIVE_CONFIG_JSON")
+
+  if [[ -n "$configured" ]]; then
+    printf '%s' "$configured"
+    return 0
+  fi
+
+  if is_protected_profile "$dir" "$name" "$alias_name"; then
+    printf 'red'
+    return 0
+  fi
+
+  if [[ -n "$CHROME_DEFAULT_COLOR" ]]; then
+    printf '%s' "$CHROME_DEFAULT_COLOR"
+    return 0
+  fi
+
+  local -a palette=(blue green orange purple cyan pink yellow)
+  local crc idx
+  crc=$(printf '%s' "$dir_l" | cksum | awk '{print $1}')
+  idx=$(( crc % ${#palette[@]} ))
+  printf '%s' "${palette[$idx]}"
+}
+
+check_tokens_file_perms() {
+  [[ -f "$PW_CHROME_TOKENS_FILE" ]] || return 0
+  local mode=""
+  if [[ "$(uname -s)" == "Darwin" && -x /usr/bin/stat ]]; then
+    mode=$(/usr/bin/stat -f '%Lp' "$PW_CHROME_TOKENS_FILE" 2>/dev/null || true)
+  else
+    mode=$(stat -c '%a' "$PW_CHROME_TOKENS_FILE" 2>/dev/null || true)
+  fi
+  if [[ -n "$mode" && "$mode" != "600" && "$mode" != "400" ]]; then
+    echo "pw-chrome: warning: $PW_CHROME_TOKENS_FILE has mode $mode; recommend 'chmod 600 $PW_CHROME_TOKENS_FILE'" >&2
+  fi
+}
+
+# Read token matching display name, directory name, or alias (case-insensitive) in one awk pass.
+# Never echoes tokens on errors.
+lookup_token() {
+  local dir=$1 name=$2 alias_name=${3:-}
+  [[ -f "$PW_CHROME_TOKENS_FILE" ]] || return 1
+
+  local found=""
+  found=$(awk -v d="$dir" -v n="$name" -v a="$alias_name" '
+    BEGIN { dl = tolower(d); nl = tolower(n); al = tolower(a) }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      idx = index(line, "=")
+      if (idx == 0) next
+      k = substr(line, 1, idx - 1)
+      v = substr(line, idx + 1)
+      sub(/^[[:space:]]+/, "", k); sub(/[[:space:]]+$/, "", k)
+      sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v)
+      lv = length(v)
+      if (lv >= 2) {
+        c1 = substr(v, 1, 1); c2 = substr(v, lv, 1)
+        if ((c1 == "\"" && c2 == "\"") || (c1 == "\047" && c2 == "\047")) {
+          v = substr(v, 2, lv - 2)
+        }
+      }
+      if (v == "") next
+      kl = tolower(k)
+      if (kl == nl || kl == dl || (al != "" && kl == al)) {
+        printf "%s", v
+        found = 1
+        exit 0
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$PW_CHROME_TOKENS_FILE") || return 1
+  printf '%s' "$found"
+}
+
+# List all non-empty lowercase token keys from tokens.env as a JSON array in one awk + jq pass.
+token_keys_json() {
+  if [[ ! -f "$PW_CHROME_TOKENS_FILE" ]]; then
+    printf '[]'
+    return 0
+  fi
+  awk '
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      idx = index(line, "=")
+      if (idx == 0) next
+      k = substr(line, 1, idx - 1)
+      v = substr(line, idx + 1)
+      sub(/^[[:space:]]+/, "", k); sub(/[[:space:]]+$/, "", k)
+      sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v)
+      lv = length(v)
+      if (lv >= 2) {
+        c1 = substr(v, 1, 1); c2 = substr(v, lv, 1)
+        if ((c1 == "\"" && c2 == "\"") || (c1 == "\047" && c2 == "\047")) {
+          v = substr(v, 2, lv - 2)
+        }
+      }
+      if (v != "") print tolower(k)
+    }
+  ' "$PW_CHROME_TOKENS_FILE" | jq -Rsc 'split("\n") | map(select(length > 0))'
+}
+
+# True when tokens.env already contains a key line (even blank) for dir or name.
+token_key_present() {
+  local dir=$1 name=$2
+  [[ -f "$PW_CHROME_TOKENS_FILE" ]] || return 1
+
+  awk -v d="$dir" -v n="$name" '
+    BEGIN { dl = tolower(d); nl = tolower(n) }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      idx = index(line, "=")
+      if (idx == 0) next
+      k = substr(line, 1, idx - 1)
+      sub(/^[[:space:]]+/, "", k); sub(/[[:space:]]+$/, "", k)
+      kl = tolower(k)
+      if (kl == nl || kl == dl) { found = 1; exit 0 }
+    }
+    END { if (!found) exit 1 }
+  ' "$PW_CHROME_TOKENS_FILE"
+}
+
+# Resolve @default from config default_profile or a unique ready non-protected profile.
+resolve_default_profile() {
+  if [[ -n "$CHROME_DEFAULT_PROFILE" ]]; then
+    resolve_profile "$CHROME_DEFAULT_PROFILE"
+    return 0
+  fi
+
+  local ls_file
+  ls_file=$(local_state_path)
+  [[ -f "$ls_file" ]] || die "Chrome Local State not found: $ls_file"
+
+  local -a ready_matches=() ext_matches=()
+  local dir name
+  while IFS=$'\t' read -r dir name; do
+    [[ -n "$dir" ]] || continue
+    if is_protected_profile "$dir" "$name" ""; then
+      continue
+    fi
+    if extension_installed_in_dir "$dir"; then
+      ext_matches+=("${dir}	${name}	")
+      if lookup_token "$dir" "$name" >/dev/null 2>&1; then
+        ready_matches+=("${dir}	${name}	")
+      fi
+    fi
+  done < <(jq -r '(.profile.info_cache // {}) | to_entries | sort_by(.key)[] | "\(.key)\t\(.value.name // .key)"' "$ls_file")
+
+  if [[ ${#ready_matches[@]} -eq 1 ]]; then
+    printf '%s\n' "${ready_matches[0]}"
+    return 0
+  fi
+  if [[ ${#ready_matches[@]} -eq 0 && ${#ext_matches[@]} -eq 1 ]]; then
+    printf '%s\n' "${ext_matches[0]}"
+    return 0
+  fi
+
+  die "cannot infer @default profile (found ${#ready_matches[@]} ready / ${#ext_matches[@]} extension-enabled non-protected profiles); set default_profile in config or pass a profile from 'pw-chrome profiles'"
+}
+
+# Resolve <profile> (alias, display name, dir name, or @default) -> prints "dir<TAB>name<TAB>alias".
+# Performs alias resolution and Local State matching in a single jq invocation.
+resolve_profile() {
+  local query=$1
+  if [[ "$query" == "@default" ]]; then
+    resolve_default_profile
+    return 0
+  fi
+
+  local ls_file
+  ls_file=$(local_state_path)
+  [[ -f "$ls_file" ]] || die "Chrome Local State not found: $ls_file"
+
+  local res kind v1 v2 v3
+  res=$(jq -r --arg q "$query" --argjson cfg "$EFFECTIVE_CONFIG_JSON" '
+    ($q | ascii_downcase) as $ql
+    | (($cfg.aliases // {}) | to_entries | map(select((.key | ascii_downcase) == $ql)) | .[0].value) as $aliased
+    | (if $aliased != null then $q else "" end) as $alias_name
+    | (($aliased // $q) | ascii_downcase) as $target_l
+    | (($aliased // $q)) as $target_raw
+    | ((.profile.info_cache // {}) | to_entries | sort_by(.key)) as $entries
+    | ($entries | map(select((.key | ascii_downcase) == $target_l))) as $dir_matches
+    | if ($dir_matches | length) > 0 then
+        "ok\t\($dir_matches[0].key)\t\($dir_matches[0].value.name // $dir_matches[0].key)\t\($alias_name)"
+      else
+        ($entries | map(select(((.value.name // "") | ascii_downcase) == $target_l))) as $name_matches
+        | if ($name_matches | length) == 1 then
+            "ok\t\($name_matches[0].key)\t\($name_matches[0].value.name // $name_matches[0].key)\t\($alias_name)"
+          elif ($name_matches | length) > 1 then
+            "ambiguous\t\($target_raw)\t\($name_matches | map(.key) | join(", "))\t"
+          else
+            "notfound\t\($target_raw)\t\t"
+          end
+      end
+  ' "$ls_file")
+
+  IFS=$'\t' read -r kind v1 v2 v3 <<<"$res"
+  case "$kind" in
+    ok)
+      printf '%s\t%s\t%s\n' "$v1" "$v2" "$v3"
+      return 0
+      ;;
+    ambiguous)
+      die "ambiguous Chrome profile name '$v1' matches: $v2 (pass the directory name instead)"
+      ;;
+    *)
+      die "Chrome profile not found: $v1 (run 'pw-chrome profiles' to list)"
+      ;;
+  esac
+}
+
+session_is_open() {
+  local session=$1
+  local list_json
+  list_json=$("$PW_CHROME_BIN" list --json 2>/dev/null) || return 1
+  jq -e --arg s "$session" '(.browsers // []) | any(.name == $s and .status == "open")' <<<"$list_json" >/dev/null 2>&1
+}
+
+format_table() {
+  awk -F'\t' '
+    {
+      rows[NR] = $0
+      if (NF > max_cols) max_cols = NF
+      for (i = 1; i <= NF; i++) {
+        if (length($i) > width[i]) width[i] = length($i)
+      }
+    }
+    END {
+      for (r = 1; r <= NR; r++) {
+        n = split(rows[r], fields, "\t")
+        for (i = 1; i <= n; i++) {
+          if (i < n) printf "%-*s  ", width[i], fields[i]
+          else printf "%s", fields[i]
+        }
+        printf "\n"
+      }
+    }
+  '
+}
+
+cmd_profiles() {
+  local cli_browser="" cli_user_data_dir="" json_out=0 shared_session=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --shared-session) shared_session=1; shift ;;
+      --json) json_out=1; shift ;;
+      *) die "unknown profiles option: $1" ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+  local scope=$CHROME_SESSION_SCOPE
+  [[ "$shared_session" == "1" ]] && scope="profile"
+
+  local ls_file
+  ls_file=$(local_state_path)
+  [[ -f "$ls_file" ]] || die "Chrome Local State not found: $ls_file"
+
+  local list_json='{"browsers":[]}'
+  if command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
+    list_json=$("$PW_CHROME_BIN" list --json 2>/dev/null || echo '{"browsers":[]}')
+  fi
+
+  local default_dir=""
+  if [[ -n "$CHROME_DEFAULT_PROFILE" ]]; then
+    local resolved_def
+    if resolved_def=$(resolve_profile "$CHROME_DEFAULT_PROFILE" 2>/dev/null); then
+      default_dir=${resolved_def%%	*}
+    fi
+  fi
+
+  local conv_suffix=""
+  if [[ "$scope" == "auto" || "$scope" == "conversation" ]]; then
+    conv_suffix=$(conversation_scope_id)
+  fi
+
+  local tok_keys_json
+  tok_keys_json=$(token_keys_json)
+
+  local ext_dirs_raw="" dir name
+  while IFS=$'\t' read -r dir name; do
+    [[ -n "$dir" ]] || continue
+    if extension_installed_in_dir "$dir"; then
+      ext_dirs_raw+="${dir}"$'\n'
+    fi
+  done < <(jq -r '(.profile.info_cache // {}) | to_entries | sort_by(.key)[] | "\(.key)\t\(.value.name // .key)"' "$ls_file")
+  local ext_dirs_json
+  ext_dirs_json=$(printf '%s' "$ext_dirs_raw" | jq -Rsc 'split("\n") | map(select(length > 0))')
+
+  if [[ "$json_out" == "1" ]]; then
+    local base_json
+    base_json=$(jq -c \
+      --argjson cfg "$EFFECTIVE_CONFIG_JSON" \
+      --argjson browsers "$list_json" \
+      --argjson ext_dirs "$ext_dirs_json" \
+      --argjson tok_keys "$tok_keys_json" \
+      --arg conv_suffix "$conv_suffix" \
+      --arg default_dir "$default_dir" \
+      --arg default_color "$CHROME_DEFAULT_COLOR" \
+      '
+      ($cfg.protected_profiles // [] | map(ascii_downcase)) as $prot
+      | ($cfg.session_colors // {} | to_entries | map({k: (.key | ascii_downcase), v: .value})) as $colors
+      | ($browsers.browsers // [] | map(select(.status == "open") | .name)) as $open_names
+      | (.profile.info_cache // {})
+      | to_entries
+      | sort_by(.key)
+      | map(
+          .key as $dir
+          | (.value.name // .key) as $name
+          | ($dir | ascii_downcase) as $dl
+          | ($name | ascii_downcase) as $nl
+          | (($ext_dirs | index($dir)) != null) as $ext_ok
+          | ((($tok_keys | index($nl)) != null) or (($tok_keys | index($dl)) != null)) as $tok_ok
+          | ((($prot | index($dl)) != null) or (($prot | index($nl)) != null)) as $is_prot
+          | (($name | ascii_downcase | gsub("[^a-z0-9_-]+"; "-") | sub("^-+"; "") | sub("-+$"; ""))
+              | if length > 0 then . else ($dl | gsub(" "; "-")) end
+              | if $conv_suffix != "" then "\(.)-\($conv_suffix)" else . end) as $sess
+          | (($colors | map(select(.k == $nl)) | .[0].v)
+              // ($colors | map(select(.k == $dl)) | .[0].v)
+              // (if $is_prot then "red" else null end)
+              // (if $default_color != "" then $default_color else "" end)) as $color
+          | {
+              dir: $dir,
+              name: $name,
+              extension_installed: $ext_ok,
+              token_set: $tok_ok,
+              protected: $is_prot,
+              session: $sess,
+              color: $color,
+              status: (if ($open_names | index($sess)) != null then "open" else "closed" end),
+              is_default: ($default_dir != "" and $dir == $default_dir)
+            }
+        )
+      ' "$ls_file")
+
+    # Fill fallback deterministic CRC palette color only for entries without explicit/protected/default color.
+    if jq -e 'any(.color == "")' <<<"$base_json" >/dev/null 2>&1; then
+      local color_map_raw="" missing_dir c
+      while IFS= read -r missing_dir; do
+        [[ -n "$missing_dir" ]] || continue
+        c=$(default_session_color "$missing_dir" "" "")
+        color_map_raw+="${missing_dir}	${c}"$'\n'
+      done < <(jq -r '.[] | select(.color == "") | .dir' <<<"$base_json")
+      local color_map_json
+      color_map_json=$(printf '%s' "$color_map_raw" | jq -Rsc '
+        split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: .[1]}) | from_entries
+      ')
+      jq --argjson cmap "$color_map_json" 'map(if .color == "" then .color = ($cmap[.dir] // "blue") else . end)' <<<"$base_json"
+    else
+      jq '.' <<<"$base_json"
+    fi
+    return 0
+  fi
+
+  local rows
+  rows="DIR	NAME	EXT	TOKEN	GUARD	SESSION	STATUS"$'\n'
+  rows+=$(jq -r \
+    --argjson cfg "$EFFECTIVE_CONFIG_JSON" \
+    --argjson browsers "$list_json" \
+    --argjson ext_dirs "$ext_dirs_json" \
+    --argjson tok_keys "$tok_keys_json" \
+    --arg conv_suffix "$conv_suffix" \
+    '
+    ($cfg.protected_profiles // [] | map(ascii_downcase)) as $prot
+    | ($browsers.browsers // [] | map(select(.status == "open") | .name)) as $open_names
+    | (.profile.info_cache // {})
+    | to_entries
+    | sort_by(.key)[]
+    | .key as $dir
+    | (.value.name // .key) as $name
+    | ($dir | ascii_downcase) as $dl
+    | ($name | ascii_downcase) as $nl
+    | (($name | ascii_downcase | gsub("[^a-z0-9_-]+"; "-") | sub("^-+"; "") | sub("-+$"; ""))
+        | if length > 0 then . else ($dl | gsub(" "; "-")) end
+        | if $conv_suffix != "" then "\(.)-\($conv_suffix)" else . end) as $sess
+    | [
+        $dir,
+        $name,
+        (if ($ext_dirs | index($dir)) != null then "yes" else "no" end),
+        (if (($tok_keys | index($nl)) != null) or (($tok_keys | index($dl)) != null) then "set" else "missing" end),
+        (if (($prot | index($dl)) != null) or (($prot | index($nl)) != null) then "protected" else "-" end),
+        $sess,
+        (if ($open_names | index($sess)) != null then "open" else "-" end)
+      ] | @tsv
+    ' "$ls_file")
+  rows+=$'\n'
+
+  printf '%s' "$rows" | format_table
+}
+
+cmd_config() {
+  local cli_browser="" cli_user_data_dir=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      *) die "unknown config option: $1" ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+
+  local pw_found=false cfg_exists=false local_cfg_exists=false tok_exists=false bg_json=true suppress_bu_json=true close_popups_json=true conv_id
+  command -v "$PW_CHROME_BIN" >/dev/null 2>&1 && pw_found=true
+  [[ -f "$PW_CHROME_CONFIG_FILE" ]] && cfg_exists=true
+  [[ -f "$PW_CHROME_LOCAL_CONFIG_FILE" ]] && local_cfg_exists=true
+  [[ -f "$PW_CHROME_TOKENS_FILE" ]] && tok_exists=true
+  [[ "$CHROME_BACKGROUND" == "0" ]] && bg_json=false
+  [[ "$CHROME_SUPPRESS_BEFOREUNLOAD" == "0" ]] && suppress_bu_json=false
+  [[ "$CHROME_CLOSE_POPUPS" == "0" ]] && close_popups_json=false
+  conv_id=$(conversation_scope_id)
+
+  jq -n \
+    --argjson effective "$EFFECTIVE_CONFIG_JSON" \
+    --arg browser "$CHROME_BROWSER" \
+    --arg user_data_dir "$CHROME_USER_DATA_DIR" \
+    --arg extension_id "$CHROME_EXT_ID" \
+    --argjson background "$bg_json" \
+    --arg default_profile "$CHROME_DEFAULT_PROFILE" \
+    --arg default_color "$CHROME_DEFAULT_COLOR" \
+    --arg session_scope "$CHROME_SESSION_SCOPE" \
+    --arg conversation_scope_id "$conv_id" \
+    --argjson suppress_beforeunload "$suppress_bu_json" \
+    --argjson close_popups "$close_popups_json" \
+    --argjson idle_timeout_ms "$CHROME_IDLE_TIMEOUT_MS" \
+    --arg config_file "$PW_CHROME_CONFIG_FILE" \
+    --argjson config_file_exists "$cfg_exists" \
+    --arg local_config_file "$PW_CHROME_LOCAL_CONFIG_FILE" \
+    --argjson local_config_file_exists "$local_cfg_exists" \
+    --arg tokens_file "$PW_CHROME_TOKENS_FILE" \
+    --argjson tokens_file_exists "$tok_exists" \
+    --arg state_dir "$PW_CHROME_STATE_DIR" \
+    --arg playwright_cli "$PW_CHROME_BIN" \
+    --argjson playwright_cli_found "$pw_found" \
+    '{
+      browser: $browser,
+      user_data_dir: $user_data_dir,
+      extension_id: $extension_id,
+      background: $background,
+      default_profile: $default_profile,
+      default_color: $default_color,
+      session_scope: $session_scope,
+      conversation_scope_id: $conversation_scope_id,
+      suppress_beforeunload: $suppress_beforeunload,
+      close_popups: $close_popups,
+      idle_timeout_ms: $idle_timeout_ms,
+      protected_profiles: ($effective.protected_profiles // []),
+      aliases: ($effective.aliases // {}),
+      session_colors: ($effective.session_colors // {}),
+      paths: {
+        config_file: $config_file,
+        config_file_exists: $config_file_exists,
+        local_config_file: $local_config_file,
+        local_config_file_exists: $local_config_file_exists,
+        tokens_file: $tokens_file,
+        tokens_file_exists: $tokens_file_exists,
+        state_dir: $state_dir
+      },
+      playwright_cli: {
+        command: $playwright_cli,
+        available: $playwright_cli_found
+      }
+    }'
+}
+
+cmd_init() {
+  local cli_browser="" cli_user_data_dir="" include_all=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --all) include_all=1; shift ;;
+      *) die "unknown init option: $1" ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+
+  local ls_file
+  ls_file=$(local_state_path)
+  [[ -f "$ls_file" ]] || die "Chrome Local State not found: $ls_file"
+
+  local tok_dir
+  tok_dir=$(dirname "$PW_CHROME_TOKENS_FILE")
+  mkdir -p "$tok_dir"
+  chmod 700 "$tok_dir"
+
+  local -a all_profiles=() ext_profiles=() target_profiles=()
+  local dir name
+  while IFS=$'\t' read -r dir name; do
+    [[ -n "$dir" ]] || continue
+    all_profiles+=("${dir}	${name}")
+    if extension_installed_in_dir "$dir"; then
+      ext_profiles+=("${dir}	${name}")
+    fi
+  done < <(jq -r '(.profile.info_cache // {}) | to_entries | sort_by(.key)[] | "\(.key)\t\(.value.name // .key)"' "$ls_file")
+
+  if [[ "$include_all" == "1" || ${#ext_profiles[@]} -eq 0 ]]; then
+    target_profiles=(${all_profiles[@]+"${all_profiles[@]}"})
+  else
+    target_profiles=(${ext_profiles[@]+"${ext_profiles[@]}"})
+  fi
+
+  local created=0 added=0
+  if [[ ! -f "$PW_CHROME_TOKENS_FILE" ]]; then
+    (
+      umask 077
+      cat > "$PW_CHROME_TOKENS_FILE" <<'EOF'
+# Local-only Playwright Extension tokens (chmod 600, NOT tracked in git).
+# In each Chrome profile, click the Playwright Extension toolbar icon ->
+# copy PLAYWRIGHT_MCP_EXTENSION_TOKEN and paste after '=' below.
+# Keys may be Chrome profile display names or directory names (e.g. Default, Profile 1).
+EOF
+    )
+    chmod 600 "$PW_CHROME_TOKENS_FILE"
+    created=1
+  else
+    check_tokens_file_perms
+  fi
+
+  local entry key_name
+  if [[ ${#target_profiles[@]} -gt 0 ]]; then
+    for entry in "${target_profiles[@]}"; do
+      dir=${entry%%	*}
+      name=${entry#*	}
+      if ! token_key_present "$dir" "$name"; then
+        key_name=${name:-$dir}
+        printf '%s=\n' "$key_name" >> "$PW_CHROME_TOKENS_FILE"
+        added=$((added + 1))
+      fi
+    done
+  fi
+
+  if [[ "$created" == "1" ]]; then
+    echo "pw-chrome: created $PW_CHROME_TOKENS_FILE (0600) with $added profile placeholder(s)"
+  elif [[ "$added" -gt 0 ]]; then
+    echo "pw-chrome: appended $added missing profile placeholder(s) to $PW_CHROME_TOKENS_FILE"
+  else
+    echo "pw-chrome: $PW_CHROME_TOKENS_FILE already covers detected profile(s)"
+  fi
+
+  if [[ ${#ext_profiles[@]} -eq 0 ]]; then
+    echo "pw-chrome: note: Playwright Extension ($CHROME_EXT_ID) not yet detected in any profile; install it in Chrome first:"
+    echo "pw-chrome:   https://chromewebstore.google.com/detail/playwright-extension/${CHROME_EXT_ID}"
+  fi
+  if ! command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
+    echo "pw-chrome: note: '$PW_CHROME_BIN' not found; install with: npm install -g @playwright/cli@latest && playwright-cli install --skills=agents --global"
+  fi
+  echo "pw-chrome: per-machine overrides can be placed in $PW_CHROME_LOCAL_CONFIG_FILE"
+  echo ""
+
+  local -a prof_args=()
+  [[ -n "$cli_browser" ]] && prof_args+=(--browser="$cli_browser")
+  [[ -n "$cli_user_data_dir" ]] && prof_args+=(--user-data-dir="$cli_user_data_dir")
+  cmd_profiles ${prof_args[@]+"${prof_args[@]}"}
+}
+
+do_attach() {
+  local dir=$1 name=$2 alias_name=$3 session=$4 color=$5 background=$6 interactive=$7 no_tab_group=$8 idle_timeout=$9 suppress_beforeunload=${10} close_popups=${11}
+
+  if ! extension_installed_in_dir "$dir"; then
+    die "Playwright Extension ($CHROME_EXT_ID) is not installed in profile '$name' ($dir)"
+  fi
+
+  check_tokens_file_perms
+
+  local token=""
+  if token=$(lookup_token "$dir" "$name" "$alias_name"); then
+    :
+  elif [[ "$interactive" == "1" ]]; then
+    token=""
+  else
+    die "missing token for profile '$name' ($dir) in $PW_CHROME_TOKENS_FILE (run 'pw-chrome init', add '${name}=<token>', or pass --interactive)"
+  fi
+
+  local -a cmd_args=(attach --extension="$CHROME_BROWSER" --session="$session")
+  if [[ "$no_tab_group" == "1" ]]; then
+    cmd_args+=(--no-tab-group)
+  elif [[ -n "$color" ]]; then
+    cmd_args+=(--session-color="$color")
+  fi
+  if [[ -n "$idle_timeout" && "$idle_timeout" != "0" ]]; then
+    cmd_args+=(--idle-timeout="$idle_timeout")
+  fi
+
+  local output_dir="${PLAYWRIGHT_MCP_OUTPUT_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pw-chrome}"
+  mkdir -p "$output_dir"
+
+  local -a env_args=(env)
+  if [[ "$background" != "1" ]]; then
+    env_args+=(-u PLAYWRIGHT_MCP_BACKGROUND)
+  fi
+  if [[ -z "$token" ]]; then
+    env_args+=(-u PLAYWRIGHT_MCP_EXTENSION_TOKEN)
+  fi
+  env_args+=("PLAYWRIGHT_MCP_PROFILE_DIR_NAME=$dir" "PLAYWRIGHT_MCP_OUTPUT_DIR=$output_dir")
+  if [[ "$CUSTOM_USER_DATA_DIR" == "1" ]]; then
+    env_args+=("PLAYWRIGHT_MCP_USER_DATA_DIR=$CHROME_USER_DATA_DIR")
+  fi
+  if [[ "$background" == "1" ]]; then
+    env_args+=("PLAYWRIGHT_MCP_BACKGROUND=1")
+  fi
+  if [[ -n "$token" ]]; then
+    env_args+=("PLAYWRIGHT_MCP_EXTENSION_TOKEN=$token")
+  fi
+  if [[ ( "$suppress_beforeunload" == "1" || "$close_popups" == "1" ) && -z "${PLAYWRIGHT_MCP_INIT_SCRIPT:-}" ]]; then
+    local init_script
+    init_script=$(ensure_init_script "$output_dir" "$suppress_beforeunload" "$close_popups")
+    if [[ -n "$init_script" ]]; then
+      env_args+=("PLAYWRIGHT_MCP_INIT_SCRIPT=$init_script")
+    fi
+  fi
+
+  "${env_args[@]}" "$PW_CHROME_BIN" "${cmd_args[@]}"
+}
+
+cmd_attach() {
+  [[ $# -ge 1 ]] || die "usage: pw-chrome attach <profile> [options]"
+  local profile=$1
+  shift
+
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 no_tab_group=0 shared_session=0 idle_timeout=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
+      --session=*) session=${1#*=}; shift ;;
+      --shared-session) shared_session=1; shift ;;
+      --color) [[ $# -ge 2 ]] || die "--color requires a value"; color=$2; shift 2 ;;
+      --color=*) color=${1#*=}; shift ;;
+      --foreground) mode_override=0; [[ -z "$keep_open_override" ]] && keep_open_override="deliverable"; shift ;;
+      --background) mode_override=1; shift ;;
+      --keep-open) keep_open_override="deliverable"; shift ;;
+      --handoff) mode_override=0; keep_open_override="handoff"; shift ;;
+      --close-on-stop|--no-keep-open) keep_open_override="temp"; shift ;;
+      --allow-beforeunload) suppress_override=0; shift ;;
+      --suppress-beforeunload) suppress_override=1; shift ;;
+      --no-close-popups) close_popups_override=0; shift ;;
+      --close-popups) close_popups_override=1; shift ;;
+      --allow-personal|--allow-protected) allow_protected=1; shift ;;
+      --interactive) interactive=1; shift ;;
+      --no-tab-group) no_tab_group=1; shift ;;
+      --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
+      --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
+      *) die "unknown attach option: $1" ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+
+  local background=$CHROME_BACKGROUND
+  [[ -n "$mode_override" ]] && background=$mode_override
+  local suppress_beforeunload=$CHROME_SUPPRESS_BEFOREUNLOAD
+  [[ -n "$suppress_override" ]] && suppress_beforeunload=$suppress_override
+  local close_popups=$CHROME_CLOSE_POPUPS
+  [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  local scope=$CHROME_SESSION_SCOPE
+  [[ "$shared_session" == "1" ]] && scope="profile"
+
+  local resolved dir name alias_name
+  resolved=$(resolve_profile "$profile")
+  IFS=$'\t' read -r dir name alias_name <<<"$resolved"
+  if is_protected_profile "$dir" "$name" "$alias_name" && [[ "$allow_protected" != "1" ]]; then
+    die "refusing to attach protected profile '$name' ($dir); pass --allow-personal if explicitly requested"
+  fi
+
+  [[ -n "$session" ]] || session=$(default_session_name "$dir" "$name" "$scope")
+  [[ -n "$color" ]] || color=$(default_session_color "$dir" "$name" "$alias_name")
+
+  do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups"
+  mark_session_warm "$session" "$PWD"
+  record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
+}
+
+cmd_run() {
+  [[ $# -ge 2 ]] || die "usage: pw-chrome run <profile> [attach options...] [--] <playwright-cli subcommand...>"
+  local profile=$1
+  shift
+
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 no_tab_group=0 shared_session=0 idle_timeout=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
+      --session=*) session=${1#*=}; shift ;;
+      --shared-session) shared_session=1; shift ;;
+      --color) [[ $# -ge 2 ]] || die "--color requires a value"; color=$2; shift 2 ;;
+      --color=*) color=${1#*=}; shift ;;
+      --foreground) mode_override=0; [[ -z "$keep_open_override" ]] && keep_open_override="deliverable"; shift ;;
+      --background) mode_override=1; shift ;;
+      --keep-open) keep_open_override="deliverable"; shift ;;
+      --handoff) mode_override=0; keep_open_override="handoff"; shift ;;
+      --close-on-stop|--no-keep-open) keep_open_override="temp"; shift ;;
+      --allow-beforeunload) suppress_override=0; shift ;;
+      --suppress-beforeunload) suppress_override=1; shift ;;
+      --no-close-popups) close_popups_override=0; shift ;;
+      --close-popups) close_popups_override=1; shift ;;
+      --allow-personal|--allow-protected) allow_protected=1; shift ;;
+      --interactive) interactive=1; shift ;;
+      --no-tab-group) no_tab_group=1; shift ;;
+      --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
+      --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+
+  [[ $# -ge 1 ]] || die "missing playwright-cli subcommand after profile '$profile'"
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+
+  local background=$CHROME_BACKGROUND
+  [[ -n "$mode_override" ]] && background=$mode_override
+  local suppress_beforeunload=$CHROME_SUPPRESS_BEFOREUNLOAD
+  [[ -n "$suppress_override" ]] && suppress_beforeunload=$suppress_override
+  local close_popups=$CHROME_CLOSE_POPUPS
+  [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  local scope=$CHROME_SESSION_SCOPE
+  [[ "$shared_session" == "1" ]] && scope="profile"
+
+  local resolved dir name alias_name
+  resolved=$(resolve_profile "$profile")
+  IFS=$'\t' read -r dir name alias_name <<<"$resolved"
+  if is_protected_profile "$dir" "$name" "$alias_name" && [[ "$allow_protected" != "1" ]]; then
+    die "refusing to access protected profile '$name' ($dir); pass --allow-personal if explicitly requested"
+  fi
+
+  [[ -n "$session" ]] || session=$(default_session_name "$dir" "$name" "$scope")
+
+  # Optimistic warm hot-path: when a warm marker exists for (session, cwd), run the command directly
+  # in a single playwright-cli invocation (avoiding a separate `playwright-cli list --json` Node boot).
+  # If the daemon exited externally (e.g. idle timeout/crash), detect "is not open" and fall back to attach.
+  local warm_marker
+  warm_marker=$(warm_marker_path "$session" "$PWD")
+  if [[ -f "$warm_marker" ]]; then
+    record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
+    local tmp_out tmp_err rc=0
+    tmp_out=$(mktemp "${TMPDIR:-/tmp}/pw-chrome-out.XXXXXX")
+    tmp_err=$(mktemp "${TMPDIR:-/tmp}/pw-chrome-err.XXXXXX")
+    "$PW_CHROME_BIN" -s="$session" "$@" >"$tmp_out" 2>"$tmp_err" || rc=$?
+    if [[ "$rc" -ne 0 ]] && (grep -qE "is not open(, please run open first|\. Run)" "$tmp_out" "$tmp_err" 2>/dev/null); then
+      rm -f "$tmp_out" "$tmp_err" "$warm_marker"
+    else
+      [[ -s "$tmp_out" ]] && cat "$tmp_out"
+      [[ -s "$tmp_err" ]] && cat "$tmp_err" >&2
+      rm -f "$tmp_out" "$tmp_err"
+      exit "$rc"
+    fi
+  fi
+
+  [[ -n "$color" ]] || color=$(default_session_color "$dir" "$name" "$alias_name")
+
+  if ! session_is_open "$session"; then
+    acquire_attach_lock "$session" "$PWD"
+    if ! session_is_open "$session"; then
+      do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups" >/dev/null
+      echo "pw-chrome: attached session '$session' -> Chrome '$name' ($dir)" >&2
+    fi
+    release_attach_lock
+    trap - EXIT INT TERM
+  fi
+  mark_session_warm "$session" "$PWD"
+  record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
+
+  exec "$PW_CHROME_BIN" -s="$session" "$@"
+}
+
+cmd_endpoint() {
+  [[ $# -ge 1 ]] || die "usage: pw-chrome endpoint <profile> [attach options...] [--json]"
+  local profile=$1
+  shift
+
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 no_tab_group=0 shared_session=0 idle_timeout="" json_out=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
+      --session=*) session=${1#*=}; shift ;;
+      --shared-session) shared_session=1; shift ;;
+      --color) [[ $# -ge 2 ]] || die "--color requires a value"; color=$2; shift 2 ;;
+      --color=*) color=${1#*=}; shift ;;
+      --foreground) mode_override=0; [[ -z "$keep_open_override" ]] && keep_open_override="deliverable"; shift ;;
+      --background) mode_override=1; shift ;;
+      --keep-open) keep_open_override="deliverable"; shift ;;
+      --handoff) mode_override=0; keep_open_override="handoff"; shift ;;
+      --close-on-stop|--no-keep-open) keep_open_override="temp"; shift ;;
+      --allow-beforeunload) suppress_override=0; shift ;;
+      --suppress-beforeunload) suppress_override=1; shift ;;
+      --no-close-popups) close_popups_override=0; shift ;;
+      --close-popups) close_popups_override=1; shift ;;
+      --allow-personal|--allow-protected) allow_protected=1; shift ;;
+      --interactive) interactive=1; shift ;;
+      --no-tab-group) no_tab_group=1; shift ;;
+      --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
+      --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
+      --json) json_out=1; shift ;;
+      *) die "unknown endpoint option: $1" ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+
+  local background=$CHROME_BACKGROUND
+  [[ -n "$mode_override" ]] && background=$mode_override
+  local suppress_beforeunload=$CHROME_SUPPRESS_BEFOREUNLOAD
+  [[ -n "$suppress_override" ]] && suppress_beforeunload=$suppress_override
+  local close_popups=$CHROME_CLOSE_POPUPS
+  [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  local scope=$CHROME_SESSION_SCOPE
+  [[ "$shared_session" == "1" ]] && scope="profile"
+
+  local resolved dir name alias_name
+  resolved=$(resolve_profile "$profile")
+  IFS=$'\t' read -r dir name alias_name <<<"$resolved"
+  if is_protected_profile "$dir" "$name" "$alias_name" && [[ "$allow_protected" != "1" ]]; then
+    die "refusing to access protected profile '$name' ($dir); pass --allow-personal if explicitly requested"
+  fi
+
+  [[ -n "$session" ]] || session=$(default_session_name "$dir" "$name" "$scope")
+  [[ -n "$color" ]] || color=$(default_session_color "$dir" "$name" "$alias_name")
+
+  if ! session_is_open "$session"; then
+    acquire_attach_lock "$session" "$PWD"
+    if ! session_is_open "$session"; then
+      do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups" >/dev/null
+      echo "pw-chrome: attached session '$session' -> Chrome '$name' ($dir)" >&2
+    fi
+    release_attach_lock
+    trap - EXIT INT TERM
+  fi
+  mark_session_warm "$session" "$PWD"
+  record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
+
+  local all_json srv_endpoint srv_lib
+  all_json=$("$PW_CHROME_BIN" list --all --json 2>/dev/null) || die "failed to query playwright-cli server endpoints"
+  {
+    IFS= read -r srv_endpoint || true
+    IFS= read -r srv_lib || true
+  } < <(jq -r --arg s "$session" --arg cwd "$PWD" '
+    (.servers // []) as $servers
+    | (($servers | map(select(.title == $s and .workspaceDir == $cwd)) | last)
+       // ($servers | map(select(.title == $s)) | last)
+       // {})
+    | (.endpoint // ""), (.playwrightLib // "")
+  ' <<<"$all_json")
+
+  [[ -n "$srv_endpoint" ]] || die "no bound Playwright browser server endpoint found for session '$session'"
+
+  if [[ "$json_out" == "1" ]]; then
+    jq -n \
+      --arg session "$session" \
+      --arg endpoint "$srv_endpoint" \
+      --arg playwright_lib "$srv_lib" \
+      --arg profile_dir "$dir" \
+      --arg profile_name "$name" \
+      '{
+        session: $session,
+        endpoint: $endpoint,
+        playwright_lib: $playwright_lib,
+        profile_dir: $profile_dir,
+        profile_name: $profile_name
+      }'
+  else
+    printf '%s\n' "$srv_endpoint"
+  fi
+}
+
+detach_session_in_cwd() {
+  local session=$1 close_tabs=$2 close_popups=$3 target_cwd=$4
+  local effective_cwd="${target_cwd:-$PWD}"
+  clear_session_warm "$session" "$effective_cwd"
+  (
+    if [[ -n "$target_cwd" ]]; then
+      cd "$target_cwd" || exit 0
+    fi
+    if [[ "$close_tabs" == "1" && "$close_popups" == "1" ]] && session_is_open "$session"; then
+      close_session_popups "$session"
+    fi
+    local -a args=(-s="$session" detach)
+    if [[ "$close_tabs" == "1" ]]; then
+      args+=(--close-tabs)
+    fi
+    "$PW_CHROME_BIN" "${args[@]}"
+  )
+}
+
+cmd_detach() {
+  [[ $# -ge 1 ]] || die "usage: pw-chrome detach [<profile>] [--browser CH] [--user-data-dir DIR] [--session NAME] [--shared-session] [--close-tabs] [--no-close-popups]"
+  local profile=""
+  if [[ "$1" != -* ]]; then
+    profile=$1
+    shift
+  fi
+
+  local cli_browser="" cli_user_data_dir="" session="" close_tabs=0 close_popups_override="" shared_session=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
+      --session=*) session=${1#*=}; shift ;;
+      --shared-session) shared_session=1; shift ;;
+      --close-tabs) close_tabs=1; shift ;;
+      --no-close-popups) close_popups_override=0; shift ;;
+      --close-popups) close_popups_override=1; shift ;;
+      *) die "unknown detach option: $1" ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+  local close_popups=$CHROME_CLOSE_POPUPS
+  [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
+
+  if [[ -z "$session" ]]; then
+    [[ -n "$profile" ]] || die "usage: pw-chrome detach <profile> [options] (or pass --session NAME)"
+    local scope=$CHROME_SESSION_SCOPE
+    [[ "$shared_session" == "1" ]] && scope="profile"
+    local resolved dir name alias_name
+    resolved=$(resolve_profile "$profile")
+    IFS=$'\t' read -r dir name alias_name <<<"$resolved"
+    session=$(default_session_name "$dir" "$name" "$scope")
+  fi
+
+  local rc=0
+  detach_session_in_cwd "$session" "$close_tabs" "$close_popups" "" || rc=$?
+  remove_conversation_session "$session" "$PWD" "" "$close_tabs"
+  exit "$rc"
+}
+
+# Clean up every recorded session in a conversation state directory.
+# close_override: "" (respect each record's retention/keep_open), "1" (always close tabs), "0" (always keep tabs).
+cleanup_conversation_dir() {
+  local conv_dir=$1 close_override=${2:-} quiet=${3:-0}
+  [[ -d "$conv_dir" ]] || return 0
+
+  local rec_file rec_conv rec_session rec_cwd rec_keep_open rec_retention effective_close
+  for rec_file in "$conv_dir"/*.json; do
+    [[ -f "$rec_file" ]] || continue
+    rec_conv=$(jq -r '.conversation_id // empty' "$rec_file" 2>/dev/null || true)
+    rec_session=$(jq -r '.session // empty' "$rec_file" 2>/dev/null || true)
+    rec_cwd=$(jq -r '.cwd // empty' "$rec_file" 2>/dev/null || true)
+    rec_keep_open=$(jq -r 'if .keep_open == true then "1" else "0" end' "$rec_file" 2>/dev/null || echo "0")
+    rec_retention=$(jq -r '.retention // (if .keep_open == true then "deliverable" else "temp" end)' "$rec_file" 2>/dev/null || echo "temp")
+
+    if [[ -n "$rec_session" && -n "$rec_cwd" ]]; then
+      clear_session_warm "$rec_session" "$rec_cwd"
+    fi
+    if [[ -n "$close_override" ]]; then
+      effective_close=$close_override
+    elif [[ "$rec_keep_open" == "1" ]]; then
+      effective_close=0
+    else
+      effective_close=1
+    fi
+    if [[ -n "$rec_session" && -n "$rec_cwd" && -d "$rec_cwd" ]] && command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
+      if ( cd "$rec_cwd" && session_is_open "$rec_session" ); then
+        if [[ "$quiet" == "1" ]]; then
+          detach_session_in_cwd "$rec_session" "$effective_close" "$CHROME_CLOSE_POPUPS" "$rec_cwd" >/dev/null 2>&1 || true
+        else
+          if [[ "$effective_close" == "1" ]]; then
+            echo "pw-chrome: closing tabs and detaching '$rec_session' (cwd: $rec_cwd)" >&2
+          else
+            echo "pw-chrome: detaching '$rec_session' (keeping tabs open; cwd: $rec_cwd)" >&2
+          fi
+          detach_session_in_cwd "$rec_session" "$effective_close" "$CHROME_CLOSE_POPUPS" "$rec_cwd" || true
+        fi
+      fi
+    fi
+    if [[ -n "$rec_conv" && -n "$rec_session" && -n "$rec_cwd" ]]; then
+      if [[ "$effective_close" == "1" || "$rec_retention" != "deliverable" ]]; then
+        clear_session_deliverable "$rec_conv" "$rec_session" "$rec_cwd"
+      else
+        mark_session_deliverable "$rec_conv" "$rec_session" "$rec_cwd"
+      fi
+    fi
+    rm -f "$rec_file"
+  done
+  rmdir "$conv_dir" 2>/dev/null || true
+}
+
+cmd_cleanup() {
+  local conv_id="" clean_all=0 close_override=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --conversation) [[ $# -ge 2 ]] || die "--conversation requires a value"; conv_id=$2; shift 2 ;;
+      --conversation=*) conv_id=${1#*=}; shift ;;
+      --all) clean_all=1; shift ;;
+      --close-tabs) close_override=1; shift ;;
+      --keep-tabs) close_override=0; shift ;;
+      *) die "unknown cleanup option: $1" ;;
+    esac
+  done
+
+  load_config "" ""
+
+  if [[ "$clean_all" == "1" ]]; then
+    local convs_root="${PW_CHROME_STATE_DIR}/conversations"
+    if [[ -d "$convs_root" ]]; then
+      local conv_dir
+      for conv_dir in "$convs_root"/*; do
+        [[ -d "$conv_dir" ]] || continue
+        cleanup_conversation_dir "$conv_dir" "$close_override" 0
+      done
+    fi
+    # Also detach any remaining open sessions in the current workspace.
+    if command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
+      local cur_list sess eff_close="${close_override:-1}"
+      cur_list=$("$PW_CHROME_BIN" list --json 2>/dev/null || echo '{"browsers":[]}')
+      while IFS= read -r sess; do
+        [[ -n "$sess" ]] || continue
+        echo "pw-chrome: detaching current-workspace session '$sess'" >&2
+        detach_session_in_cwd "$sess" "$eff_close" "$CHROME_CLOSE_POPUPS" "" || true
+      done < <(jq -r '(.browsers // [])[] | select(.status == "open") | .name' <<<"$cur_list")
+
+      local all_list other_count
+      all_list=$("$PW_CHROME_BIN" list --all --json 2>/dev/null || echo '{"browsers":[]}')
+      other_count=$(jq -r '[(.browsers // [])[] | select(.status == "open")] | length' <<<"$all_list" 2>/dev/null || echo "0")
+      if [[ "$other_count" -gt 0 ]]; then
+        echo "pw-chrome: note: $other_count untracked open session(s) remain in other workspaces (run 'playwright-cli list --all' to inspect)" >&2
+      fi
+    fi
+    return 0
+  fi
+
+  [[ -n "$conv_id" ]] || conv_id=$(conversation_raw_id)
+  [[ -n "$conv_id" ]] || die "no active conversation ID; pass --conversation ID or --all"
+
+  local target_dir
+  target_dir=$(state_conversation_dir "$conv_id")
+  cleanup_conversation_dir "$target_dir" "$close_override" 0
+}
+
+emit_stop_hook_ok() {
+  local runtime=$1
+  case "$runtime" in
+    claude|codex|generic)
+      printf '{}\n'
+      ;;
+    *)
+      printf '{"decision":"allow"}\n'
+      ;;
+  esac
+}
+
+# Multi-runtime Stop lifecycle hook: releases pw-chrome sessions owned by the stopping conversation.
+# Never fails the agent turn; outputs runtime-appropriate allow JSON to stdout and exits 0.
+cmd_stop_hook() {
+  local runtime="${PW_CHROME_STOP_HOOK_RUNTIME:-auto}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --runtime) [[ $# -ge 2 ]] || die "--runtime requires a value"; runtime=$2; shift 2 ;;
+      --runtime=*) runtime=${1#*=}; shift ;;
+      *) die "unknown stop-hook option: $1" ;;
+    esac
+  done
+  runtime=$(lower "$runtime")
+  case "$runtime" in
+    auto|antigravity|claude|codex|generic) ;;
+    *) die "invalid stop-hook runtime '$runtime' (expected: auto, antigravity, claude, codex, generic)" ;;
+  esac
+
+  local payload=""
+  if [[ ! -t 0 ]]; then
+    payload=$(cat || true)
+  fi
+
+  local out_runtime=$runtime
+  if [[ "$out_runtime" == "auto" ]]; then
+    out_runtime="antigravity"
+  fi
+
+  if ! command -v jq >/dev/null 2>&1; then
+    emit_stop_hook_ok "$out_runtime"
+    return 0
+  fi
+
+  local conv_id="" fully_idle="true" term_reason="" detected_runtime=""
+  if [[ -n "$payload" ]]; then
+    {
+      IFS= read -r conv_id || true
+      IFS= read -r fully_idle || true
+      IFS= read -r term_reason || true
+      IFS= read -r detected_runtime || true
+    } < <(jq -r '
+      (.conversationId // .session_id // .thread_id // ""),
+      (if .fullyIdle == false then "false" else "true" end),
+      (.terminationReason // ""),
+      (if (has("hook_event_name") and (has("conversationId") | not) and (has("fullyIdle") | not)) then "generic" else "antigravity" end)
+    ' <<<"$payload" 2>/dev/null || true)
+    [[ -n "$fully_idle" ]] || fully_idle="true"
+  fi
+  if [[ "$runtime" == "auto" && -n "$detected_runtime" ]]; then
+    out_runtime=$detected_runtime
+  fi
+  [[ -n "$conv_id" ]] || conv_id=$(conversation_raw_id)
+
+  if [[ -z "$conv_id" ]]; then
+    emit_stop_hook_ok "$out_runtime"
+    return 0
+  fi
+  if [[ "$fully_idle" == "false" && "$term_reason" != "USER_CANCELED" ]]; then
+    emit_stop_hook_ok "$out_runtime"
+    return 0
+  fi
+
+  local conv_dir
+  conv_dir=$(state_conversation_dir "$conv_id")
+  if [[ ! -d "$conv_dir" ]]; then
+    emit_stop_hook_ok "$out_runtime"
+    return 0
+  fi
+
+  (
+    load_config "" "" >/dev/null 2>&1 || true
+    cleanup_conversation_dir "$conv_dir" "" 1
+  ) >/dev/null 2>&1 || true
+
+  emit_stop_hook_ok "$out_runtime"
+  return 0
+}
+
+main() {
+  ensure_runtime_path
+  local sub=${1:-}
+  case "$sub" in
+    profiles|list)
+      require_cmd jq
+      shift
+      cmd_profiles "$@"
+      ;;
+    init)
+      require_cmd jq
+      shift
+      cmd_init "$@"
+      ;;
+    config)
+      require_cmd jq
+      shift
+      cmd_config "$@"
+      ;;
+    attach)
+      require_cmd jq
+      require_playwright_cli
+      shift
+      cmd_attach "$@"
+      ;;
+    run)
+      require_cmd jq
+      require_playwright_cli
+      shift
+      cmd_run "$@"
+      ;;
+    endpoint)
+      require_cmd jq
+      require_playwright_cli
+      shift
+      cmd_endpoint "$@"
+      ;;
+    detach)
+      require_cmd jq
+      require_playwright_cli
+      shift
+      cmd_detach "$@"
+      ;;
+    cleanup)
+      require_cmd jq
+      shift
+      cmd_cleanup "$@"
+      ;;
+    stop-hook)
+      shift
+      cmd_stop_hook "$@"
+      ;;
+    -h|--help|help|"")
+      usage
+      [[ -n "$sub" ]]
+      ;;
+    *)
+      die "unknown subcommand: $sub (try: profiles, init, config, attach, run, endpoint, detach, cleanup, stop-hook)"
+      ;;
+  esac
+}
+
+main "$@"
