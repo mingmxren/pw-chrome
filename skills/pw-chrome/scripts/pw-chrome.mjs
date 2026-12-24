@@ -539,8 +539,144 @@ function removeConversationSession(cfg, session, cwd = process.cwd(), convId = c
     fs.unlinkSync(recPath);
   } catch {}
   try {
+    const remaining = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+    if (remaining.length === 0) {
+      try {
+        fs.unlinkSync(path.join(dir, ".hook-hinted"));
+      } catch {}
+    }
     fs.rmdirSync(dir);
   } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Active-Agent-Only Stop Hook Detection (Read-Only)
+// ---------------------------------------------------------------------------
+
+function detectActiveAgentRuntime(env = process.env) {
+  if (env.ANTIGRAVITY_CONVERSATION_ID || env.ANTIGRAVITY_AGENT) return "antigravity";
+  if (env.CODEX_THREAD_ID || env.CODEX_CI || env.CODEX_SANDBOX_NETWORK_DISABLED) return "codex";
+  if (env.CLAUDE_SESSION_ID || env.CLAUDECODE) return "claude";
+  return "";
+}
+
+function hasPwChromeStopHookCmd(cmd) {
+  return /pw-chrome[^\r\n]*stop-hook|PW_CHROME_HOOK_ID\s*=\s*pw-chrome-stop-v1/i.test(String(cmd || ""));
+}
+
+function hookListHasPwChromeStop(list) {
+  if (!Array.isArray(list)) return false;
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    if (typeof item.command === "string" && hasPwChromeStopHookCmd(item.command)) return true;
+    if (Array.isArray(item.hooks) && hookListHasPwChromeStop(item.hooks)) return true;
+  }
+  return false;
+}
+
+function checkAgentStopHook(runtime, env = process.env) {
+  if (!runtime) return null;
+  const home = env.HOME ? expandTilde(env.HOME) : os.homedir();
+
+  if (runtime === "antigravity") {
+    const configPath = path.join(home, ".gemini", "config", "hooks.json");
+    let installed = false;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        for (const entry of Object.values(parsed)) {
+          if (!entry || typeof entry !== "object" || entry.enabled === false) continue;
+          if (hookListHasPwChromeStop(entry.Stop)) {
+            installed = true;
+            break;
+          }
+        }
+      }
+    } catch {}
+    return { runtime, installed, config_path: configPath };
+  }
+
+  if (runtime === "claude") {
+    const primary = path.join(home, ".claude", "settings.json");
+    const candidates = [primary, path.join(home, ".claude", "settings.local.json")];
+    let installed = false;
+    let foundPath = primary;
+    for (const p of candidates) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (hookListHasPwChromeStop(parsed?.hooks?.Stop)) {
+          installed = true;
+          foundPath = p;
+          break;
+        }
+      } catch {}
+    }
+    return { runtime, installed, config_path: foundPath };
+  }
+
+  if (runtime === "codex") {
+    const codexHome = env.CODEX_HOME ? expandTilde(env.CODEX_HOME) : path.join(home, ".codex");
+    const hooksJson = path.join(codexHome, "hooks.json");
+    const configToml = path.join(codexHome, "config.toml");
+    let installed = false;
+    let foundPath = hooksJson;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(hooksJson, "utf8"));
+      if (hookListHasPwChromeStop(parsed?.hooks?.Stop)) {
+        installed = true;
+      }
+    } catch {}
+    if (!installed) {
+      try {
+        const lines = fs.readFileSync(configToml, "utf8").split(/\r?\n/);
+        let inStopHook = false;
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith("#")) continue;
+          if (line.startsWith("[")) {
+            inStopHook = /^\[\[hooks\.Stop(?:\.hooks)?\]\]$/i.test(line);
+            continue;
+          }
+          if (inStopHook && /^command\s*=/.test(line) && hasPwChromeStopHookCmd(line)) {
+            installed = true;
+            foundPath = configToml;
+            break;
+          }
+        }
+      } catch {}
+    }
+    return { runtime, installed, config_path: foundPath };
+  }
+
+  return null;
+}
+
+function maybeEmitHookNotice(cfg) {
+  if (process.env.PW_CHROME_NO_HOOK_HINT === "1") return;
+  const runtime = detectActiveAgentRuntime();
+  if (!runtime) return;
+
+  const convId = conversationRawId();
+  let hintMarker = "";
+  if (convId) {
+    const convDir = convDirFor(cfg.paths.stateDir, convId);
+    hintMarker = path.join(convDir, ".hook-hinted");
+    if (fs.existsSync(hintMarker)) return;
+  }
+
+  const st = checkAgentStopHook(runtime);
+  if (!st || st.installed) return;
+
+  if (hintMarker) {
+    try {
+      fs.mkdirSync(path.dirname(hintMarker), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(hintMarker, `${runtime}\n`, { mode: 0o600 });
+    } catch {}
+  }
+
+  console.error(
+    `pw-chrome: notice: Stop hook not configured for ${runtime} (${st.config_path}); temporary tabs still auto-close on disconnect/idle — ask user if they want to configure ${runtime}'s Stop hook (see references/setup.md; suppress: PW_CHROME_NO_HOOK_HINT=1)`
+  );
 }
 
 function recordedSessionMode(cfg, session, cwd = process.cwd()) {
@@ -681,10 +817,24 @@ function ensureBeforeunloadInitScript(outputDir) {
   return scriptPath;
 }
 
+function shouldCloseTabsOnDisconnect(opts) {
+  return opts.keepOpen !== true && !opts.interactive && !opts.resume;
+}
+
 function attachExtensionSession(
   cfg,
   profile,
-  { session, color, background, interactive, resume, noTabGroup, idleTimeoutMs, suppressBeforeunload }
+  {
+    session,
+    color,
+    background,
+    interactive,
+    resume,
+    noTabGroup,
+    idleTimeoutMs,
+    suppressBeforeunload,
+    closeTabsOnDisconnect = false,
+  }
 ) {
   if (resume && noTabGroup) {
     die("cannot combine --resume with --no-tab-group (resuming requires a named Tab Group)");
@@ -715,12 +865,16 @@ function attachExtensionSession(
   delete env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
   delete env.PLAYWRIGHT_MCP_RESUME_SESSION;
   delete env.PLAYWRIGHT_MCP_USER_DATA_DIR;
+  delete env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT;
   env.PLAYWRIGHT_MCP_PROFILE_DIR_NAME = profile.dir;
   env.PLAYWRIGHT_MCP_OUTPUT_DIR = cfg.paths.outputDir;
   if (cfg.customUserDataDir) env.PLAYWRIGHT_MCP_USER_DATA_DIR = cfg.userDataDir;
   if (effectiveBg) env.PLAYWRIGHT_MCP_BACKGROUND = "1";
   if (token) env.PLAYWRIGHT_MCP_EXTENSION_TOKEN = token;
   if (resume) env.PLAYWRIGHT_MCP_RESUME_SESSION = "1";
+  if (closeTabsOnDisconnect && !interactive && !resume) {
+    env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT = "1";
+  }
   if (suppressBeforeunload && !env.PLAYWRIGHT_MCP_INIT_SCRIPT) {
     env.PLAYWRIGHT_MCP_INIT_SCRIPT = ensureBeforeunloadInitScript(cfg.paths.outputDir);
   }
@@ -743,6 +897,7 @@ function attachCdpSession(cfg, { session, idleTimeoutMs, cdpUrl }) {
   delete env.PLAYWRIGHT_MCP_BACKGROUND;
   delete env.PLAYWRIGHT_MCP_RESUME_SESSION;
   delete env.PLAYWRIGHT_MCP_INIT_SCRIPT;
+  delete env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT;
   env.PLAYWRIGHT_MCP_OUTPUT_DIR = cfg.paths.outputDir;
 
   const res = runPwCli(cfg, args, { env });
@@ -1199,6 +1354,7 @@ async function cmdAttach(argv) {
     noTabGroup: opts.noTabGroup,
     idleTimeoutMs,
     suppressBeforeunload: opts.suppressBeforeunload ?? cfg.suppressBeforeunload,
+    closeTabsOnDisconnect: shouldCloseTabsOnDisconnect(opts),
   });
   recordConversationSession(cfg, {
     session,
@@ -1207,6 +1363,7 @@ async function cmdAttach(argv) {
     profileName: profile.name,
     keepOpenOverride: opts.keepOpen,
   });
+  maybeEmitHookNotice(cfg);
   if (res.stdout) process.stdout.write(res.stdout);
 }
 
@@ -1304,6 +1461,7 @@ async function cmdRun(argv) {
     }
   }
 
+  let didAttach = false;
   await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
     if (!sessionIsOpen(cfg, session)) {
       attachExtensionSession(cfg, profile, {
@@ -1315,7 +1473,9 @@ async function cmdRun(argv) {
         noTabGroup: opts.noTabGroup,
         idleTimeoutMs,
         suppressBeforeunload: opts.suppressBeforeunload ?? cfg.suppressBeforeunload,
+        closeTabsOnDisconnect: shouldCloseTabsOnDisconnect(opts),
       });
+      didAttach = true;
       console.error(`pw-chrome: attached session '${session}' -> Chrome '${profile.name}' (${profile.dir})`);
     }
   });
@@ -1326,6 +1486,7 @@ async function cmdRun(argv) {
     profileName: profile.name,
     keepOpenOverride: opts.keepOpen,
   });
+  if (didAttach) maybeEmitHookNotice(cfg);
   const second = runPwCli(cfg, [`-s=${session}`, ...opts.commandArgs], { inherit: true });
   process.exitCode = second.status;
 }
@@ -1480,6 +1641,7 @@ async function cmdEndpoint(argv) {
     profileName = profile.name;
     session = session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
     const color = opts.color || lookupSessionColor(profile, cfg);
+    let didAttach = false;
     if (!sessionIsOpen(cfg, session)) {
       await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
         if (!sessionIsOpen(cfg, session)) {
@@ -1492,7 +1654,9 @@ async function cmdEndpoint(argv) {
             noTabGroup: opts.noTabGroup,
             idleTimeoutMs,
             suppressBeforeunload: opts.suppressBeforeunload ?? cfg.suppressBeforeunload,
+            closeTabsOnDisconnect: shouldCloseTabsOnDisconnect(opts),
           });
+          didAttach = true;
         }
       });
     }
@@ -1503,6 +1667,7 @@ async function cmdEndpoint(argv) {
       profileName,
       keepOpenOverride: opts.keepOpen,
     });
+    if (didAttach) maybeEmitHookNotice(cfg);
   }
 
   const all = listOpenSessions(cfg, { all: true });
@@ -1623,6 +1788,9 @@ function cleanupConversationDir(cfg, convDir, { closeOverride = null, quiet = fa
       fs.unlinkSync(recPath);
     } catch {}
   }
+  try {
+    fs.unlinkSync(path.join(convDir, ".hook-hinted"));
+  } catch {}
   try {
     fs.rmdirSync(convDir);
   } catch {}
@@ -2032,6 +2200,8 @@ async function cmdDoctor(argv) {
   const rdAvail = remoteDebuggingAvailable(cfg);
   const bOpts = brokerOptsFor(cfg);
   const bStat = await brokerStatus(bOpts.stateDir, bOpts.key);
+  const activeRuntime = detectActiveAgentRuntime();
+  const activeAgentHook = activeRuntime ? checkAgentStopHook(activeRuntime) : null;
 
   const readyProfiles = profiles.filter((p) => p.extension_installed && p.token_set && !p.protected);
   const ready = Boolean(pwCliPath) && (readyProfiles.length > 0 || rdAvail);
@@ -2053,6 +2223,7 @@ async function cmdDoctor(argv) {
     config_file: { path: cfg.paths.configFile, exists: fs.existsSync(cfg.paths.configFile) },
     local_config_file: { path: cfg.paths.localConfigFile, exists: fs.existsSync(cfg.paths.localConfigFile) },
     tokens_file: { path: cfg.paths.tokensFile, exists: tokensExists, mode: tokensMode },
+    active_agent_hook: activeAgentHook,
     all_tabs: {
       available: rdAvail,
       allow_all_tabs: cfg.allowAllTabs,
@@ -2078,6 +2249,11 @@ async function cmdDoctor(argv) {
   console.log(
     `tokens.env: ${tokensExists ? `present${tokensMode ? ` (mode=${tokensMode})` : ""}` : "missing"} (${cfg.paths.tokensFile})`
   );
+  if (activeAgentHook) {
+    console.log(
+      `stop_hook (${activeAgentHook.runtime}): ${activeAgentHook.installed ? "installed" : "missing"} (${activeAgentHook.config_path})`
+    );
+  }
   console.log(
     `all-tabs (CDP): ${rdAvail ? "available" : "unavailable"} (allow_all_tabs=${cfg.allowAllTabs}, broker=${bStat ? `running pid=${bStat.pid}` : "stopped"})`
   );

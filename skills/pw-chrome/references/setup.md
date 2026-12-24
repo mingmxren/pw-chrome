@@ -64,23 +64,31 @@ node "$S/pw-chrome.mjs" install
 
 写入带 `# pw-chrome-launcher-v1` 标记的 `0755` shim（目标已存在非本 Skill 文件时 fail-closed 不覆盖）；卸载用 `node "$S/pw-chrome.mjs" uninstall`。
 
-### 5.2 配置当前 Agent 的 `Stop` Hook（仅改当前活跃 runtime）
+### 5.2 按当前 Agent 按需配置 `Stop` 自动清理 Hook
 
-仅读取并修改当前运行中的 Agent Hook 配置，使用 `PW_CHROME_HOOK_ID=pw-chrome-stop-v1` 做幂等标识（修改前先备份），**始终通过 `node` 调用**（不依赖可执行位）：
+`pw-chrome` 运行时会只检测**当前活跃 Agent**（Antigravity / Claude Code / Codex）是否已配置 `Stop` Hook：
+- `pw-chrome doctor` 仅报告当前活跃 Agent 的 `stop_hook (<runtime>): installed | missing`。
+- 首次冷启动 Session 连接若发现当前 Agent 缺失 Hook，会在 stderr 打印一次提示（同一会话不重复刷屏；可用 `PW_CHROME_NO_HOOK_HINT=1` 静音）。
+
+仅在用户确认后修改**当前活跃 runtime** 的 Hook 配置（绝不改动其他 Agent 配置），用 `PW_CHROME_HOOK_ID=pw-chrome-stop-v1` 做幂等标识（修改前先备份），**始终通过 `node` 调用**：
 
 - **Antigravity**（`~/.gemini/config/hooks.json`，输出 `{"decision":"allow"}`）：
   ```bash
   PW_CHROME_HOOK_ID=pw-chrome-stop-v1 node '<abs-scripts-dir>/pw-chrome.mjs' stop-hook --runtime antigravity
   ```
-- **Claude Code / Codex**（当前 runtime 官方 `Stop` Hook 配置，输出 `{}`）：
+- **Claude Code**（`~/.claude/settings.json` 的 `hooks.Stop`，输出 `{}`）：
   ```bash
   PW_CHROME_HOOK_ID=pw-chrome-stop-v1 node '<abs-scripts-dir>/pw-chrome.mjs' stop-hook --runtime claude
+  ```
+- **Codex**（`~/.codex/hooks.json` 的 `hooks.Stop` 或 `~/.codex/config.toml` 的 `[[hooks.Stop]]`，输出 `{}`）：
+  ```bash
+  PW_CHROME_HOOK_ID=pw-chrome-stop-v1 node '<abs-scripts-dir>/pw-chrome.mjs' stop-hook --runtime codex
   ```
 - 冒烟验证：
   ```bash
   printf '{"conversationId":"smoke-none","fullyIdle":true}\n' | node "$S/pw-chrome.mjs" stop-hook --runtime antigravity
   ```
-  未注入会话 ID 环境变量的 runtime 请在任务结束显式调用 `pw-chrome detach --session=<slug> --close-tabs`，默认 `idle_timeout_ms=3600000` 兜底。
+  未配置 `Stop` Hook 或未注入会话 ID 环境变量的 runtime 下，默认临时会话也已通过 `PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT=1` 保证在 `detach` / `idle_timeout_ms` 到期断开时清空整组标签页。
 
 ## Step 6：冒烟验收
 

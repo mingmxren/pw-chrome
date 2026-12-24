@@ -118,6 +118,7 @@ log({
     PLAYWRIGHT_MCP_PROFILE_DIR_NAME: process.env.PLAYWRIGHT_MCP_PROFILE_DIR_NAME || "",
     PLAYWRIGHT_MCP_RESUME_SESSION: process.env.PLAYWRIGHT_MCP_RESUME_SESSION || "",
     PLAYWRIGHT_MCP_INIT_SCRIPT: process.env.PLAYWRIGHT_MCP_INIT_SCRIPT || "",
+    PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT: process.env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT || "",
   },
 });
 
@@ -211,8 +212,14 @@ try {
     PW_CHROME_STATE_DIR: stateDir,
     PW_CHROME_USER_DATA_DIR: userDataDir,
     ANTIGRAVITY_CONVERSATION_ID: "",
+    ANTIGRAVITY_AGENT: "",
     CODEX_THREAD_ID: "",
+    CODEX_CI: "",
+    CODEX_SANDBOX_NETWORK_DISABLED: "",
+    CODEX_HOME: "",
     CLAUDE_SESSION_ID: "",
+    CLAUDECODE: "",
+    PW_CHROME_NO_HOOK_HINT: "",
   };
 
   function runCli(args, { env = {}, stdin = null } = {}) {
@@ -343,6 +350,11 @@ try {
   assert.equal(attachEntry.env.PLAYWRIGHT_MCP_BACKGROUND, "1");
   assert.equal(attachEntry.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, "tok-work-secret");
   assert.equal(attachEntry.env.PLAYWRIGHT_MCP_PROFILE_DIR_NAME, "Profile 1");
+  assert.equal(
+    attachEntry.env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT,
+    "1",
+    "default temporary session must set PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT=1"
+  );
   assert.ok(attachEntry.env.PLAYWRIGHT_MCP_INIT_SCRIPT.endsWith("suppress-beforeunload.js"));
   const initScriptText = fs.readFileSync(attachEntry.env.PLAYWRIGHT_MCP_INIT_SCRIPT, "utf8");
   assert.match(initScriptText, /beforeunload/);
@@ -371,13 +383,25 @@ try {
   assert.equal(r.code, 0, r.stderr);
   assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_RESUME_SESSION, "1");
   assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, "tok-work-secret");
+  assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT, "", "--resume must not auto-close tabs on disconnect");
 
   clearCliLogs();
   r = await runCli(["attach", "Work", "--session=picked", "--interactive"]);
   assert.equal(r.code, 0, r.stderr);
   assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, "");
   assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_BACKGROUND, "");
-  ok("--allow-beforeunload, --resume, and --interactive behave cleanly");
+  assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT, "", "--interactive must not auto-close user-picked tabs");
+
+  clearCliLogs();
+  r = await runCli(["attach", "Work", "--session=kept", "--keep-open"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT, "", "--keep-open must not auto-close tabs on disconnect");
+
+  clearCliLogs();
+  r = await runCli(["attach", "Work", "--session=fg", "--foreground"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(readCliLogs()[0].env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT, "", "--foreground must not auto-close tabs on disconnect");
+  ok("--allow-beforeunload, --resume, --interactive, --keep-open, and --foreground set closeTabsOnDisconnect safely");
 
   // 7. Conversation isolation & 2-state stop-hook (temp closes, --foreground/--keep-open preserves, --close-on-stop clears)
   clearCliLogs();
@@ -417,6 +441,112 @@ try {
   assert.equal(r.code, 0);
   assert.equal(r.stdout.trim(), "{}");
   ok("conversation auto-isolation and clean 2-state stop-hook work across Antigravity and Claude Code");
+
+  // 7b. Active-agent-only Stop hook detection & one-time reminder (plain shell / Codex / Claude / Antigravity)
+  {
+    const docPlain = JSON.parse((await runCli(["doctor", "--json"])).stdout);
+    assert.equal(docPlain.active_agent_hook, null, "plain shell must not report agent hook status");
+
+    // Codex without hook -> doctor reports missing, first attach prints 1-time notice, second attach in same thread stays silent.
+    const docCodexMissing = JSON.parse(
+      (await runCli(["doctor", "--json"], { env: { CODEX_THREAD_ID: "codex-thr-1" } })).stdout
+    );
+    assert.equal(docCodexMissing.active_agent_hook.runtime, "codex");
+    assert.equal(docCodexMissing.active_agent_hook.installed, false);
+
+    r = await runCli(["run", "Work", "--session=codex-s1", "goto", "https://c1.test"], {
+      env: { CODEX_THREAD_ID: "codex-thr-1" },
+    });
+    assert.equal(r.code, 0);
+    assert.match(r.stderr, /Stop hook not configured for codex/i);
+
+    // Second cold attach in same Codex conversation does NOT spam notice again.
+    r = await runCli(["run", "Work", "--session=codex-s2", "goto", "https://c2.test"], {
+      env: { CODEX_THREAD_ID: "codex-thr-1" },
+    });
+    assert.equal(r.code, 0);
+    assert.doesNotMatch(r.stderr, /Stop hook not configured/i);
+
+    // PW_CHROME_NO_HOOK_HINT=1 suppresses notice even in a fresh conversation.
+    r = await runCli(["run", "Work", "--session=codex-s3", "goto", "https://c3.test"], {
+      env: { CODEX_THREAD_ID: "codex-thr-muted", PW_CHROME_NO_HOOK_HINT: "1" },
+    });
+    assert.equal(r.code, 0);
+    assert.doesNotMatch(r.stderr, /Stop hook not configured/i);
+
+    // Install Codex Stop hook in ~/.codex/hooks.json -> doctor reports installed, new thread prints ZERO notice.
+    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          Stop: [{ hooks: [{ type: "command", command: "pw-chrome stop-hook --runtime codex" }] }],
+        },
+      })
+    );
+    const docCodexOk = JSON.parse(
+      (await runCli(["doctor", "--json"], { env: { CODEX_THREAD_ID: "codex-thr-2" } })).stdout
+    );
+    assert.equal(docCodexOk.active_agent_hook.runtime, "codex");
+    assert.equal(docCodexOk.active_agent_hook.installed, true);
+    r = await runCli(["run", "Work", "--session=codex-s4", "goto", "https://c4.test"], {
+      env: { CODEX_THREAD_ID: "codex-thr-2" },
+    });
+    assert.equal(r.code, 0);
+    assert.doesNotMatch(r.stderr, /Stop hook not configured/i);
+
+    // Claude Code detection (~/.claude/settings.json)
+    const docClaudeMissing = JSON.parse(
+      (await runCli(["doctor", "--json"], { env: { CLAUDE_SESSION_ID: "cl-1" } })).stdout
+    );
+    assert.equal(docClaudeMissing.active_agent_hook.runtime, "claude");
+    assert.equal(docClaudeMissing.active_agent_hook.installed, false);
+    fs.mkdirSync(path.join(homeDir, ".claude"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".claude", "settings.json"),
+      JSON.stringify({
+        hooks: {
+          Stop: [{ hooks: [{ type: "command", command: "PW_CHROME_HOOK_ID=pw-chrome-stop-v1 node pw-chrome.mjs stop-hook --runtime claude" }] }],
+        },
+      })
+    );
+    const docClaudeOk = JSON.parse(
+      (await runCli(["doctor", "--json"], { env: { CLAUDE_SESSION_ID: "cl-1" } })).stdout
+    );
+    assert.equal(docClaudeOk.active_agent_hook.installed, true);
+
+    // Antigravity detection respects enabled: false vs enabled: true
+    fs.mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".gemini", "config", "hooks.json"),
+      JSON.stringify({
+        "pw-chrome-cleanup": {
+          enabled: false,
+          Stop: [{ type: "command", command: "pw-chrome stop-hook" }],
+        },
+      })
+    );
+    const docAgyDisabled = JSON.parse(
+      (await runCli(["doctor", "--json"], { env: { ANTIGRAVITY_CONVERSATION_ID: "agy-1" } })).stdout
+    );
+    assert.equal(docAgyDisabled.active_agent_hook.runtime, "antigravity");
+    assert.equal(docAgyDisabled.active_agent_hook.installed, false);
+
+    fs.writeFileSync(
+      path.join(homeDir, ".gemini", "config", "hooks.json"),
+      JSON.stringify({
+        "pw-chrome-cleanup": {
+          enabled: true,
+          Stop: [{ type: "command", command: "pw-chrome stop-hook" }],
+        },
+      })
+    );
+    const docAgyEnabled = JSON.parse(
+      (await runCli(["doctor", "--json"], { env: { ANTIGRAVITY_CONVERSATION_ID: "agy-1" } })).stdout
+    );
+    assert.equal(docAgyEnabled.active_agent_hook.installed, true);
+    ok("active-agent-only Stop hook detection and one-time reminder work for Codex, Claude, and Antigravity");
+  }
 
   // 8. All-Tabs CDP mode (@all) end-to-end against real mock Chrome CDP server!
   fs.writeFileSync(path.join(userDataDir, "DevToolsActivePort"), `${mockChrome.port}\n${mockChrome.wsPath}\n`);
@@ -472,6 +602,7 @@ try {
   const cdpFlag = allAttach.args.find((a) => a.startsWith("--cdp="));
   assert.match(cdpFlag, /^--cdp=ws:\/\/127\.0\.0\.1:\d+\/cdp\/[0-9a-f]+\/T000007ABCDEF$/);
   assert.equal(allAttach.env.PLAYWRIGHT_MCP_INIT_SCRIPT, "");
+  assert.equal(allAttach.env.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT, "", "@all must never set closeTabsOnDisconnect");
 
   // endpoint @all --tab-match --json
   r = await runCli(["endpoint", "@all", "--tab-match=GitHub PR #7", "--allow-protected", "--json"]);
