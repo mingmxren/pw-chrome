@@ -83,6 +83,8 @@ export function getEndpointInfo({
   profile,
   allTabs = false,
   allowAllProfiles = false,
+  tab,
+  tabMatch,
   cdpUrl,
   browser,
   userDataDir,
@@ -106,6 +108,8 @@ export function getEndpointInfo({
   if (userDataDir) args.push(`--user-data-dir=${userDataDir}`);
   if (session) args.push(`--session=${session}`);
   if (isAllTabs) {
+    if (tab !== undefined && tab !== null && String(tab) !== "") args.push(`--tab=${tab}`);
+    if (tabMatch) args.push(`--tab-match=${tabMatch instanceof RegExp ? tabMatch.source : tabMatch}`);
     if (cdpUrl) args.push(`--cdp-url=${cdpUrl}`);
     if (allowAllProfiles || allowPersonal) args.push("--allow-all-profiles");
   } else {
@@ -393,6 +397,7 @@ export async function connectSession({
   profile,
   allTabs = false,
   allowAllProfiles = false,
+  tab,
   cdpUrl,
   browser: browserChannel,
   userDataDir,
@@ -416,10 +421,13 @@ export async function connectSession({
   maxNetworkErrors = 25,
   captureOkResponses = true,
 } = {}) {
+  const isAllTabsReq = Boolean(allTabs || cdpUrl || profile === "@all");
   const info = getEndpointInfo({
     profile,
     allTabs,
     allowAllProfiles,
+    tab: isAllTabsReq ? (tab !== undefined ? tab : undefined) : undefined,
+    tabMatch: isAllTabsReq ? tabMatch : undefined,
     cdpUrl,
     browser: browserChannel,
     userDataDir,
@@ -442,7 +450,10 @@ export async function connectSession({
   const pages = allEntries.map((e) => e.page);
 
   let page;
-  if (tabMatch) {
+  if (isAllTabs && info.target && pages.length === 1) {
+    // Broker's single-tab filtered CDP proxy already isolated the exact requested tab.
+    page = pages[0];
+  } else if (tabMatch) {
     const matched = await findTabs(browser, { match: tabMatch });
     if (matched.length === 0) {
       await browser.close().catch(() => {});
@@ -1246,9 +1257,9 @@ function parseCliArgs(argv) {
     } else if (a === "--scope" && argv[i + 1]) {
       flags.scope = argv[++i];
     } else if (a.startsWith("--tab=")) {
-      flags.tab = Number(a.slice("--tab=".length));
+      flags.tab = a.slice("--tab=".length);
     } else if (a === "--tab" && argv[i + 1]) {
-      flags.tab = Number(argv[++i]);
+      flags.tab = argv[++i];
     } else if (a.startsWith("--tab-match=")) {
       flags.tabMatch = a.slice("--tab-match=".length);
     } else if (a === "--tab-match" && argv[i + 1]) {
@@ -1257,6 +1268,10 @@ function parseCliArgs(argv) {
       flags.match = a.slice("--match=".length);
     } else if (a === "--match" && argv[i + 1]) {
       flags.match = argv[++i];
+    } else if (a.startsWith("--limit=")) {
+      flags.limit = Number(a.slice("--limit=".length));
+    } else if (a === "--limit" && argv[i + 1]) {
+      flags.limit = Number(argv[++i]);
     } else if (a.startsWith("--max=")) {
       flags.max = Number(a.slice("--max=".length));
     } else if (a === "--max" && argv[i + 1]) {
@@ -1290,11 +1305,27 @@ async function runCli(argv) {
   if (cmd === "tabs") {
     const target = positional[1];
     const useAllTabs = Boolean(flags.allTabs || flags.cdpUrl || !target || target === "@all");
+    if (useAllTabs) {
+      // Zero-freeze path: query the lightweight CDP broker directly via `pw-chrome tabs --json`.
+      const invocation = resolvePwChromeInvocation();
+      const args = ["tabs", "--json"];
+      if (flags.allowAllProfiles || flags.allowPersonal) args.push("--allow-all-profiles");
+      if (flags.cdpUrl) args.push(`--cdp-url=${flags.cdpUrl}`);
+      if (flags.browser) args.push(`--browser=${flags.browser}`);
+      if (flags.match) args.push(`--match=${flags.match}`);
+      if (Number.isFinite(flags.limit) && flags.limit > 0) args.push(`--limit=${flags.limit}`);
+      if (flags.keepQuery) args.push("--keep-query");
+      const out = execFileSync(invocation.command, [...invocation.prefixArgs, ...args], {
+        encoding: "utf8",
+        timeout: 45000,
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      process.stdout.write(out);
+      return;
+    }
+
     const conn = await connectSession({
-      profile: useAllTabs ? "@all" : target,
-      allTabs: useAllTabs,
-      allowAllProfiles: Boolean(flags.allowAllProfiles || flags.allowPersonal),
-      cdpUrl: flags.cdpUrl,
+      profile: target,
       browser: flags.browser,
       session: flags.session,
       resume: Boolean(flags.resume),
@@ -1333,15 +1364,18 @@ async function runCli(argv) {
     process.exit(2);
   }
 
+  const parsedTabIndex =
+    flags.tab !== undefined && /^\d+$/.test(String(flags.tab)) ? Number(flags.tab) : 0;
   const conn = await connectSession({
     profile: useAllTabs ? "@all" : profile,
     allTabs: useAllTabs,
     allowAllProfiles: Boolean(flags.allowAllProfiles || flags.allowPersonal),
+    tab: useAllTabs ? flags.tab : undefined,
     cdpUrl: flags.cdpUrl,
     browser: flags.browser,
     session: flags.session,
     url: flags.url,
-    pageIndex: Number.isFinite(flags.tab) && flags.tab >= 0 ? flags.tab : 0,
+    pageIndex: parsedTabIndex,
     tabMatch: flags.tabMatch,
     foreground: Boolean(flags.foreground),
     keepOpen: Boolean(flags.keepOpen),

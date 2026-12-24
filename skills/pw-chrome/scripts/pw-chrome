@@ -9,15 +9,18 @@
 #   pw-chrome attach    <profile|@all> [options]
 #   pw-chrome run       <profile|@all> [options] [--] <playwright-cli subcommand...>
 #   pw-chrome tabs      [<profile|@all>] [options]
+#   pw-chrome tab-focus <id|index> [options]
+#   pw-chrome tab-close <id|index>... [options]
+#   pw-chrome tab-new   [url] [options]
 #   pw-chrome endpoint  <profile|@all> [options] [--json]
 #   pw-chrome detach    [<profile|@all>] [options]
 #   pw-chrome cleanup   [--conversation ID] [--all] [--close-tabs | --keep-tabs]
 #   pw-chrome stop-hook [--runtime auto|antigravity|claude|codex|generic] (releases conversation sessions on turn end)
 #
 # <profile>: Chrome profile display name (e.g. Work, Person 1), directory name (e.g. Profile 1, Default),
-#            configured alias, @default, or @all (all-tabs browser-wide CDP mode).
+#            configured alias, @default, or @all (all-tabs browser-wide CDP mode via zero-freeze broker).
 # Options:   --browser CH, --user-data-dir DIR, --session/-s NAME, --shared-session, --color COLOR,
-#            --all-tabs/--mode session|all-tabs, --cdp-url URL, --allow-all-profiles,
+#            --all-tabs/--mode session|all-tabs, --tab ID|IDX, --tab-match STR, --cdp-url URL, --allow-all-profiles,
 #            --foreground, --background, --keep-open, --handoff, --close-on-stop, --allow-personal/--allow-protected,
 #            --allow-beforeunload, --suppress-beforeunload, --close-popups, --no-close-popups,
 #            --interactive, --resume, --no-tab-group, --idle-timeout MS (0 disables)
@@ -31,6 +34,9 @@ set -euo pipefail
 PW_CHROME_DEFAULT_EXT_ID="mmlmfjhmonkocbjadbfplnigmagldckm"
 PW_CHROME_DEFAULT_IDLE_TIMEOUT_MS="3600000"
 PW_CHROME_BIN="${PW_CHROME_BIN:-playwright-cli}"
+PW_CHROME_NODE_BIN="${PW_CHROME_NODE_BIN:-node}"
+PW_CHROME_SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+PW_CHROME_BROKER_SCRIPT="${PW_CHROME_BROKER_SCRIPT:-${PW_CHROME_SCRIPT_DIR}/pw-cdp-broker.mjs}"
 PW_CHROME_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/playwright-chrome"
 PW_CHROME_CONFIG_FILE="${PW_CHROME_CONFIG_FILE:-${PW_CHROME_CONFIG_DIR}/config.json}"
 PW_CHROME_LOCAL_CONFIG_FILE="${PW_CHROME_LOCAL_CONFIG_FILE:-${PW_CHROME_CONFIG_DIR}/config.local.json}"
@@ -66,6 +72,11 @@ require_playwright_cli() {
   if ! command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
     die "missing required command: $PW_CHROME_BIN (install with: npm install -g @playwright/cli@latest && playwright-cli install --skills=agents --global)"
   fi
+}
+
+require_broker() {
+  command -v "$PW_CHROME_NODE_BIN" >/dev/null 2>&1 || die "missing required command: $PW_CHROME_NODE_BIN (Node.js 18+ required for all-tabs CDP broker)"
+  [[ -f "$PW_CHROME_BROKER_SCRIPT" ]] || die "missing bundled CDP broker script: $PW_CHROME_BROKER_SCRIPT"
 }
 
 lower() {
@@ -127,15 +138,18 @@ pw-chrome: attach and drive Chrome/Edge via playwright-cli in two modes:
   pw-chrome attach    <profile|@all> [options]
   pw-chrome run       <profile|@all> [options] [--] <playwright-cli subcommand...>
   pw-chrome tabs      [<profile|@all>] [options]
+  pw-chrome tab-focus <id|index> [options]
+  pw-chrome tab-close <id|index>... [options]
+  pw-chrome tab-new   [url] [options]
   pw-chrome endpoint  <profile|@all> [options] [--json]
   pw-chrome detach    [<profile|@all>] [options]
   pw-chrome cleanup   [--conversation ID] [--all] [--close-tabs | --keep-tabs]
   pw-chrome stop-hook [--runtime auto|antigravity|claude|codex|generic]
 
 <profile>: Chrome profile display name (e.g. Work, Person 1), directory name (e.g. Profile 1, Default),
-           configured alias, @default, or @all (all-tabs browser-wide CDP mode).
+           configured alias, @default, or @all (all-tabs browser-wide CDP mode via zero-freeze broker).
 Options:   --browser CH, --user-data-dir DIR, --session/-s NAME, --shared-session, --color COLOR,
-           --all-tabs/--mode session|all-tabs, --cdp-url URL, --allow-all-profiles,
+           --all-tabs/--mode session|all-tabs, --tab ID|IDX, --tab-match STR, --cdp-url URL, --allow-all-profiles,
            --foreground, --background, --keep-open, --handoff, --close-on-stop, --allow-personal/--allow-protected,
            --allow-beforeunload, --suppress-beforeunload, --close-popups, --no-close-popups,
            --interactive, --resume, --no-tab-group, --idle-timeout MS (0 disables)
@@ -362,12 +376,18 @@ check_all_tabs_guard() {
 }
 
 default_all_tabs_session_name() {
-  local scope=${1:-$CHROME_SESSION_SCOPE}
+  local scope=${1:-$CHROME_SESSION_SCOPE} tab_short_id=${2:-}
   local raw
   raw=$(lower "${CHROME_BROWSER:-chrome}")
   raw=$(printf '%s' "$raw" | LC_ALL=C sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')
   [[ -n "$raw" ]] || raw="chrome"
-  raw="${raw}-all"
+  if [[ -n "$tab_short_id" ]]; then
+    local clean_tid
+    clean_tid=$(lower "$tab_short_id" | LC_ALL=C tr -cd 'a-z0-9' | cut -c1-8)
+    raw="${raw}-tab-${clean_tid:-x}"
+  else
+    raw="${raw}-all"
+  fi
   if [[ "$scope" == "auto" || "$scope" == "conversation" ]]; then
     local conv_id
     conv_id=$(conversation_scope_id)
@@ -376,6 +396,49 @@ default_all_tabs_session_name() {
     fi
   fi
   printf '%s' "$raw"
+}
+
+cdp_broker_key() {
+  local explicit_cdp_url=${1:-}
+  local basis="${explicit_cdp_url:-$CHROME_USER_DATA_DIR}"
+  local crc
+  crc=$(printf '%s' "$basis" | cksum | awk '{print $1}')
+  sanitize_state_key "${CHROME_BROWSER}-${crc}"
+}
+
+run_cdp_broker() {
+  local subcmd=$1 explicit_cdp_url=$2 idle_timeout=$3
+  shift 3
+  require_broker
+  local bkey
+  bkey=$(cdp_broker_key "$explicit_cdp_url")
+  local -a bargs=(
+    "$PW_CHROME_BROKER_SCRIPT"
+    "$subcmd"
+    "--state-dir=$PW_CHROME_STATE_DIR"
+    "--key=$bkey"
+    "--browser=$CHROME_BROWSER"
+    "--user-data-dir=$CHROME_USER_DATA_DIR"
+    "--idle-timeout=$idle_timeout"
+  )
+  if [[ -n "$explicit_cdp_url" ]]; then
+    bargs+=("--cdp-url=$explicit_cdp_url")
+  fi
+  "$PW_CHROME_NODE_BIN" "${bargs[@]}" "$@"
+}
+
+stop_all_cdp_brokers() {
+  local brokers_dir="${PW_CHROME_STATE_DIR}/cdp-brokers"
+  [[ -d "$brokers_dir" ]] || return 0
+  command -v "$PW_CHROME_NODE_BIN" >/dev/null 2>&1 || return 0
+  [[ -f "$PW_CHROME_BROKER_SCRIPT" ]] || return 0
+  local meta bkey
+  for meta in "$brokers_dir"/*.json; do
+    [[ -f "$meta" ]] || continue
+    bkey=$(basename "$meta" .json)
+    "$PW_CHROME_NODE_BIN" "$PW_CHROME_BROKER_SCRIPT" stop \
+      "--state-dir=$PW_CHROME_STATE_DIR" "--key=$bkey" >/dev/null 2>&1 || true
+  done
 }
 
 extension_installed_in_dir() {
@@ -1543,25 +1606,11 @@ do_attach() {
   "${env_args[@]}" "$PW_CHROME_BIN" "${cmd_args[@]}"
 }
 
-# Attach directly to the entire browser via Chrome/Edge native remote debugging
-# (remote-debugging://<channel> via DevToolsActivePort, or an explicit --cdp-url).
-# Exposes all open tabs across all open profiles; never injects beforeunload/popup
-# init scripts and never auto-closes tabs on detach.
+# Attach Playwright to a single CDP endpoint (typically the broker's single-tab
+# filtered proxy ws://127.0.0.1:<port>/cdp/<token>/<targetId>).
+# Never injects beforeunload/popup init scripts and never auto-closes tabs on detach.
 do_attach_cdp() {
-  local session=$1 idle_timeout=$2 explicit_cdp_url=${3:-}
-
-  local cdp_target=""
-  if [[ -n "$explicit_cdp_url" ]]; then
-    cdp_target=$explicit_cdp_url
-  else
-    if ! remote_debugging_available; then
-      local port_path inspect_url
-      port_path=$(devtools_active_port_path)
-      inspect_url=$(remote_debugging_inspect_url)
-      die "remote debugging is not enabled for '$CHROME_BROWSER' (missing $port_path). Open ${inspect_url} in your browser and enable \"Allow remote debugging for this browser instance\", or pass --cdp-url <url>"
-    fi
-    cdp_target=$(build_remote_debugging_url)
-  fi
+  local session=$1 idle_timeout=$2 cdp_target=$3
 
   local -a cmd_args=(attach --cdp="$cdp_target" --session="$session")
   if [[ -n "$idle_timeout" && "$idle_timeout" != "0" ]]; then
@@ -1584,6 +1633,16 @@ do_attach_cdp() {
   "${env_args[@]}" "$PW_CHROME_BIN" "${cmd_args[@]}"
 }
 
+# Resolve a single existing tab via the zero-freeze CDP broker and return its
+# single-tab filtered proxy URL JSON (`{ ok, target, wsUrl }`).
+resolve_broker_proxy_target() {
+  local explicit_cdp_url=$1 idle_timeout=$2 tab_sel=$3 tab_match=$4
+  local -a pargs=(--json)
+  [[ -n "$tab_sel" ]] && pargs+=("--tab=$tab_sel")
+  [[ -n "$tab_match" ]] && pargs+=("--match=$tab_match")
+  run_cdp_broker proxy-url "$explicit_cdp_url" "$idle_timeout" "${pargs[@]}"
+}
+
 cmd_attach() {
   [[ $# -ge 1 ]] || die "usage: pw-chrome attach <profile|@all> [options]"
   local profile="" all_tabs=0
@@ -1595,7 +1654,7 @@ cmd_attach() {
     shift
   fi
 
-  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url=""
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url="" tab_sel="" tab_match="" unsafe_attach_all=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
@@ -1620,6 +1679,11 @@ cmd_attach() {
         esac
         shift
         ;;
+      --tab) [[ $# -ge 2 ]] || die "--tab requires a value"; tab_sel=$2; shift 2 ;;
+      --tab=*) tab_sel=${1#*=}; shift ;;
+      --tab-match) [[ $# -ge 2 ]] || die "--tab-match requires a value"; tab_match=$2; shift 2 ;;
+      --tab-match=*) tab_match=${1#*=}; shift ;;
+      --unsafe-attach-all-tabs) unsafe_attach_all=1; shift ;;
       --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; all_tabs=1; shift 2 ;;
       --cdp-url=*) explicit_cdp_url=${1#*=}; all_tabs=1; shift ;;
       --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
@@ -1665,11 +1729,41 @@ cmd_attach() {
       die "refusing --close-on-stop on all-tabs CDP session (all-tabs mode never auto-closes browser tabs)"
     fi
     check_all_tabs_guard "$allow_protected"
-    [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
-    do_attach_cdp "$session" "$effective_idle" "$explicit_cdp_url"
-    mark_session_warm "$session" "$PWD" "all-tabs"
-    record_conversation_session "$session" "" "@all" "all-tabs" "all-tabs"
-    return 0
+
+    if [[ -n "$tab_sel" || -n "$tab_match" ]]; then
+      local proxy_json proxy_ws short_id
+      proxy_json=$(resolve_broker_proxy_target "$explicit_cdp_url" "$effective_idle" "$tab_sel" "$tab_match")
+      proxy_ws=$(jq -r '.wsUrl // empty' <<<"$proxy_json")
+      short_id=$(jq -r '.target.shortId // empty' <<<"$proxy_json")
+      [[ -n "$proxy_ws" ]] || die "CDP broker did not return a single-tab proxy URL"
+      [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope" "$short_id")
+      do_attach_cdp "$session" "$effective_idle" "$proxy_ws"
+      mark_session_warm "$session" "$PWD" "all-tabs"
+      record_conversation_session "$session" "" "@all" "all-tabs" "all-tabs"
+      return 0
+    fi
+
+    if [[ "$unsafe_attach_all" == "1" ]]; then
+      local raw_cdp=""
+      if [[ -n "$explicit_cdp_url" ]]; then
+        raw_cdp=$explicit_cdp_url
+      else
+        if ! remote_debugging_available; then
+          local port_path inspect_url
+          port_path=$(devtools_active_port_path)
+          inspect_url=$(remote_debugging_inspect_url)
+          die "remote debugging is not enabled for '$CHROME_BROWSER' (missing $port_path). Open ${inspect_url} in your browser and enable \"Allow remote debugging for this browser instance\", or pass --cdp-url <url>"
+        fi
+        raw_cdp=$(build_remote_debugging_url)
+      fi
+      [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+      do_attach_cdp "$session" "$effective_idle" "$raw_cdp"
+      mark_session_warm "$session" "$PWD" "all-tabs"
+      record_conversation_session "$session" "" "@all" "all-tabs" "all-tabs"
+      return 0
+    fi
+
+    die "all-tabs attach requires --tab <id|index> or --tab-match <substr> so Playwright attaches ONLY one tab (prevents freezing Chrome when many tabs are open). Run 'pw-chrome tabs --allow-all-profiles' first to list tabs, or pass --unsafe-attach-all-tabs to force raw browser-wide Playwright attach"
   fi
 
   local background=$CHROME_BACKGROUND
@@ -1705,7 +1799,7 @@ cmd_run() {
     shift
   fi
 
-  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url=""
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url="" tab_sel="" tab_match="" unsafe_attach_all=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
@@ -1730,6 +1824,11 @@ cmd_run() {
         esac
         shift
         ;;
+      --tab) [[ $# -ge 2 ]] || die "--tab requires a value"; tab_sel=$2; shift 2 ;;
+      --tab=*) tab_sel=${1#*=}; shift ;;
+      --tab-match) [[ $# -ge 2 ]] || die "--tab-match requires a value"; tab_match=$2; shift 2 ;;
+      --tab-match=*) tab_match=${1#*=}; shift ;;
+      --unsafe-attach-all-tabs) unsafe_attach_all=1; shift ;;
       --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; all_tabs=1; shift 2 ;;
       --cdp-url=*) explicit_cdp_url=${1#*=}; all_tabs=1; shift ;;
       --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
@@ -1777,7 +1876,69 @@ cmd_run() {
       die "refusing --close-on-stop on all-tabs CDP session (all-tabs mode never auto-closes browser tabs)"
     fi
     check_all_tabs_guard "$allow_protected"
-    [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+
+    # Zero-freeze fast paths: metadata tab operations go straight through the
+    # lightweight CDP broker without attaching Playwright to any tab!
+    if [[ -z "$tab_sel" && -z "$tab_match" && "$unsafe_attach_all" != "1" ]]; then
+      case "$1" in
+        tab-list)
+          shift
+          run_cdp_broker tabs "$explicit_cdp_url" "$effective_idle" "$@"
+          return $?
+          ;;
+        tab-select|tab-focus)
+          shift
+          run_cdp_broker focus "$explicit_cdp_url" "$effective_idle" "$@"
+          return $?
+          ;;
+        tab-close)
+          shift
+          run_cdp_broker close "$explicit_cdp_url" "$effective_idle" "$@"
+          return $?
+          ;;
+        tab-new)
+          shift
+          run_cdp_broker new "$explicit_cdp_url" "$effective_idle" "$@"
+          return $?
+          ;;
+      esac
+    fi
+
+    require_playwright_cli
+
+    # Single-tab filtered CDP proxy attach (or explicit warm session reuse).
+    local proxy_ws="" short_id="" target_label=""
+    if [[ -n "$session" && -z "$tab_sel" && -z "$tab_match" && "$unsafe_attach_all" != "1" ]]; then
+      local warm_check
+      warm_check=$(warm_marker_path "$session" "$PWD")
+      if [[ ! -f "$warm_check" ]] && ! session_is_open "$session"; then
+        die "all-tabs session '$session' is not open; pass --tab <id|index> or --tab-match <substr> to attach one tab via zero-freeze proxy"
+      fi
+    elif [[ -n "$tab_sel" || -n "$tab_match" ]]; then
+      local proxy_json
+      proxy_json=$(resolve_broker_proxy_target "$explicit_cdp_url" "$effective_idle" "$tab_sel" "$tab_match")
+      proxy_ws=$(jq -r '.wsUrl // empty' <<<"$proxy_json")
+      short_id=$(jq -r '.target.shortId // empty' <<<"$proxy_json")
+      target_label=$(jq -r '"\(.target.shortId) [\(.target.index)] \(.target.title // "(untitled)")"' <<<"$proxy_json")
+      [[ -n "$proxy_ws" ]] || die "CDP broker did not return a single-tab proxy URL"
+      [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope" "$short_id")
+    elif [[ "$unsafe_attach_all" == "1" ]]; then
+      if [[ -n "$explicit_cdp_url" ]]; then
+        proxy_ws=$explicit_cdp_url
+      else
+        if ! remote_debugging_available; then
+          local port_path inspect_url
+          port_path=$(devtools_active_port_path)
+          inspect_url=$(remote_debugging_inspect_url)
+          die "remote debugging is not enabled for '$CHROME_BROWSER' (missing $port_path). Open ${inspect_url} in your browser and enable \"Allow remote debugging for this browser instance\", or pass --cdp-url <url>"
+        fi
+        proxy_ws=$(build_remote_debugging_url)
+      fi
+      target_label="$proxy_ws"
+      [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+    else
+      die "all-tabs Playwright commands require --tab <id|index> or --tab-match <substr> so ONLY one tab is attached (prevents freezing Chrome). Use 'pw-chrome tabs --allow-all-profiles' to list tabs first"
+    fi
 
     local warm_marker
     warm_marker=$(warm_marker_path "$session" "$PWD")
@@ -1789,6 +1950,7 @@ cmd_run() {
       "$PW_CHROME_BIN" -s="$session" "$@" >"$tmp_out" 2>"$tmp_err" || rc=$?
       if [[ "$rc" -ne 0 ]] && (grep -qE "is not open(, please run open first|\. Run)" "$tmp_out" "$tmp_err" 2>/dev/null); then
         rm -f "$tmp_out" "$tmp_err" "$warm_marker"
+        [[ -n "$proxy_ws" ]] || die "session '$session' closed; re-run with --tab <id|index> or --tab-match <substr>"
       else
         [[ -s "$tmp_out" ]] && cat "$tmp_out"
         [[ -s "$tmp_err" ]] && cat "$tmp_err" >&2
@@ -1800,9 +1962,8 @@ cmd_run() {
     if ! session_is_open "$session"; then
       acquire_attach_lock "$session" "$PWD"
       if ! session_is_open "$session"; then
-        local cdp_display="${explicit_cdp_url:-$(build_remote_debugging_url)}"
-        do_attach_cdp "$session" "$effective_idle" "$explicit_cdp_url" >/dev/null
-        echo "pw-chrome: attached all-tabs session '$session' -> ${cdp_display} (browser-wide CDP; tabs will NOT be auto-closed)" >&2
+        do_attach_cdp "$session" "$effective_idle" "$proxy_ws" >/dev/null
+        echo "pw-chrome: attached single-tab CDP session '$session' -> ${target_label} (tabs will NOT be auto-closed)" >&2
       fi
       release_attach_lock
       trap - EXIT INT TERM
@@ -1812,6 +1973,8 @@ cmd_run() {
 
     exec "$PW_CHROME_BIN" -s="$session" "$@"
   fi
+
+  require_playwright_cli
 
   local background=$CHROME_BACKGROUND
   [[ -n "$mode_override" ]] && background=$mode_override
@@ -1867,12 +2030,137 @@ cmd_run() {
   exec "$PW_CHROME_BIN" -s="$session" "$@"
 }
 
+# Lightweight all-tabs listing (zero Playwright attach via broker) OR session tab-list for a profile.
 cmd_tabs() {
-  if [[ $# -eq 0 || "$1" == -* ]]; then
-    cmd_run @all "$@" -- tab-list
-  else
+  if [[ $# -gt 0 && "$1" != -* && "$1" != "@all" ]]; then
     cmd_run "$@" -- tab-list
+    return $?
   fi
+  [[ "${1:-}" == "@all" ]] && shift
+
+  local cli_browser="" cli_user_data_dir="" explicit_cdp_url="" allow_protected=0 idle_timeout=""
+  local -a broker_flags=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; shift ;;
+      --all-tabs) shift ;;
+      --allow-personal|--allow-protected|--allow-all-profiles) allow_protected=1; shift ;;
+      --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
+      --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
+      --match|--url|--title|--context|--limit)
+        [[ $# -ge 2 ]] || die "$1 requires a value"
+        broker_flags+=("$1=$2")
+        shift 2
+        ;;
+      --match=*|--url=*|--title=*|--context=*|--limit=*|--keep-query|--json)
+        broker_flags+=("$1")
+        shift
+        ;;
+      *) die "unknown tabs option: $1" ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+  check_all_tabs_guard "$allow_protected"
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  run_cdp_broker tabs "$explicit_cdp_url" "$effective_idle" ${broker_flags[@]+"${broker_flags[@]}"}
+}
+
+cmd_tab_focus() {
+  local cli_browser="" cli_user_data_dir="" explicit_cdp_url="" allow_protected=0 idle_timeout=""
+  local -a broker_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; shift ;;
+      --allow-personal|--allow-protected|--allow-all-profiles) allow_protected=1; shift ;;
+      --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
+      --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
+      --tab|--match|--url|--title)
+        [[ $# -ge 2 ]] || die "$1 requires a value"
+        broker_args+=("$1=$2")
+        shift 2
+        ;;
+      --tab=*|--match=*|--url=*|--title=*|--json)
+        broker_args+=("$1")
+        shift
+        ;;
+      -*) die "unknown tab-focus option: $1" ;;
+      *) broker_args+=("$1"); shift ;;
+    esac
+  done
+  [[ ${#broker_args[@]} -gt 0 ]] || die "usage: pw-chrome tab-focus <id|index> [--match=...] [--allow-all-profiles] [--json]"
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+  check_all_tabs_guard "$allow_protected"
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  run_cdp_broker focus "$explicit_cdp_url" "$effective_idle" "${broker_args[@]}"
+}
+
+cmd_tab_close() {
+  local cli_browser="" cli_user_data_dir="" explicit_cdp_url="" allow_protected=0 idle_timeout=""
+  local -a broker_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; shift ;;
+      --allow-personal|--allow-protected|--allow-all-profiles) allow_protected=1; shift ;;
+      --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
+      --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
+      --json) broker_args+=("$1"); shift ;;
+      -*) die "unknown tab-close option: $1" ;;
+      *) broker_args+=("$1"); shift ;;
+    esac
+  done
+  [[ ${#broker_args[@]} -gt 0 ]] || die "usage: pw-chrome tab-close <id|index>... [--allow-all-profiles] [--json]"
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+  check_all_tabs_guard "$allow_protected"
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  run_cdp_broker close "$explicit_cdp_url" "$effective_idle" "${broker_args[@]}"
+}
+
+cmd_tab_new() {
+  local cli_browser="" cli_user_data_dir="" explicit_cdp_url="" allow_protected=0 idle_timeout=""
+  local -a broker_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
+      --browser=*) cli_browser=${1#*=}; shift ;;
+      --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
+      --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; shift ;;
+      --allow-personal|--allow-protected|--allow-all-profiles) allow_protected=1; shift ;;
+      --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
+      --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
+      --json) broker_args+=("$1"); shift ;;
+      -*) die "unknown tab-new option: $1" ;;
+      *) broker_args+=("$1"); shift ;;
+    esac
+  done
+
+  load_config "$cli_browser" "$cli_user_data_dir"
+  check_all_tabs_guard "$allow_protected"
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  run_cdp_broker new "$explicit_cdp_url" "$effective_idle" ${broker_args[@]+"${broker_args[@]}"}
 }
 
 cmd_endpoint() {
@@ -1886,7 +2174,7 @@ cmd_endpoint() {
     shift
   fi
 
-  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url="" json_out=0
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url="" tab_sel="" tab_match="" unsafe_attach_all=0 json_out=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
@@ -1911,6 +2199,11 @@ cmd_endpoint() {
         esac
         shift
         ;;
+      --tab) [[ $# -ge 2 ]] || die "--tab requires a value"; tab_sel=$2; shift 2 ;;
+      --tab=*) tab_sel=${1#*=}; shift ;;
+      --tab-match) [[ $# -ge 2 ]] || die "--tab-match requires a value"; tab_match=$2; shift 2 ;;
+      --tab-match=*) tab_match=${1#*=}; shift ;;
+      --unsafe-attach-all-tabs) unsafe_attach_all=1; shift ;;
       --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; all_tabs=1; shift 2 ;;
       --cdp-url=*) explicit_cdp_url=${1#*=}; all_tabs=1; shift ;;
       --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
@@ -1952,7 +2245,7 @@ cmd_endpoint() {
   local scope=$CHROME_SESSION_SCOPE
   [[ "$shared_session" == "1" ]] && scope="profile"
 
-  local session_mode="session" dir="" name="" cdp_display=""
+  local session_mode="session" dir="" name="" cdp_display="" target_json="null"
   if [[ "$all_tabs" == "1" ]]; then
     if [[ "$keep_open_override" == "temp" ]]; then
       die "refusing --close-on-stop on all-tabs CDP session (all-tabs mode never auto-closes browser tabs)"
@@ -1960,14 +2253,42 @@ cmd_endpoint() {
     check_all_tabs_guard "$allow_protected"
     session_mode="all-tabs"
     name="@all"
-    cdp_display="${explicit_cdp_url:-$(build_remote_debugging_url)}"
-    [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+
+    local proxy_ws="" short_id="" target_label=""
+    if [[ -n "$tab_sel" || -n "$tab_match" ]]; then
+      local proxy_json
+      proxy_json=$(resolve_broker_proxy_target "$explicit_cdp_url" "$effective_idle" "$tab_sel" "$tab_match")
+      proxy_ws=$(jq -r '.wsUrl // empty' <<<"$proxy_json")
+      short_id=$(jq -r '.target.shortId // empty' <<<"$proxy_json")
+      target_json=$(jq -c '.target // null' <<<"$proxy_json")
+      target_label=$(jq -r '"\(.target.shortId) [\(.target.index)] \(.target.title // "(untitled)")"' <<<"$proxy_json")
+      [[ -n "$proxy_ws" ]] || die "CDP broker did not return a single-tab proxy URL"
+      cdp_display=$proxy_ws
+      [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope" "$short_id")
+    elif [[ "$unsafe_attach_all" == "1" ]]; then
+      if [[ -n "$explicit_cdp_url" ]]; then
+        proxy_ws=$explicit_cdp_url
+      else
+        if ! remote_debugging_available; then
+          local port_path inspect_url
+          port_path=$(devtools_active_port_path)
+          inspect_url=$(remote_debugging_inspect_url)
+          die "remote debugging is not enabled for '$CHROME_BROWSER' (missing $port_path). Open ${inspect_url} in your browser and enable \"Allow remote debugging for this browser instance\", or pass --cdp-url <url>"
+        fi
+        proxy_ws=$(build_remote_debugging_url)
+      fi
+      cdp_display=$proxy_ws
+      target_label=$proxy_ws
+      [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+    else
+      die "all-tabs endpoint requires --tab <id|index> or --tab-match <substr> so ONLY one tab is attached (prevents freezing Chrome). Use 'pw-chrome tabs --allow-all-profiles' to list tabs first"
+    fi
 
     if ! session_is_open "$session"; then
       acquire_attach_lock "$session" "$PWD"
       if ! session_is_open "$session"; then
-        do_attach_cdp "$session" "$effective_idle" "$explicit_cdp_url" >/dev/null
-        echo "pw-chrome: attached all-tabs session '$session' -> ${cdp_display} (browser-wide CDP; tabs will NOT be auto-closed)" >&2
+        do_attach_cdp "$session" "$effective_idle" "$proxy_ws" >/dev/null
+        echo "pw-chrome: attached single-tab CDP session '$session' -> ${target_label} (tabs will NOT be auto-closed)" >&2
       fi
       release_attach_lock
       trap - EXIT INT TERM
@@ -2029,6 +2350,7 @@ cmd_endpoint() {
       --arg profile_dir "$dir" \
       --arg profile_name "$name" \
       --arg cdp_url "$cdp_display" \
+      --argjson target "$target_json" \
       '{
         session: $session,
         mode: $mode,
@@ -2036,7 +2358,9 @@ cmd_endpoint() {
         playwright_lib: $playwright_lib,
         profile_dir: $profile_dir,
         profile_name: $profile_name
-      } + (if $cdp_url != "" then { cdp_url: $cdp_url } else {} end)'
+      }
+      + (if $cdp_url != "" then { cdp_url: $cdp_url } else {} end)
+      + (if $target != null then { target: $target } else {} end)'
   else
     printf '%s\n' "$srv_endpoint"
   fi
@@ -2072,14 +2396,18 @@ cmd_detach() {
     shift
   fi
 
-  local cli_browser="" cli_user_data_dir="" session="" close_tabs=0 close_popups_override="" shared_session=0
+  local cli_browser="" cli_user_data_dir="" explicit_cdp_url="" session="" close_tabs=0 close_popups_override="" shared_session=0 keep_broker=0 stop_broker=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
       --browser=*) cli_browser=${1#*=}; shift ;;
       --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
       --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; all_tabs=1; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; all_tabs=1; shift ;;
       --all-tabs) all_tabs=1; shift ;;
+      --keep-broker) keep_broker=1; shift ;;
+      --stop-broker) stop_broker=1; shift ;;
       --mode)
         [[ $# -ge 2 ]] || die "--mode requires a value"
         case "$(lower "$2")" in
@@ -2117,23 +2445,41 @@ cmd_detach() {
   local scope=$CHROME_SESSION_SCOPE
   [[ "$shared_session" == "1" ]] && scope="profile"
 
-  if [[ -z "$session" ]]; then
-    if [[ "$all_tabs" == "1" ]]; then
-      session=$(default_all_tabs_session_name "$scope")
-    else
-      [[ -n "$profile" ]] || die "usage: pw-chrome detach <profile|@all> [options] (or pass --session NAME)"
-      local resolved dir name alias_name
-      resolved=$(resolve_profile "$profile")
-      IFS=$'\t' read -r dir name alias_name <<<"$resolved"
-      session=$(default_session_name "$dir" "$name" "$scope")
+  if [[ "$all_tabs" == "1" && -z "$session" ]]; then
+    if [[ "$close_tabs" == "1" ]]; then
+      die "refusing --close-tabs on all-tabs CDP session (would risk closing user tabs); detach without --close-tabs or close specific tabs via 'pw-chrome tab-close <id>'"
     fi
+    # Detach any open all-tabs proxy sessions in current workspace, then stop broker unless --keep-broker.
+    if command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
+      local cur_list sess
+      cur_list=$("$PW_CHROME_BIN" list --json 2>/dev/null || echo '{"browsers":[]}')
+      while IFS= read -r sess; do
+        [[ -n "$sess" ]] || continue
+        if [[ "$(session_recorded_mode "$sess" "$PWD")" == "all-tabs" ]]; then
+          detach_session_in_cwd "$sess" 0 0 "" >/dev/null 2>&1 || true
+          remove_conversation_session "$sess" "$PWD" "" 0
+        fi
+      done < <(jq -r '(.browsers // [])[] | select(.status == "open") | .name' <<<"$cur_list")
+    fi
+    if [[ "$keep_broker" != "1" ]] && command -v "$PW_CHROME_NODE_BIN" >/dev/null 2>&1 && [[ -f "$PW_CHROME_BROKER_SCRIPT" ]]; then
+      run_cdp_broker stop "$explicit_cdp_url" "$CHROME_IDLE_TIMEOUT_MS" >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+
+  if [[ -z "$session" ]]; then
+    [[ -n "$profile" ]] || die "usage: pw-chrome detach <profile|@all> [options] (or pass --session NAME)"
+    local resolved dir name alias_name
+    resolved=$(resolve_profile "$profile")
+    IFS=$'\t' read -r dir name alias_name <<<"$resolved"
+    session=$(default_session_name "$dir" "$name" "$scope")
   fi
 
   local recorded_mode
   recorded_mode=$(session_recorded_mode "$session" "$PWD")
   if [[ "$all_tabs" == "1" || "$recorded_mode" == "all-tabs" ]]; then
     if [[ "$close_tabs" == "1" ]]; then
-      die "refusing --close-tabs on all-tabs CDP session '$session' (would risk closing user tabs); detach without --close-tabs or close specific tabs via 'tab-close <index>'"
+      die "refusing --close-tabs on all-tabs CDP session '$session' (would risk closing user tabs); detach without --close-tabs or close specific tabs via 'pw-chrome tab-close <id>'"
     fi
     close_popups=0
   fi
@@ -2141,6 +2487,9 @@ cmd_detach() {
   local rc=0
   detach_session_in_cwd "$session" "$close_tabs" "$close_popups" "" || rc=$?
   remove_conversation_session "$session" "$PWD" "" "$close_tabs"
+  if [[ "$stop_broker" == "1" ]] && command -v "$PW_CHROME_NODE_BIN" >/dev/null 2>&1 && [[ -f "$PW_CHROME_BROKER_SCRIPT" ]]; then
+    run_cdp_broker stop "$explicit_cdp_url" "$CHROME_IDLE_TIMEOUT_MS" >/dev/null 2>&1 || true
+  fi
   exit "$rc"
 }
 
@@ -2254,6 +2603,7 @@ cmd_cleanup() {
         echo "pw-chrome: note: $other_count untracked open session(s) remain in other workspaces (run 'playwright-cli list --all' to inspect)" >&2
       fi
     fi
+    stop_all_cdp_brokers
     return 0
   fi
 
@@ -2381,15 +2731,28 @@ main() {
       ;;
     run)
       require_cmd jq
-      require_playwright_cli
       shift
       cmd_run "$@"
       ;;
     tabs)
       require_cmd jq
-      require_playwright_cli
       shift
       cmd_tabs "$@"
+      ;;
+    tab-focus)
+      require_cmd jq
+      shift
+      cmd_tab_focus "$@"
+      ;;
+    tab-close)
+      require_cmd jq
+      shift
+      cmd_tab_close "$@"
+      ;;
+    tab-new)
+      require_cmd jq
+      shift
+      cmd_tab_new "$@"
       ;;
     endpoint)
       require_cmd jq
@@ -2399,7 +2762,6 @@ main() {
       ;;
     detach)
       require_cmd jq
-      require_playwright_cli
       shift
       cmd_detach "$@"
       ;;
@@ -2417,7 +2779,7 @@ main() {
       [[ -n "$sub" ]]
       ;;
     *)
-      die "unknown subcommand: $sub (try: profiles, init, config, attach, run, tabs, endpoint, detach, cleanup, stop-hook)"
+      die "unknown subcommand: $sub (try: profiles, init, config, attach, run, tabs, tab-focus, tab-close, tab-new, endpoint, detach, cleanup, stop-hook)"
       ;;
   esac
 }

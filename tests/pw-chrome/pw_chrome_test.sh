@@ -530,7 +530,38 @@ inter_calls=$(cat "$LOG")
 assert_true '[[ "$inter_calls" == *"ARGS=attach --extension=chrome-beta --session=pick-s "* && "$inter_calls" == *"|BG=|TOK=|"* ]]' \
   "--interactive skips tokens.env and forces foreground picker UI"
 
-# 11. All-Tabs CDP mode pre-flight, guardrails, tabs, endpoint, and --cdp-url.
+# 11. All-Tabs CDP mode pre-flight, guardrails, zero-freeze broker, single-tab proxy, and --cdp-url.
+FAKE_BROKER="$TMP_DIR/fake-broker.mjs"
+BROKER_LOG="$TMP_DIR/broker.log"
+cat > "$FAKE_BROKER" <<'EOF'
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const logFile = process.env.PW_TEST_BROKER_LOG;
+if (logFile) fs.appendFileSync(logFile, args.join(" ") + "\n");
+const cmd = args[0];
+if (cmd === "tabs") {
+  if (args.includes("--json")) {
+    console.log(JSON.stringify({ ok: true, total: 2, matched: 2, count: 2, tabs: [{ index: 0, targetId: "T0001ABCDEF", shortId: "T0001ABC", title: "Home", url: "https://example.test" }] }));
+  } else {
+    console.log("IDX  CTX     ID        TITLE  URL\n0    CTX001  T0001ABC  Home   https://example.test");
+  }
+} else if (cmd === "focus") {
+  console.log("focused [0] T0001ABC Home (https://example.test)");
+} else if (cmd === "close") {
+  console.log("closed [0] T0001ABC Home (https://example.test)");
+} else if (cmd === "new") {
+  console.log("opened TNEW0001 (TNEW0001) https://new.test");
+} else if (cmd === "proxy-url") {
+  console.log(JSON.stringify({
+    ok: true,
+    target: { index: 0, targetId: "T0001ABCDEF", shortId: "T0001ABC", title: "Home", url: "https://example.test" },
+    wsUrl: "ws://127.0.0.1:45555/cdp/faketok/T0001ABCDEF"
+  }));
+} else if (cmd === "stop") {
+  console.log(JSON.stringify({ ok: true, stopped: true }));
+}
+EOF
+
 cfg_rd_off=$("${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
   PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
   PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" config)
@@ -540,7 +571,7 @@ assert_true 'jq -e '\''.remote_debugging.available == false and .allow_all_tabs 
 rd_err=""
 rd_err=$("${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
   PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
-  PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" attach @all --allow-all-profiles 2>&1 || true)
+  PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" attach @all --unsafe-attach-all-tabs --allow-all-profiles 2>&1 || true)
 assert_true '[[ "$rd_err" == *"DevToolsActivePort"* && "$rd_err" == *"chrome://inspect/#remote-debugging"* ]]' \
   "all-tabs attach fails with actionable chrome://inspect/#remote-debugging hint when DevToolsActivePort is missing"
 
@@ -561,36 +592,67 @@ assert_true '[[ "$prot_all_err" == *"refusing all-tabs CDP attach"* && "$prot_al
 assert_true '! "${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" run Work --all-tabs --allow-all-profiles tab-list >/dev/null 2>&1' \
   "combining a profile name with --all-tabs is rejected"
 
-assert_true '! "${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" attach @all --allow-all-profiles --close-on-stop >/dev/null 2>&1' \
+assert_true '! "${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" attach @all --tab=0 --allow-all-profiles --close-on-stop >/dev/null 2>&1' \
   "--close-on-stop is rejected in all-tabs mode"
 
+no_tab_err=""
+no_tab_err=$("${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
+  PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
+  PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" run @all --allow-all-profiles snapshot 2>&1 || true)
+assert_true '[[ "$no_tab_err" == *"--tab"* && "$no_tab_err" == *"--tab-match"* ]]' \
+  "all-tabs Playwright commands refuse raw full-browser attach without --tab or --tab-match"
+
 : > "$LOG"
-"${CLEAN_ENV[@]}" ANTIGRAVITY_CONVERSATION_ID="conv-all-1" \
+: > "$BROKER_LOG"
+tabs_out=$("${CLEAN_ENV[@]}" ANTIGRAVITY_CONVERSATION_ID="conv-all-1" \
   PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
   PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
   PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" XDG_CACHE_HOME="$TMP_DIR/cache" \
-  bash "$PW_CHROME_SCRIPT" tabs --allow-all-profiles >/dev/null 2>"$TMP_DIR/all.err"
-all_calls=$(cat "$LOG")
-assert_true '[[ "$all_calls" == *"ARGS=attach --cdp=remote-debugging://chrome-beta?userDataDir="*" --session=chrome-beta-all-conval --idle-timeout=3600000|DIR=|UD=|BG=|TOK=|OUT=${TMP_DIR}/cache/pw-chrome|INIT=|RESUME="* && "$all_calls" == *"ARGS=-s=chrome-beta-all-conval tab-list|"* && "$(cat "$TMP_DIR/all.err")" == *"tabs will NOT be auto-closed"* ]]' \
-  "pw-chrome tabs attaches via browser-wide CDP with clean env and runs tab-list"
+  PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
+  bash "$PW_CHROME_SCRIPT" tabs --allow-all-profiles --match=Home)
+assert_true '[[ "$tabs_out" == *"T0001ABC"* && ! -s "$LOG" ]] && grep -q "^tabs .*--match=Home" "$BROKER_LOG"' \
+  "pw-chrome tabs queries zero-freeze broker directly without invoking playwright-cli"
 
 : > "$LOG"
+: > "$BROKER_LOG"
+"${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
+  PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
+  PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" \
+  PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
+  bash "$PW_CHROME_SCRIPT" tab-focus T0001ABC --allow-all-profiles >/dev/null
+"${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
+  PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
+  PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" \
+  PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
+  bash "$PW_CHROME_SCRIPT" tab-close T0001ABC --allow-all-profiles >/dev/null
+"${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
+  PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
+  PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" \
+  PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
+  bash "$PW_CHROME_SCRIPT" tab-new https://new.test --allow-all-profiles >/dev/null
+assert_true '[[ ! -s "$LOG" ]] && grep -q "^focus .*T0001ABC" "$BROKER_LOG" && grep -q "^close .*T0001ABC" "$BROKER_LOG" && grep -q "^new .*https://new.test" "$BROKER_LOG"' \
+  "tab-focus, tab-close, and tab-new execute directly via broker with zero Playwright attach"
+
+: > "$LOG"
+: > "$BROKER_LOG"
 "${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
   PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
   PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" XDG_CACHE_HOME="$TMP_DIR/cache" \
-  bash "$PW_CHROME_SCRIPT" run --all-tabs --cdp-url="http://127.0.0.1:9222" --allow-all-profiles --session=cdp-custom tab-select 2 >/dev/null 2>/dev/null
+  PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
+  bash "$PW_CHROME_SCRIPT" run @all --tab=T0001ABC --cdp-url="http://127.0.0.1:9222" --allow-all-profiles --session=cdp-custom snapshot >/dev/null 2>"$TMP_DIR/all.err"
 cdp_custom_calls=$(cat "$LOG")
-assert_true '[[ "$cdp_custom_calls" == *"ARGS=attach --cdp=http://127.0.0.1:9222 --session=cdp-custom "* && "$cdp_custom_calls" == *"ARGS=-s=cdp-custom tab-select 2|"* ]]' \
-  "--cdp-url connects directly to an explicit CDP endpoint"
+assert_true '[[ "$cdp_custom_calls" == *"ARGS=attach --cdp=ws://127.0.0.1:45555/cdp/faketok/T0001ABCDEF --session=cdp-custom "* && "$cdp_custom_calls" == *"|DIR=|UD=|BG=|TOK=|OUT=${TMP_DIR}/cache/pw-chrome|INIT=|RESUME="* && "$cdp_custom_calls" == *"ARGS=-s=cdp-custom snapshot|"* && "$(cat "$TMP_DIR/all.err")" == *"tabs will NOT be auto-closed"* ]] && grep -q "^proxy-url .*--cdp-url=http://127.0.0.1:9222.*--tab=T0001ABC" "$BROKER_LOG"' \
+  "run @all --tab attaches Playwright via single-tab filtered broker proxy URL with clean env"
 
 ep_all_json=$("${CLEAN_ENV[@]}" ANTIGRAVITY_CONVERSATION_ID="conv-all-ep" \
   PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
   PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
   PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" XDG_CACHE_HOME="$TMP_DIR/cache" \
+  PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
   PW_TEST_SERVERS_JSON='{"title":"ep-all","endpoint":"/tmp/fake-cdp.sock","playwrightLib":"/tmp/fake-pw-lib"}' \
-  bash "$PW_CHROME_SCRIPT" endpoint @all --allow-all-profiles --session=ep-all --json 2>/dev/null)
-assert_true 'jq -e '\''.session == "ep-all" and .mode == "all-tabs" and .profile_name == "@all" and .endpoint == "/tmp/fake-cdp.sock" and (.cdp_url | startswith("remote-debugging://"))'\'' <<<"$ep_all_json" >/dev/null 2>&1' \
-  "endpoint @all --json exposes mode=all-tabs and cdp_url metadata"
+  bash "$PW_CHROME_SCRIPT" endpoint @all --tab-match=Home --allow-all-profiles --session=ep-all --json 2>/dev/null)
+assert_true 'jq -e '\''.session == "ep-all" and .mode == "all-tabs" and .profile_name == "@all" and .endpoint == "/tmp/fake-cdp.sock" and .target.shortId == "T0001ABC" and (.cdp_url | startswith("ws://127.0.0.1:"))'\'' <<<"$ep_all_json" >/dev/null 2>&1' \
+  "endpoint @all --tab-match --json exposes mode=all-tabs, target metadata, and broker proxy URL"
 
 # 12. Safety invariant: all-tabs sessions NEVER close browser tabs on detach, stop-hook, or cleanup --all --close-tabs.
 assert_true '! "${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_BIN="$FAKE_BIN/playwright-cli" bash "$PW_CHROME_SCRIPT" detach @all --session=ep-all --close-tabs >/dev/null 2>&1' \
@@ -600,13 +662,15 @@ assert_true '! "${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_
   "detach --session=<all-tabs-session> --close-tabs is also refused via recorded session mode"
 
 : > "$LOG"
+: > "$BROKER_LOG"
 "${CLEAN_ENV[@]}" PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
   PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" \
+  PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
   PW_TEST_OPEN_SESSIONS='{"name":"ep-all","status":"open"}' \
-  bash "$PW_CHROME_SCRIPT" detach @all --session=ep-all >/dev/null
+  bash "$PW_CHROME_SCRIPT" detach @all >/dev/null
 all_detach_calls=$(cat "$LOG")
-assert_true '[[ "$all_detach_calls" == *"ARGS=-s=ep-all detach|"* && "$all_detach_calls" != *"--close-tabs"* && "$all_detach_calls" != *"run-code"* ]]' \
-  "detach @all detaches cleanly without --close-tabs or popup-closing JS"
+assert_true '[[ "$all_detach_calls" == *"ARGS=-s=ep-all detach|"* && "$all_detach_calls" != *"--close-tabs"* && "$all_detach_calls" != *"run-code"* ]] && grep -q "^stop " "$BROKER_LOG"' \
+  "detach @all detaches open all-tabs proxy sessions cleanly (no --close-tabs) and stops broker"
 
 (
   cd "$WORK_A"
@@ -614,7 +678,8 @@ assert_true '[[ "$all_detach_calls" == *"ARGS=-s=ep-all detach|"* && "$all_detac
     PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
     PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \
     PW_CHROME_BIN="$FAKE_BIN/playwright-cli" PW_TEST_LOG="$LOG" XDG_CACHE_HOME="$TMP_DIR/cache" \
-    bash "$PW_CHROME_SCRIPT" attach @all --allow-all-profiles --session=mix-all >/dev/null 2>/dev/null
+    PW_CHROME_BROKER_SCRIPT="$FAKE_BROKER" PW_TEST_BROKER_LOG="$BROKER_LOG" \
+    bash "$PW_CHROME_SCRIPT" attach @all --tab=0 --allow-all-profiles --session=mix-all >/dev/null 2>/dev/null
   "${CLEAN_ENV[@]}" ANTIGRAVITY_CONVERSATION_ID="conv-mix-1" \
     PW_CHROME_USER_DATA_DIR="$CHROME_UD" PW_CHROME_CONFIG_FILE="$CFG" \
     PW_CHROME_LOCAL_CONFIG_FILE="$LOCAL_CFG" PW_CHROME_TOKENS_FILE="$TOKENS" \

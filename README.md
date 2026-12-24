@@ -3,7 +3,7 @@
 Multi-profile Chrome / Edge automation skill and CLI wrapper powered by `@playwright/cli`, supporting two complementary control modes:
 
 1. **Session Tab Group mode (default)** — Playwright Extension per-profile isolation (`pw-chrome run <profile> --session=<slug> ...`), with `--resume` grey-group reattachment and `--interactive` tab picking.
-2. **All-Tabs CDP mode (`@all` / `--all-tabs`)** — browser-wide Chrome remote debugging (`remote-debugging://chrome`) to inspect, switch, control, or organize **every open tab** in Chrome (`pw-chrome tabs`, `pw-chrome run @all ...`, `node pw-helper.mjs tabs`), with strict guardrails that never auto-close user tabs.
+2. **All-Tabs CDP mode (`@all` / `--all-tabs`)** — zero-dependency local CDP broker (`scripts/pw-cdp-broker.mjs`) over Chrome remote debugging (`DevToolsActivePort` / `--cdp-url`) to list, search, focus, open, close, or attach Playwright to **a single chosen existing tab** without ever sending global `Target.setAutoAttach` (stays instant even with 500+ open tabs, never wakes sleeping tabs, and never auto-closes user tabs).
 
 Designed for coding agents (Antigravity, Claude Code, Codex) and developers who need to drive authenticated local browser sessions safely:
 
@@ -69,10 +69,12 @@ skills/pw-chrome/
   scripts/
     pw-chrome
     pw-chrome-setup.py
+    pw-cdp-broker.mjs
     pw-helper.mjs
 tests/pw-chrome/
   run.sh
   pw_chrome_test.sh
+  pw_cdp_broker_test.mjs
   pw_helper_test.mjs
   test_setup.py
 evals/pw-chrome/

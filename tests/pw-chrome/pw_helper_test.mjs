@@ -340,7 +340,7 @@ fi
   await allConn.detach();
   const loggedLines = fs.readFileSync(argLogPath, "utf8").trim().split("\n");
   assert.ok(loggedLines[0].includes("endpoint Work --session=work-s --resume --json"));
-  assert.ok(loggedLines[1].includes("endpoint @all --session=all-s --allow-all-profiles --json"));
+  assert.ok(loggedLines[1].includes("endpoint @all --session=all-s --tab-match=pw-chrome --allow-all-profiles --json"));
   assert.ok(loggedLines[2] === "detach @all --session=all-s");
 
   console.log("PASS: pw_helper_test.mjs (all assertions passed)");

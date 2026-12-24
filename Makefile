@@ -12,6 +12,7 @@ lint:
 	@python3 -m py_compile skills/pw-chrome/scripts/pw-chrome-setup.py tests/pw-chrome/test_setup.py
 	@if command -v node >/dev/null 2>&1; then \
 		node --check skills/pw-chrome/scripts/pw-helper.mjs; \
+		node --check skills/pw-chrome/scripts/pw-cdp-broker.mjs; \
 	fi
 	@if command -v jq >/dev/null 2>&1; then \
 		jq empty evals/pw-chrome/evals.json; \

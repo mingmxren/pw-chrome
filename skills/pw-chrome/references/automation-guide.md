@@ -106,7 +106,7 @@ try {
 
 - **双模式隔离边界**：
   - **Session Tab Group 模式（默认）**：attach 时同时注入 `PLAYWRIGHT_MCP_PROFILE_DIR_NAME=<dir>`（传给 Chrome `--profile-directory=<dir>`）和该 Profile 专属的 `PLAYWRIGHT_MCP_EXTENSION_TOKEN`，各 Profile 物理隔离；支持 `--resume`（`PLAYWRIGHT_MCP_RESUME_SESSION=1`）静默续接同名唯一灰色标签组，以及 `--interactive`（跳过 Token 并前台弹窗）手动勾选该 Profile 内已有页签/标签组。
-  - **All-Tabs CDP 模式（`@all` / `--all-tabs`）**：通过 `remote-debugging://<browser>`（读取 `DevToolsActivePort`）或 `--cdp-url` 直连整个浏览器进程，**直接可见并操控所有已打开 Profile 的全部标签页**；不注入 `beforeunload`/弹窗脚本，`detach`/`cleanup`/`stop-hook` 仅断开连接、永不自动关闭任何标签页。
+  - **All-Tabs CDP 模式（`@all` / `--all-tabs`）**：通过内置零依赖 `scripts/pw-cdp-broker.mjs` 保活单条浏览器级 WebSocket（读取 `DevToolsActivePort` 或 `--cdp-url`），**绝不向 Chrome 发全量 `Target.setAutoAttach`**——`tabs` / `tab-focus` / `tab-close` / `tab-new` 走原生 `Target.*` 元数据 RPC（几百个 Tab 也 < 50ms、不唤醒休眠页）；需要对某 1 个已有 Tab 跑完整 Playwright 操作时，通过 `--tab=<id|index>` 或 `--tab-match=<substr>` 走 Broker 的单 Tab 过滤 CDP 代理，仅 attach 那 1 个 Tab，其余几百个 Tab 纹丝不动。不注入 `beforeunload`/弹窗脚本，`detach`/`cleanup`/`stop-hook` 仅断开连接、永不自动关闭任何标签页。
 - **同 Profile 多会话隔离**：同一 Profile 支持同时开多个独立 Tab Group（共享登录态、不串标签页）。即使省略 `--session`，默认 `session_scope: "auto"` 也会按当前会话 ID（`ANTIGRAVITY_CONVERSATION_ID` / `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID`）追加 6 位短后缀隔离；需跨会话共享时传 `--shared-session`。
 - **弹窗回收与 `beforeunload` 屏蔽**：默认通过 `PLAYWRIGHT_MCP_INIT_SCRIPT`（`~/.cache/pw-chrome/init-session.js`）仅对 Playwright 受控标签页注入脚本，屏蔽离开确认弹窗并追踪 `window.open` / `<a target="_blank">` 窗口句柄，在 `detach --close-tabs` 与 `stop-hook` 时跨 frame 一起关闭子弹窗，避免 Chrome 残留灰色孤儿 Tab Group（如需测试离开弹窗传 `--allow-beforeunload`；禁用弹窗回收传 `--no-close-popups`）。
 - **热路径免重复探活**：已连接过的 `(session, cwd)` 会记录 warm 标记，后续 `pw-chrome run` 单次直调 `playwright-cli`；若守护进程意外退出会自动检测 `is not open` 并无感重连。

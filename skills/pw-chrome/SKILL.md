@@ -53,32 +53,34 @@ python3 "$S/pw-chrome-setup.py" doctor
    - **持久展示页（`--foreground` / `--keep-open`）**：跨回合保留；确认不再需要时传 `--close-on-stop` 或 `detach --close-tabs`。
    - 清理遗留 session 可运行 `pw-chrome cleanup` 或 `pw-chrome cleanup --all`。
 
-## 模式 2：All-Tabs CDP（直接操控 Chrome 所有已有 Tab）
+## 模式 2：All-Tabs CDP（零卡顿 Broker + 单 Tab 精准代理）
 
-当用户要**查看、查找、操作或整理浏览器里已打开的任意标签页**（不局限于某个 session Tab Group）时使用：
+当用户要**查看、查找、切换、关闭或操控浏览器里已打开的任意标签页**（即使 Chrome 已开几百个 Tab 也不卡顿）时使用。底层内置零依赖 `scripts/pw-cdp-broker.mjs` 保活单条浏览器级 CDP WebSocket，**绝不向 Chrome 发全量 `Target.setAutoAttach`**，因此不会唤醒休眠页：
 
 ```bash
-# 列出当前 Chrome 内所有已打开的 Tab（若配置了 protected_profiles，需用户明确同意后加 --allow-all-profiles）
-pw-chrome tabs --allow-all-profiles
-# 或使用结构化 JSON 列表 / 关键词筛选（脱敏，不含 URL query）
+# 1. 轻量枚举 / 筛选全浏览器所有已打开 Tab（< 50ms，0 个 Tab 被 attach；若配置了 protected_profiles 需经用户同意加 --allow-all-profiles）
+pw-chrome tabs --allow-all-profiles [--match='github'] [--context=<ctx>] [--limit=30] [--json]
+# 或通过 pw-helper.mjs 输出结构化 JSON：
 node "$S/pw-helper.mjs" tabs @all --allow-all-profiles [--match='github']
 
-# 直接选中并操作某个已有 Tab（index 来自 tab-list / tabs 输出）
-pw-chrome run @all --allow-all-profiles tab-select 3
-pw-chrome run @all --allow-all-profiles snapshot
-# 或直接用 pw-helper.mjs 按 URL/标题匹配已有 Tab 做探针或直连脚本
-node "$S/pw-helper.mjs" probe @all --allow-all-profiles --tab-match='github'
+# 2. 轻量切焦点 / 关闭指定 Tab / 新开 Tab（< 20ms，支持表中的短 ID 前缀或序号 IDX）
+pw-chrome tab-focus <id|index> --allow-all-profiles
+pw-chrome tab-close <id|index>... --allow-all-profiles
+pw-chrome tab-new 'https://example.com' --allow-all-profiles
 
-# 仅关闭明确指定的单个 Tab
-pw-chrome run @all --allow-all-profiles tab-close 5
+# 3. 对「某 1 个已有 Tab」启用完整 playwright-cli / pw-helper.mjs（Broker 单 Tab 过滤代理，其余几百个 Tab 纹丝不动）
+pw-chrome run @all --tab=<id|index> --allow-all-profiles snapshot
+pw-chrome run @all --tab-match='github' --allow-all-profiles eval 'document.title'
+node "$S/pw-helper.mjs" probe @all --tab-match='github' --allow-all-profiles
 
-# 结束时只断开调试连接，绝不关闭用户标签页
+# 4. 结束时断开连接并停止 Broker（绝不关闭任何用户标签页）
 pw-chrome detach @all
 ```
 
 - 也可把 `@all` 写成 `--all-tabs`（或 `--mode=all-tabs`），或对独立 `--remote-debugging-port` 进程传 `--cdp-url=http://127.0.0.1:9222`。
 - **All-Tabs 强制安全护栏**：
   - 因为 `remote-debugging://chrome` 暴露浏览器**所有已打开 Profile**（含 `protected_profiles`），配置了 `protected_profiles` 时默认拒绝连接，**仅在用户明确要求操控全浏览器已有 Tab 时**才传 `--allow-all-profiles`（或 `config.local.json` 中显式设置 `allow_all_tabs: true`）。
+  - 对 `@all` 执行 Playwright 操作默认要求指定 `--tab=<id|index>` 或 `--tab-match=<substr>`（走单 Tab 过滤代理，防止 Playwright 对几百个 Tab 全量 auto-attach 卡死浏览器）。
   - `detach --close-tabs`、`--close-on-stop` 在 All-Tabs 模式下会被硬拒绝；`Stop` hook 与 `cleanup` 对 All-Tabs 会话只断开连接、**永不自动关闭任何用户标签页**。
 
 **完成标准：** 通过页面单一权威信号确认目标完成；Session 模式临时会话已 `detach --close-tabs`（或按需 `--handoff` / `--keep-open`），All-Tabs 模式已 `detach @all` 断开连接。
