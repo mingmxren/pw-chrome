@@ -1,19 +1,14 @@
 # pw-chrome
 
-Multi-profile Chrome / Edge automation skill and CLI wrapper powered by `@playwright/cli`, supporting two complementary control modes:
+Zero-dependency pure Node.js CLI and Agent Skill for driving local Chrome / Edge via `@playwright/cli`, supporting two orthogonal modes:
 
-1. **Session Tab Group mode (default)** — Playwright Extension per-profile isolation (`pw-chrome run <profile> --session=<slug> ...`), with `--resume` grey-group reattachment and `--interactive` tab picking.
-2. **All-Tabs CDP mode (`@all` / `--all-tabs`)** — zero-dependency local CDP broker (`scripts/pw-cdp-broker.mjs`) over Chrome remote debugging (`DevToolsActivePort` / `--cdp-url`) to list, search, focus, open, close, or attach Playwright to **a single chosen existing tab** without ever sending global `Target.setAutoAttach` (stays instant even with 500+ open tabs, never wakes sleeping tabs, and never auto-closes user tabs).
+1. **Session Tab Group mode (default)** — Playwright Extension per-profile isolation (`pw-chrome run <profile> --session=<slug> ...`), with protected-profile guardrails, `--resume` grey-group reattachment, `--interactive` tab picker, and automatic turn-end cleanup.
+2. **All-Tabs CDP mode (`@all`)** — Built-in zero-freeze local CDP broker ([cdp-broker.mjs](skills/pw-chrome/scripts/cdp-broker.mjs)) over Chrome remote debugging (`DevToolsActivePort` / `--cdp-url`):
+   - Keeps **one** persistent browser-level CDP WebSocket alive (Chrome's confirmation dialog appears only once).
+   - **Never** sends global `Target.setAutoAttach`, so `tabs` / `tab-focus` / `tab-close` / `tab-new` stay instant even with 500+ open tabs.
+   - Exposes a single-tab filtered CDP proxy (`--tab <id|index>` / `--tab-match <substr>`) so Playwright attaches **only** to that one chosen tab and **never** auto-closes any user tab.
 
-Designed for coding agents (Antigravity, Claude Code, Codex) and developers who need to drive authenticated local browser sessions safely:
-
-- **Strong profile isolation (Session mode)**: injects both `--profile-directory` and each profile's dedicated `PLAYWRIGHT_MCP_EXTENSION_TOKEN`.
-- **Browser-wide tab management (All-Tabs mode)**: directly list, search, select, probe, or close specific existing Chrome tabs across windows via `chrome://inspect/#remote-debugging` (`DevToolsActivePort`) or `--cdp-url`, without auto-closing tabs on detach/stop.
-- **Concurrent multi-session support**: run multiple isolated tab groups on the same profile with custom `--session=<slug>` titles and colors, or resume an existing grey group with `--resume`.
-- **Background-first & popup-safe**: defaults to silent background attach, suppresses `beforeunload` dialogs on controlled tabs, and reclaims child popups on detach.
-- **Protected profile guardrails**: blocks personal profiles (e.g. `Default`) in Session mode unless `--allow-personal` is passed, and blocks All-Tabs CDP mode while `protected_profiles` are configured unless `--allow-all-profiles` (or `allow_all_tabs: true`) is explicitly set.
-- **Multi-runtime Stop hook**: cleans up temporary Session tabs at turn end (`--runtime auto|antigravity|claude|codex|generic`) while preserving `--handoff`, `--foreground`/`--keep-open`, and All-Tabs CDP sessions.
-- **Fast direct Playwright pipe**: zero-dependency `pw-helper.mjs` connects directly via `pw-chrome endpoint` (~1ms/op) with `listTabs()`/`findTabs()`, background-safe click/scroll, popup capture, DOM probing, and checkpointed step runners.
+Only requires **Node.js 18+** and **`@playwright/cli`** (no Bash wrapper, no Python, no `jq`, no npm dependencies).
 
 ## Installation
 
@@ -23,40 +18,40 @@ Install the skill globally with the `skills` CLI:
 npx skills add mingmxren/pw-chrome --global
 ```
 
-Optionally install the `~/.local/bin/pw-chrome` launcher (works even when a skill installer strips executable bits):
+Install the optional `~/.local/bin/pw-chrome` launcher:
 
 ```bash
-python3 ~/.agents/skills/pw-chrome/scripts/pw-chrome-setup.py install
+node ~/.agents/skills/pw-chrome/scripts/pw-chrome.mjs install
 ```
 
-## Quick Setup
+## Quick Start
 
-1. Run read-only diagnostics:
+1. Check readiness and prerequisites:
    ```bash
-   python3 ~/.agents/skills/pw-chrome/scripts/pw-chrome-setup.py doctor
-   ```
-2. Install prerequisites if missing: `jq`, Node.js 18+, and `@playwright/cli`:
-   ```bash
+   pw-chrome doctor
    npm install -g @playwright/cli@latest
    ```
-3. Create dedicated Chrome profiles (keep your personal `Default` profile isolated) and install the [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) in target automation profiles.
-4. Generate `~/.config/playwright-chrome/tokens.env` (`0600`) and paste each profile's extension token locally:
+2. Install the [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) in dedicated Chrome profiles, generate `0600` `~/.config/playwright-chrome/tokens.env`, and paste tokens locally:
    ```bash
    pw-chrome init
    pw-chrome profiles
    ```
-5. Configure default and protected profiles in `~/.config/playwright-chrome/config.local.json`:
+3. Set default & protected profiles:
    ```bash
-   python3 ~/.agents/skills/pw-chrome/scripts/pw-chrome-setup.py configure \
-     --default-profile Work \
-     --protect Default
+   pw-chrome configure --default-profile Work --protect Default --write
    ```
-
-For full onboarding, multi-profile recommendations, Stop hook setup, and `pw-helper.mjs` APIs, see:
-
-- `skills/pw-chrome/SKILL.md`
-- `skills/pw-chrome/references/setup.md`
-- `skills/pw-chrome/references/automation-guide.md`
+4. Run Session Tab Group mode:
+   ```bash
+   pw-chrome run Work --session=order-check goto 'https://example.com'
+   pw-chrome run Work --session=order-check snapshot
+   pw-chrome detach Work --session=order-check --close-tabs
+   ```
+5. Run All-Tabs CDP mode (enable `chrome://inspect/#remote-debugging` first):
+   ```bash
+   pw-chrome tabs --allow-protected
+   pw-chrome run @all --tab-match='GitHub' --allow-protected eval 'document.title'
+   pw-chrome detach @all
+   ```
 
 ## Repository Layout
 
@@ -65,18 +60,12 @@ skills/pw-chrome/
   SKILL.md
   references/
     setup.md
-    automation-guide.md
   scripts/
-    pw-chrome
-    pw-chrome-setup.py
-    pw-cdp-broker.mjs
-    pw-helper.mjs
+    pw-chrome.mjs     # Unified CLI (profiles, init, configure, doctor, install, run, tabs, detach, stop-hook)
+    cdp-broker.mjs    # Zero-freeze CDP broker & single-tab filtered proxy
 tests/pw-chrome/
-  run.sh
-  pw_chrome_test.sh
+  pw_chrome_test.mjs
   pw_cdp_broker_test.mjs
-  pw_helper_test.mjs
-  test_setup.py
 evals/pw-chrome/
   evals.json
 ```

@@ -1,18 +1,14 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
-const brokerScript = path.join(repoRoot, "skills/pw-chrome/scripts/pw-cdp-broker.mjs");
+const brokerScript = path.join(repoRoot, "skills/pw-chrome/scripts/cdp-broker.mjs");
 const mod = await import(pathToFileURL(brokerScript).href);
 
 /**
@@ -196,22 +192,13 @@ fs.writeFileSync(
   "utf8"
 );
 
-async function runBrokerCli(args) {
-  const { stdout } = await execFileAsync(
-    process.execPath,
-    [
-      brokerScript,
-      ...args,
-      `--state-dir=${stateDir}`,
-      "--key=test-broker",
-      "--browser=chrome",
-      `--user-data-dir=${chromeUd}`,
-      "--idle-timeout=60000",
-    ],
-    { encoding: "utf8", timeout: 15000 }
-  );
-  return stdout;
-}
+const brokerOpts = {
+  stateDir,
+  key: "test-broker",
+  browser: "chrome",
+  userDataDir: chromeUd,
+  idleTimeoutMs: 60000,
+};
 
 try {
   // 1. Large WebSocket payload (>128KB, 64-bit/16-bit frame lengths) & fragmented frames.
@@ -231,32 +218,37 @@ try {
     assert.equal(echoed.length, bigMsg.length);
     assert.equal(echoed, bigMsg);
     cws.close();
+    echoSrv.closeAllConnections?.();
     await new Promise((r) => echoSrv.close(() => r()));
   }
 
   // 2. Listing 500 tabs via detached broker daemon is instant and NEVER sends Target.setAutoAttach.
   const t0 = Date.now();
-  const listJson = JSON.parse(await runBrokerCli(["tabs", "--json"]));
+  const listJson = await mod.brokerRpc(brokerOpts, "GET", "/tabs");
   const elapsedMs = Date.now() - t0;
   assert.equal(listJson.total, 500);
   assert.equal(listJson.count, 500);
   assert.ok(elapsedMs < 5000, `expected fast list for 500 tabs, took ${elapsedMs}ms`);
   assert.ok(!listJson.tabs[42].url.includes("tok123"), "URL query stripped by default");
 
-  const filtered = JSON.parse(await runBrokerCli(["tabs", "--match=PR #42", "--keep-query", "--json"]));
+  const filtered = await mod.brokerRpc(
+    brokerOpts,
+    "GET",
+    `/tabs?${new URLSearchParams({ match: "PR #42", keepQuery: "1" })}`
+  );
   assert.equal(filtered.count, 1);
   assert.equal(filtered.tabs[0].index, 42);
   assert.ok(filtered.tabs[0].url.includes("secret=tok123"));
 
   // 3. Focus, create, and close specific tabs directly via raw CDP (0 attached tabs!).
-  const focusRes = JSON.parse(await runBrokerCli(["focus", "T0000042", "--json"]));
+  const focusRes = await mod.brokerRpc(brokerOpts, "POST", "/focus", { tab: "T0000042" });
   assert.equal(focusRes.target.index, 42);
 
-  const newRes = JSON.parse(await runBrokerCli(["new", "https://new.example/path?k=v", "--json"]));
+  const newRes = await mod.brokerRpc(brokerOpts, "POST", "/new", { url: "https://new.example/path?k=v" });
   assert.ok(newRes.targetId.startsWith("TNEW_"));
   assert.equal(newRes.url, "https://new.example/path");
 
-  const closeRes = JSON.parse(await runBrokerCli(["close", newRes.targetId, "--json"]));
+  const closeRes = await mod.brokerRpc(brokerOpts, "POST", "/close", { tabs: [newRes.targetId] });
   assert.equal(closeRes.count, 1);
   assert.equal(closeRes.closed[0].targetId, newRes.targetId);
 
@@ -270,7 +262,7 @@ try {
   assert.equal(fakeChrome.attachedSessions.size, 0, "listing/focus/close must attach 0 tabs");
 
   // 4. Single-tab filtered CDP proxy attaches ONLY Tab #42 out of 500!
-  const proxyInfo = JSON.parse(await runBrokerCli(["proxy-url", "--match=PR #42", "--json"]));
+  const proxyInfo = await mod.brokerRpc(brokerOpts, "POST", "/proxy-url", { match: "PR #42" });
   assert.equal(proxyInfo.target.index, 42);
   assert.ok(proxyInfo.wsUrl.startsWith("ws://127.0.0.1:"));
 
@@ -360,12 +352,12 @@ try {
   assert.equal(fakeChrome.attachedSessions.size, 0, "abrupt proxy close must detach Tab #42");
 
   // 5. Broker status & clean stop (verify daemon process actually exits, not stuck on closed sockets).
-  const st = JSON.parse(await runBrokerCli(["status", "--json"]));
-  assert.equal(st.running, true);
+  const st = await mod.brokerStatus(stateDir, "test-broker");
+  assert.ok(st && st.ok === true);
   assert.ok(Number.isFinite(st.pid) && st.pid > 0);
   assert.equal(st.activeProxies, 0);
 
-  const stopRes = JSON.parse(await runBrokerCli(["stop", "--json"]));
+  const stopRes = await mod.stopBroker(stateDir, "test-broker");
   assert.equal(stopRes.stopped, true);
   assert.ok(!fs.existsSync(path.join(stateDir, "cdp-brokers", "test-broker.json")));
   assert.throws(
@@ -376,7 +368,7 @@ try {
   console.log("PASS: pw_cdp_broker_test.mjs (all assertions passed, 500-tab zero-freeze verified)");
 } finally {
   try {
-    await runBrokerCli(["stop"]);
+    await mod.stopBroker(stateDir, "test-broker");
   } catch {}
   await fakeChrome.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
- * pw-cdp-broker.mjs - Zero-dependency on-demand Chrome CDP Broker & Single-Tab Filtered Proxy.
+ * cdp-broker.mjs - Zero-dependency Chrome CDP Broker & Single-Tab Filtered Proxy.
  *
  * Solves two fundamental problems of Chrome remote-debugging:// all-tabs control:
- *   1. Keeps ONE browser-level CDP WebSocket alive (reused across CLI calls via a private 0600
- *      Unix domain socket) so Chrome's remote-debugging confirmation only appears once per session.
+ *   1. Keeps ONE persistent browser-level CDP WebSocket alive (shared over a private 0600
+ *      Unix domain socket) so Chrome's remote-debugging confirmation appears only once.
  *   2. NEVER sends browser-level `Target.setAutoAttach` to Chrome. Listing, searching, focusing,
  *      opening, and closing tabs use raw browser-level CDP (`Target.getTargets`, etc.) in <50ms
  *      without waking sleeping tabs or attaching DevTools to hundreds of renderers.
- *   3. For full Playwright / `playwright-cli` automation on a specific existing tab, exposes a
- *      loopback token-authenticated single-tab CDP proxy (`ws://127.0.0.1:<port>/cdp/<token>/<targetId>`)
+ *   3. For full Playwright automation on a specific existing tab, serves a loopback
+ *      token-authenticated single-tab CDP proxy (`ws://127.0.0.1:<port>/cdp/<token>/<targetId>`)
  *      that intercepts Playwright's `Target.setAutoAttach` and attaches ONLY that one chosen tab,
- *      leaving all other open Chrome tabs untouched and asleep.
+ *      leaving all other open tabs untouched and never auto-closing any user tab.
  */
 
 import { spawn } from "node:child_process";
@@ -24,8 +24,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const DEFAULT_IDLE_TIMEOUT_MS = 3600000;
-const DEFAULT_CONNECT_TIMEOUT_MS = 45000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 3600000;
+export const DEFAULT_CONNECT_TIMEOUT_MS = 45000;
 
 // ---------------------------------------------------------------------------
 // Minimal Zero-Dependency RFC 6455 WebSocket Implementation (Client & Server)
@@ -72,6 +72,14 @@ function encodeWsFrame(opcode, payloadBuf, maskPayload) {
   return out;
 }
 
+function scheduleSocketDestroy(socket, delayMs = 150) {
+  if (!socket || socket.destroyed) return;
+  const t = setTimeout(() => {
+    if (!socket.destroyed) socket.destroy();
+  }, delayMs);
+  t.unref?.();
+}
+
 export class RawWebSocket extends EventEmitter {
   constructor(socket, { isClient = false } = {}) {
     super();
@@ -92,32 +100,24 @@ export class RawWebSocket extends EventEmitter {
     socket.on("end", () => {
       if (!this.socket.destroyed) {
         this.socket.end();
-        const t = setTimeout(() => {
-          if (!this.socket.destroyed) this.socket.destroy();
-        }, 100);
-        t.unref?.();
+        scheduleSocketDestroy(this.socket, 100);
       }
       this._markClosed(1000, "");
     });
   }
 
   destroy() {
-    if (!this.socket.destroyed) {
-      this.socket.destroy();
-    }
+    if (!this.socket.destroyed) this.socket.destroy();
     this._markClosed(1006, "destroyed");
   }
 
   feed(head) {
-    if (head && head.length > 0) {
-      this._onData(head);
-    }
+    if (head && head.length > 0) this._onData(head);
   }
 
   send(text) {
     if (this.closed || this.socket.destroyed) return;
-    const frame = encodeWsFrame(0x1, Buffer.from(String(text), "utf8"), this.isClient);
-    this.socket.write(frame);
+    this.socket.write(encodeWsFrame(0x1, Buffer.from(String(text), "utf8"), this.isClient));
   }
 
   ping(data = Buffer.alloc(0)) {
@@ -134,14 +134,9 @@ export class RawWebSocket extends EventEmitter {
     if (!this.socket.destroyed) {
       try {
         this.socket.write(encodeWsFrame(0x8, body, this.isClient));
-      } catch {
-        // Ignore write-after-end errors during shutdown.
-      }
+      } catch {}
       this.socket.end();
-      const t = setTimeout(() => {
-        if (!this.socket.destroyed) this.socket.destroy();
-      }, 150);
-      t.unref?.();
+      scheduleSocketDestroy(this.socket, 150);
     }
     this._markClosed(code, reason);
   }
@@ -212,7 +207,6 @@ export class RawWebSocket extends EventEmitter {
       this._chunks = remaining.length > 0 ? [remaining] : [];
       this._bufferedBytes = remaining.length;
 
-      // Control frames (close, ping, pong) may appear mid-fragmentation.
       if (opcode === 0x8) {
         const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
         const reason = payload.length > 2 ? payload.subarray(2).toString("utf8") : "";
@@ -221,10 +215,7 @@ export class RawWebSocket extends EventEmitter {
             this.socket.write(encodeWsFrame(0x8, payload.subarray(0, 2), this.isClient));
           } catch {}
           this.socket.end();
-          const t = setTimeout(() => {
-            if (!this.socket.destroyed) this.socket.destroy();
-          }, 150);
-          t.unref?.();
+          scheduleSocketDestroy(this.socket, 150);
         }
         this._markClosed(code, reason);
         return;
@@ -249,8 +240,7 @@ export class RawWebSocket extends EventEmitter {
           this._fragOpcode = opcode;
           this._fragParts = [payload];
         }
-      } else if (opcode === 0x0) {
-        if (this._fragOpcode === 0) continue;
+      } else if (opcode === 0x0 && this._fragOpcode !== 0) {
         this._fragParts.push(payload);
         if (fin) {
           const full = Buffer.concat(this._fragParts);
@@ -280,6 +270,7 @@ export function wsConnect(wsUrl, { timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS } = {}
     const key = crypto.randomBytes(16).toString("base64");
     const expectedAccept = makeAcceptKey(key);
     let settled = false;
+
     const req = http.request({
       hostname: parsed.hostname,
       port: parsed.port ? Number(parsed.port) : 80,
@@ -316,8 +307,7 @@ export function wsConnect(wsUrl, { timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS } = {}
         socket.destroy();
         return;
       }
-      const accept = res.headers["sec-websocket-accept"];
-      if (accept !== expectedAccept) {
+      if (res.headers["sec-websocket-accept"] !== expectedAccept) {
         socket.destroy();
         finishErr(new Error("WebSocket handshake failed: invalid Sec-WebSocket-Accept"));
         return;
@@ -356,13 +346,12 @@ export function wsAcceptUpgrade(req, socket, head) {
     socket.destroy();
     return null;
   }
-  const accept = makeAcceptKey(key);
   socket.write(
     [
       "HTTP/1.1 101 Switching Protocols",
       "Upgrade: websocket",
       "Connection: Upgrade",
-      `Sec-WebSocket-Accept: ${accept}`,
+      `Sec-WebSocket-Accept: ${makeAcceptKey(key)}`,
       "",
       "",
     ].join("\r\n")
@@ -373,7 +362,7 @@ export function wsAcceptUpgrade(req, socket, head) {
 }
 
 // ---------------------------------------------------------------------------
-// Upstream Chrome CDP Resolution & Multiplexing (Zero Global Auto-Attach)
+// Upstream Chrome CDP Discovery & Target Helpers
 // ---------------------------------------------------------------------------
 
 function httpGetJson(urlStr, timeoutMs = 10000) {
@@ -406,9 +395,7 @@ function httpGetJson(urlStr, timeoutMs = 10000) {
 
 export async function resolveUpstreamWsUrl({ userDataDir, cdpUrl, browser = "chrome" }) {
   if (cdpUrl) {
-    if (cdpUrl.startsWith("ws://") || cdpUrl.startsWith("wss://")) {
-      return cdpUrl;
-    }
+    if (cdpUrl.startsWith("ws://") || cdpUrl.startsWith("wss://")) return cdpUrl;
     if (cdpUrl.startsWith("http://") || cdpUrl.startsWith("https://")) {
       const base = cdpUrl.replace(/\/+$/, "");
       const info = await httpGetJson(`${base}/json/version`);
@@ -421,7 +408,7 @@ export async function resolveUpstreamWsUrl({ userDataDir, cdpUrl, browser = "chr
   }
 
   if (!userDataDir) {
-    throw new Error("missing --user-data-dir for DevToolsActivePort lookup");
+    throw new Error("missing userDataDir for DevToolsActivePort lookup");
   }
   const portFile = path.join(userDataDir, "DevToolsActivePort");
   let contents;
@@ -456,11 +443,10 @@ export function stripUrlQuery(rawUrl, keepQuery = false) {
 
 function shortHexId(raw, len = 8) {
   const s = String(raw || "");
-  if (!s) return "-";
-  return s.slice(0, len);
+  return s ? s.slice(0, len) : "-";
 }
 
-function formatTabTable(tabs) {
+export function formatTabTable(tabs) {
   const header = ["IDX", "CTX", "ID", "TITLE", "URL"];
   const rows = [
     header,
@@ -482,6 +468,24 @@ function formatTabTable(tabs) {
         .join("  ")
     )
     .join("\n");
+}
+
+function filterPages(pages, { match, url, title, context } = {}) {
+  const mLow = match ? String(match).toLowerCase() : "";
+  const uLow = url ? String(url).toLowerCase() : "";
+  const tLow = title ? String(title).toLowerCase() : "";
+  const cLow = context ? String(context).toLowerCase() : "";
+  return pages.filter((p) => {
+    if (cLow && !String(p.contextId || "").toLowerCase().startsWith(cLow)) return false;
+    if (uLow && !String(p.rawUrl || p.url || "").toLowerCase().includes(uLow)) return false;
+    if (tLow && !String(p.title || "").toLowerCase().includes(tLow)) return false;
+    if (mLow) {
+      const hayUrl = String(p.rawUrl || p.url || "").toLowerCase();
+      const hayTitle = String(p.title || "").toLowerCase();
+      if (!hayUrl.includes(mLow) && !hayTitle.includes(mLow)) return false;
+    }
+    return true;
+  });
 }
 
 function resolveSingleTarget(pages, { tab, match, url, title }) {
@@ -517,29 +521,8 @@ function resolveSingleTarget(pages, { tab, match, url, title }) {
   return matches[0];
 }
 
-function filterPages(pages, { match, url, title, context } = {}) {
-  const mLow = match ? String(match).toLowerCase() : "";
-  const uLow = url ? String(url).toLowerCase() : "";
-  const tLow = title ? String(title).toLowerCase() : "";
-  const cLow = context ? String(context).toLowerCase() : "";
-  return pages.filter((p) => {
-    if (cLow) {
-      const ctx = String(p.contextId || "").toLowerCase();
-      if (!ctx.startsWith(cLow) && ctx !== cLow) return false;
-    }
-    if (uLow && !String(p.rawUrl || p.url || "").toLowerCase().includes(uLow)) return false;
-    if (tLow && !String(p.title || "").toLowerCase().includes(tLow)) return false;
-    if (mLow) {
-      const hayUrl = String(p.rawUrl || p.url || "").toLowerCase();
-      const hayTitle = String(p.title || "").toLowerCase();
-      if (!hayUrl.includes(mLow) && !hayTitle.includes(mLow)) return false;
-    }
-    return true;
-  });
-}
-
 // ---------------------------------------------------------------------------
-// Core Broker Server (Test-Embeddable + Standalone Daemon)
+// Core Broker & Single-Tab Filtered CDP Proxy
 // ---------------------------------------------------------------------------
 
 export class CdpBroker extends EventEmitter {
@@ -660,16 +643,12 @@ export class CdpBroker extends EventEmitter {
       return;
     }
 
-    // Event from Chrome: route strictly to the owning ProxyClient (never leak unrelated tabs).
     const { method, params, sessionId } = msg;
     if (sessionId) {
       const owner = this._proxyBySession.get(sessionId);
-      if (!owner) return;
-      owner.handleUpstreamSessionEvent(sessionId, method, params);
+      if (owner) owner.handleUpstreamSessionEvent(sessionId, method, params);
       return;
     }
-
-    // Browser-level events: only deliver Target.detachedFromTarget / attachedToTarget for owned sessions.
     if (method === "Target.detachedFromTarget" && params?.sessionId) {
       const owner = this._proxyBySession.get(params.sessionId);
       if (owner) {
@@ -678,27 +657,26 @@ export class CdpBroker extends EventEmitter {
       }
     } else if (method === "Target.attachedToTarget" && params?.sessionId) {
       const owner = this._proxyBySession.get(params.sessionId);
-      if (owner) {
-        owner.handleUpstreamAttached(params);
-      }
+      if (owner) owner.handleUpstreamAttached(params);
     }
   }
 
   async getPageTargets({ keepQuery = false } = {}) {
     const res = await this.sendUpstream("Target.getTargets", {});
     const rawInfos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
-    const pages = rawInfos.filter((t) => t && t.type === "page");
-    return pages.map((t, index) => ({
-      index,
-      targetId: String(t.targetId || ""),
-      shortId: shortHexId(t.targetId, 8),
-      contextId: String(t.browserContextId || ""),
-      shortContext: shortHexId(t.browserContextId || "default", 6),
-      title: String(t.title || "").trim(),
-      url: stripUrlQuery(t.url || "", keepQuery),
-      rawUrl: String(t.url || ""),
-      attached: Boolean(t.attached),
-    }));
+    return rawInfos
+      .filter((t) => t && t.type === "page")
+      .map((t, index) => ({
+        index,
+        targetId: String(t.targetId || ""),
+        shortId: shortHexId(t.targetId, 8),
+        contextId: String(t.browserContextId || ""),
+        shortContext: shortHexId(t.browserContextId || "default", 6),
+        title: String(t.title || "").trim(),
+        url: stripUrlQuery(t.url || "", keepQuery),
+        rawUrl: String(t.url || ""),
+        attached: Boolean(t.attached),
+      }));
   }
 
   proxyWsUrlForTarget(targetId) {
@@ -706,13 +684,8 @@ export class CdpBroker extends EventEmitter {
   }
 
   async start() {
-    // 1. Start loopback single-tab CDP proxy server on ephemeral port.
-    this._proxyServer = http.createServer((req, res) => {
-      this._handleProxyHttp(req, res);
-    });
-    this._proxyServer.on("upgrade", (req, socket, head) => {
-      this._handleProxyUpgrade(req, socket, head);
-    });
+    this._proxyServer = http.createServer((req, res) => this._handleProxyHttp(req, res));
+    this._proxyServer.on("upgrade", (req, socket, head) => this._handleProxyUpgrade(req, socket, head));
     await new Promise((resolve, reject) => {
       this._proxyServer.once("error", reject);
       this._proxyServer.listen(0, "127.0.0.1", () => {
@@ -721,15 +694,12 @@ export class CdpBroker extends EventEmitter {
       });
     });
 
-    // 2. Start private 0600 Unix domain socket control server.
     if (this.socketPath) {
       fs.mkdirSync(path.dirname(this.socketPath), { recursive: true, mode: 0o700 });
       try {
         fs.unlinkSync(this.socketPath);
       } catch {}
-      this._controlServer = http.createServer((req, res) => {
-        void this._handleControlHttp(req, res);
-      });
+      this._controlServer = http.createServer((req, res) => void this._handleControlHttp(req, res));
       await new Promise((resolve, reject) => {
         this._controlServer.once("error", reject);
         this._controlServer.listen(this.socketPath, () => {
@@ -753,7 +723,6 @@ export class CdpBroker extends EventEmitter {
   _handleProxyHttp(req, res) {
     const parsed = new URL(req.url || "/", "http://127.0.0.1");
     const parts = parsed.pathname.split("/").filter(Boolean);
-    // Support /cdp/<token>/<targetId>/json/version for HTTP CDP discovery if ever requested.
     if (
       parts.length === 5 &&
       parts[0] === "cdp" &&
@@ -762,7 +731,7 @@ export class CdpBroker extends EventEmitter {
       parts[4] === "version"
     ) {
       const targetId = decodeURIComponent(parts[2]);
-      res.writeHead(200, { "Content-Type": "application/json" });
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
       res.end(
         JSON.stringify({
           Browser: "Chrome/pw-cdp-broker",
@@ -772,7 +741,7 @@ export class CdpBroker extends EventEmitter {
       );
       return;
     }
-    res.writeHead(404);
+    res.writeHead(404, { Connection: "close" });
     res.end("not found");
   }
 
@@ -805,10 +774,7 @@ export class CdpBroker extends EventEmitter {
   async _handleControlHttp(req, res) {
     this.touch();
     const reply = (status, body) => {
-      res.writeHead(status, {
-        "Content-Type": "application/json",
-        Connection: "close",
-      });
+      res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
       res.end(JSON.stringify(body));
     };
 
@@ -866,12 +832,7 @@ export class CdpBroker extends EventEmitter {
 
       if (req.method === "POST" && parsed.pathname === "/focus") {
         const pages = await this.getPageTargets({ keepQuery: false });
-        const target = resolveSingleTarget(pages, {
-          tab: jsonBody.tab,
-          match: jsonBody.match,
-          url: jsonBody.url,
-          title: jsonBody.title,
-        });
+        const target = resolveSingleTarget(pages, jsonBody);
         await this.sendUpstream("Target.activateTarget", { targetId: target.targetId });
         const { rawUrl: _r, ...clean } = target;
         reply(200, { ok: true, target: clean });
@@ -918,12 +879,7 @@ export class CdpBroker extends EventEmitter {
 
       if (req.method === "POST" && parsed.pathname === "/proxy-url") {
         const pages = await this.getPageTargets({ keepQuery: false });
-        const target = resolveSingleTarget(pages, {
-          tab: jsonBody.tab,
-          match: jsonBody.match,
-          url: jsonBody.url,
-          title: jsonBody.title,
-        });
+        const target = resolveSingleTarget(pages, jsonBody);
         const { rawUrl: _r, ...clean } = target;
         reply(200, {
           ok: true,
@@ -1005,7 +961,7 @@ class SingleTabProxyClient {
     this.broker = broker;
     this.ws = ws;
     this.allowedTargets = new Set([initialTargetId]);
-    this.ownedSessions = new Map(); // upstreamSessionId -> targetId
+    this.ownedSessions = new Map();
     this.announcedSessions = new Set();
     this.autoAttached = false;
     this.disposed = false;
@@ -1065,9 +1021,7 @@ class SingleTabProxyClient {
       flatten: true,
     });
     const sessionId = attachRes?.sessionId;
-    if (!sessionId) {
-      throw new Error(`failed to attach target ${targetId}`);
-    }
+    if (!sessionId) throw new Error(`failed to attach target ${targetId}`);
     this.ownedSessions.set(sessionId, targetId);
     this.broker._proxyBySession.set(sessionId, this);
 
@@ -1090,11 +1044,7 @@ class SingleTabProxyClient {
       }
     } catch {}
 
-    this.handleUpstreamAttached({
-      sessionId,
-      targetInfo,
-      waitingForDebugger: false,
-    });
+    this.handleUpstreamAttached({ sessionId, targetInfo, waitingForDebugger: false });
     return sessionId;
   }
 
@@ -1116,28 +1066,23 @@ class SingleTabProxyClient {
     };
     const replyErr = (err) => {
       if (id === undefined) return;
-      const errorObj = err?.cdpError || { message: err?.message || String(err) };
-      const out = { id, error: errorObj };
+      const out = { id, error: err?.cdpError || { message: err?.message || String(err) } };
       if (sessionId) out.sessionId = sessionId;
       this._send(out);
     };
 
     try {
-      // Session-scoped command (for our attached target or its child OOPIF/worker).
       if (sessionId) {
         if (!this.ownedSessions.has(sessionId)) {
           throw new Error(`sessionId ${sessionId} is not owned by this single-tab proxy`);
         }
-        const res = await this.broker.sendUpstream(method, params || {}, sessionId);
-        replyOk(res);
+        replyOk(await this.broker.sendUpstream(method, params || {}, sessionId));
         return;
       }
 
-      // Browser-level command intercepted / filtered strictly to allowedTargets.
       switch (method) {
         case "Target.setAutoAttach": {
           // NEVER forward browser-level setAutoAttach to Chrome!
-          // Attach ONLY our explicitly selected allowedTargets.
           this.autoAttached = Boolean(params?.autoAttach !== false);
           if (this.autoAttached) {
             for (const tid of this.allowedTargets) {
@@ -1147,10 +1092,9 @@ class SingleTabProxyClient {
           replyOk({});
           return;
         }
-        case "Target.setDiscoverTargets": {
+        case "Target.setDiscoverTargets":
           replyOk({});
           return;
-        }
         case "Target.getTargets": {
           const all = await this.broker.sendUpstream("Target.getTargets", {});
           const filtered = (all?.targetInfos || []).filter(
@@ -1171,13 +1115,7 @@ class SingleTabProxyClient {
             replyOk(await this.broker.sendUpstream("Target.getTargetInfo", {}));
           } catch {
             replyOk({
-              targetInfo: {
-                targetId: "browser",
-                type: "browser",
-                title: "",
-                url: "",
-                attached: true,
-              },
+              targetInfo: { targetId: "browser", type: "browser", title: "", url: "", attached: true },
             });
           }
           return;
@@ -1187,8 +1125,7 @@ class SingleTabProxyClient {
           if (!tid || !this.allowedTargets.has(tid)) {
             throw new Error(`target ${tid || ""} is outside single-tab proxy scope`);
           }
-          const sid = await this._attachAllowedTarget(tid);
-          replyOk({ sessionId: sid });
+          replyOk({ sessionId: await this._attachAllowedTarget(tid) });
           return;
         }
         case "Target.detachFromTarget": {
@@ -1206,9 +1143,7 @@ class SingleTabProxyClient {
           const created = await this.broker.sendUpstream("Target.createTarget", params || {});
           if (created?.targetId) {
             this.allowedTargets.add(created.targetId);
-            if (this.autoAttached) {
-              await this._attachAllowedTarget(created.targetId);
-            }
+            if (this.autoAttached) await this._attachAllowedTarget(created.targetId);
           }
           replyOk(created);
           return;
@@ -1232,20 +1167,16 @@ class SingleTabProxyClient {
           return;
         }
         case "Browser.close": {
-          // Never close the user's real Chrome browser!
           replyOk({});
           setImmediate(() => this.ws.close(1000, "client requested close"));
           return;
         }
-        case "Target.disposeBrowserContext": {
+        case "Target.disposeBrowserContext":
           replyOk({});
           return;
-        }
-        default: {
-          const res = await this.broker.sendUpstream(method, params || {});
-          replyOk(res);
+        default:
+          replyOk(await this.broker.sendUpstream(method, params || {}));
           return;
-        }
       }
     } catch (err) {
       replyErr(err);
@@ -1262,14 +1193,12 @@ class SingleTabProxyClient {
       this.broker._proxyBySession.delete(sid);
       await this.broker.sendUpstream("Target.detachFromTarget", { sessionId: sid }).catch(() => {});
     }
-    if (!this.ws.closed) {
-      this.ws.close(1000, "proxy disposed");
-    }
+    if (!this.ws.closed) this.ws.close(1000, "proxy disposed");
   }
 }
 
 // ---------------------------------------------------------------------------
-// Local Unix Socket RPC Client & Detached Daemon Bootstrap
+// Local Unix Socket RPC Client & Detached Daemon Lifecycle
 // ---------------------------------------------------------------------------
 
 function sanitizeKey(raw) {
@@ -1280,19 +1209,27 @@ function sanitizeKey(raw) {
   return clean || "default";
 }
 
-function brokerPaths(stateDir, key) {
+export function brokerKey(browser, basis) {
+  const hash = crypto
+    .createHash("sha256")
+    .update(String(basis || ""))
+    .digest("hex")
+    .slice(0, 10);
+  return sanitizeKey(`${browser || "chrome"}-${hash}`);
+}
+
+export function brokerPaths(stateDir, key) {
   const dir = path.join(stateDir, "cdp-brokers");
   const safe = sanitizeKey(key);
   let socketPath = path.join(dir, `${safe}.sock`);
-  // macOS sockaddr_un.sun_path limit is 104 bytes; keep socket path safely below 96 bytes.
-  if (Buffer.byteLength(socketPath, "utf8") >= 96) {
+  if (process.platform !== "win32" && Buffer.byteLength(socketPath, "utf8") >= 96) {
     const uid = typeof process.getuid === "function" ? process.getuid() : "u";
     const hash = crypto
       .createHash("sha256")
       .update(`${stateDir}\0${safe}`)
       .digest("hex")
       .slice(0, 16);
-    const shortDir = path.join("/tmp", `pwc-${uid}`);
+    const shortDir = path.join(os.tmpdir(), `pwc-${uid}`);
     fs.mkdirSync(shortDir, { recursive: true, mode: 0o700 });
     socketPath = path.join(shortDir, `${hash}.sock`);
   }
@@ -1305,7 +1242,7 @@ function brokerPaths(stateDir, key) {
   };
 }
 
-function unixRequest(socketPath, method, reqPath, body = null, timeoutMs = 15000) {
+export function unixRequest(socketPath, method, reqPath, body = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
     const req = http.request(
@@ -1353,7 +1290,7 @@ function unixRequest(socketPath, method, reqPath, body = null, timeoutMs = 15000
   });
 }
 
-async function isBrokerHealthy(socketPath) {
+export async function isBrokerHealthy(socketPath) {
   if (!fs.existsSync(socketPath)) return null;
   try {
     const st = await unixRequest(socketPath, "GET", "/status", null, 2000);
@@ -1393,7 +1330,7 @@ async function acquireLock(lockDir, timeoutMs = 15000) {
   return () => {};
 }
 
-async function ensureDaemon({
+export async function ensureBrokerDaemon({
   stateDir,
   key,
   browser = "chrome",
@@ -1444,7 +1381,6 @@ async function ensureDaemon({
     while (Date.now() < deadline) {
       const st = await isBrokerHealthy(paths.socketPath);
       if (st) return { paths, status: st, started: true };
-      // Check if daemon exited early with an error.
       let alive = true;
       try {
         process.kill(child.pid, 0);
@@ -1456,15 +1392,89 @@ async function ensureDaemon({
         try {
           logMsg = fs.readFileSync(paths.logPath, "utf8").trim();
         } catch {}
-        throw new Error(logMsg || "pw-cdp-broker daemon exited before becoming ready");
+        throw new Error(logMsg || "cdp-broker daemon exited before becoming ready");
       }
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 80));
     }
     throw new Error(
-      `timed out waiting for pw-cdp-broker (${connectTimeoutMs}ms); if Chrome displayed a remote-debugging confirmation dialog, click Allow and retry`
+      `timed out waiting for cdp-broker (${connectTimeoutMs}ms); if Chrome displayed a remote-debugging confirmation dialog, click Allow and retry`
     );
   } finally {
     release();
+  }
+}
+
+export async function brokerRpc(opts, method, reqPath, body = null, timeoutMs = 15000) {
+  const { paths } = await ensureBrokerDaemon(opts);
+  return unixRequest(paths.socketPath, method, reqPath, body, timeoutMs);
+}
+
+export async function brokerStatus(stateDir, key) {
+  const paths = brokerPaths(stateDir, key);
+  return isBrokerHealthy(paths.socketPath);
+}
+
+export async function stopBroker(stateDir, key) {
+  const paths = brokerPaths(stateDir, key);
+  let pid = 0;
+  try {
+    const meta = JSON.parse(fs.readFileSync(paths.metaPath, "utf8"));
+    if (Number.isFinite(meta?.pid) && meta.pid > 0) pid = meta.pid;
+  } catch {}
+  const st = await isBrokerHealthy(paths.socketPath);
+  if (st?.pid) pid = st.pid;
+  if (st) {
+    await unixRequest(paths.socketPath, "POST", "/shutdown", {}, 3000).catch(() => {});
+  }
+  if (pid > 0) {
+    const deadline = Date.now() + 1500;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (alive) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+      const termDeadline = Date.now() + 1000;
+      while (Date.now() < termDeadline) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
+  try {
+    fs.unlinkSync(paths.socketPath);
+  } catch {}
+  try {
+    fs.unlinkSync(paths.metaPath);
+  } catch {}
+  return { ok: true, stopped: Boolean(st || pid > 0) };
+}
+
+export async function stopAllBrokers(stateDir) {
+  const dir = path.join(stateDir, "cdp-brokers");
+  if (!fs.existsSync(dir)) return;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const key = name.slice(0, -".json".length);
+    await stopBroker(stateDir, key).catch(() => {});
   }
 }
 
@@ -1486,8 +1496,6 @@ async function runDaemon(opts) {
     idleTimeoutMs: opts.idleTimeoutMs,
   });
 
-  // Verify upstream connection is accepted by Chrome (if Chrome shows an Allow dialog on first
-  // command, wait for approval BEFORE opening the local control socket so clients wait cleanly).
   await broker.sendUpstream("Browser.getVersion", {}, undefined, opts.connectTimeoutMs);
   await broker.start();
 
@@ -1527,12 +1535,11 @@ async function runDaemon(opts) {
 }
 
 // ---------------------------------------------------------------------------
-// CLI Entrypoint
+// Direct Daemon / Debug CLI Entrypoint
 // ---------------------------------------------------------------------------
 
-function parseArgs(argv) {
-  const positional = [];
-  const flags = {
+function parseDaemonArgs(argv) {
+  const opts = {
     stateDir:
       process.env.PW_CHROME_STATE_DIR ||
       path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "pw-chrome"),
@@ -1542,216 +1549,25 @@ function parseArgs(argv) {
     cdpUrl: "",
     idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
     connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
-    json: false,
-    keepQuery: false,
-    match: "",
-    url: "",
-    title: "",
-    context: "",
-    tab: "",
-    limit: 0,
   };
-
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--json") flags.json = true;
-    else if (a === "--keep-query") flags.keepQuery = true;
-    else if (a.startsWith("--state-dir=")) flags.stateDir = a.slice("--state-dir=".length);
-    else if (a === "--state-dir" && argv[i + 1]) flags.stateDir = argv[++i];
-    else if (a.startsWith("--key=")) flags.key = a.slice("--key=".length);
-    else if (a === "--key" && argv[i + 1]) flags.key = argv[++i];
-    else if (a.startsWith("--browser=")) flags.browser = a.slice("--browser=".length);
-    else if (a === "--browser" && argv[i + 1]) flags.browser = argv[++i];
-    else if (a.startsWith("--user-data-dir=")) flags.userDataDir = a.slice("--user-data-dir=".length);
-    else if (a === "--user-data-dir" && argv[i + 1]) flags.userDataDir = argv[++i];
-    else if (a.startsWith("--cdp-url=")) flags.cdpUrl = a.slice("--cdp-url=".length);
-    else if (a === "--cdp-url" && argv[i + 1]) flags.cdpUrl = argv[++i];
-    else if (a.startsWith("--idle-timeout=")) flags.idleTimeoutMs = Number(a.slice("--idle-timeout=".length));
-    else if (a === "--idle-timeout" && argv[i + 1]) flags.idleTimeoutMs = Number(argv[++i]);
-    else if (a.startsWith("--connect-timeout=")) flags.connectTimeoutMs = Number(a.slice("--connect-timeout=".length));
-    else if (a === "--connect-timeout" && argv[i + 1]) flags.connectTimeoutMs = Number(argv[++i]);
-    else if (a.startsWith("--match=")) flags.match = a.slice("--match=".length);
-    else if (a === "--match" && argv[i + 1]) flags.match = argv[++i];
-    else if (a.startsWith("--url=")) flags.url = a.slice("--url=".length);
-    else if (a === "--url" && argv[i + 1]) flags.url = argv[++i];
-    else if (a.startsWith("--title=")) flags.title = a.slice("--title=".length);
-    else if (a === "--title" && argv[i + 1]) flags.title = argv[++i];
-    else if (a.startsWith("--context=")) flags.context = a.slice("--context=".length);
-    else if (a === "--context" && argv[i + 1]) flags.context = argv[++i];
-    else if (a.startsWith("--tab=")) flags.tab = a.slice("--tab=".length);
-    else if (a === "--tab" && argv[i + 1]) flags.tab = argv[++i];
-    else if (a.startsWith("--limit=")) flags.limit = Number(a.slice("--limit=".length));
-    else if (a === "--limit" && argv[i + 1]) flags.limit = Number(argv[++i]);
-    else if (a === "--") {
-      positional.push(...argv.slice(i + 1));
-      break;
-    } else {
-      positional.push(a);
-    }
+    if (a.startsWith("--state-dir=")) opts.stateDir = a.slice("--state-dir=".length);
+    else if (a === "--state-dir" && argv[i + 1]) opts.stateDir = argv[++i];
+    else if (a.startsWith("--key=")) opts.key = a.slice("--key=".length);
+    else if (a === "--key" && argv[i + 1]) opts.key = argv[++i];
+    else if (a.startsWith("--browser=")) opts.browser = a.slice("--browser=".length);
+    else if (a === "--browser" && argv[i + 1]) opts.browser = argv[++i];
+    else if (a.startsWith("--user-data-dir=")) opts.userDataDir = a.slice("--user-data-dir=".length);
+    else if (a === "--user-data-dir" && argv[i + 1]) opts.userDataDir = argv[++i];
+    else if (a.startsWith("--cdp-url=")) opts.cdpUrl = a.slice("--cdp-url=".length);
+    else if (a === "--cdp-url" && argv[i + 1]) opts.cdpUrl = argv[++i];
+    else if (a.startsWith("--idle-timeout=")) opts.idleTimeoutMs = Number(a.slice("--idle-timeout=".length));
+    else if (a === "--idle-timeout" && argv[i + 1]) opts.idleTimeoutMs = Number(argv[++i]);
+    else if (a.startsWith("--connect-timeout=")) opts.connectTimeoutMs = Number(a.slice("--connect-timeout=".length));
+    else if (a === "--connect-timeout" && argv[i + 1]) opts.connectTimeoutMs = Number(argv[++i]);
   }
-  return { positional, flags };
-}
-
-async function runCli(argv) {
-  const { positional, flags } = parseArgs(argv);
-  const cmd = positional[0];
-  const rest = positional.slice(1);
-
-  if (cmd === "daemon") {
-    await runDaemon(flags);
-    return;
-  }
-
-  if (cmd === "status") {
-    const paths = brokerPaths(flags.stateDir, flags.key);
-    const st = await isBrokerHealthy(paths.socketPath);
-    if (!st) {
-      if (flags.json) console.log(JSON.stringify({ ok: false, running: false }));
-      else console.log("stopped");
-      process.exit(1);
-    }
-    if (flags.json) console.log(JSON.stringify({ ...st, running: true }, null, 2));
-    else console.log(`running pid=${st.pid} proxyPort=${st.proxyPort} activeProxies=${st.activeProxies}`);
-    return;
-  }
-
-  if (cmd === "stop") {
-    const paths = brokerPaths(flags.stateDir, flags.key);
-    let pid = 0;
-    try {
-      const meta = JSON.parse(fs.readFileSync(paths.metaPath, "utf8"));
-      if (Number.isFinite(meta?.pid) && meta.pid > 0) pid = meta.pid;
-    } catch {}
-    const st = await isBrokerHealthy(paths.socketPath);
-    if (st?.pid) pid = st.pid;
-    if (st) {
-      await unixRequest(paths.socketPath, "POST", "/shutdown", {}, 3000).catch(() => {});
-    }
-    // Wait briefly for graceful daemon exit; fall back to SIGTERM if still alive.
-    if (pid > 0) {
-      const deadline = Date.now() + 1500;
-      let alive = true;
-      while (Date.now() < deadline) {
-        try {
-          process.kill(pid, 0);
-        } catch {
-          alive = false;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      if (alive) {
-        try {
-          process.kill(pid, "SIGTERM");
-        } catch {}
-        const termDeadline = Date.now() + 1000;
-        while (Date.now() < termDeadline) {
-          try {
-            process.kill(pid, 0);
-          } catch {
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      }
-    }
-    try {
-      fs.unlinkSync(paths.socketPath);
-    } catch {}
-    try {
-      fs.unlinkSync(paths.metaPath);
-    } catch {}
-    if (flags.json) console.log(JSON.stringify({ ok: true, stopped: Boolean(st || pid > 0) }));
-    return;
-  }
-
-  if (cmd === "ensure") {
-    const { status, started } = await ensureDaemon(flags);
-    console.log(JSON.stringify({ ...status, started }));
-    return;
-  }
-
-  if (cmd === "tabs") {
-    const { paths } = await ensureDaemon(flags);
-    const qs = new URLSearchParams();
-    if (flags.match) qs.set("match", flags.match);
-    if (flags.url) qs.set("url", flags.url);
-    if (flags.title) qs.set("title", flags.title);
-    if (flags.context) qs.set("context", flags.context);
-    if (flags.limit > 0) qs.set("limit", String(flags.limit));
-    if (flags.keepQuery) qs.set("keepQuery", "1");
-    const res = await unixRequest(paths.socketPath, "GET", `/tabs?${qs.toString()}`);
-    if (flags.json) {
-      console.log(JSON.stringify(res, null, 2));
-    } else {
-      console.log(formatTabTable(res.tabs || []));
-      if (res.total !== res.count) {
-        console.error(`(showing ${res.count} of ${res.total} open page tab(s))`);
-      }
-    }
-    return;
-  }
-
-  if (cmd === "focus" || cmd === "activate") {
-    const tabArg = flags.tab || rest[0] || "";
-    if (!tabArg && !flags.match && !flags.url && !flags.title) {
-      throw new Error("usage: pw-cdp-broker.mjs focus <tab-id|index> [--match=...]");
-    }
-    const { paths } = await ensureDaemon(flags);
-    const res = await unixRequest(paths.socketPath, "POST", "/focus", {
-      tab: tabArg,
-      match: flags.match,
-      url: flags.url,
-      title: flags.title,
-    });
-    if (flags.json) console.log(JSON.stringify(res, null, 2));
-    else console.log(`focused [${res.target.index}] ${res.target.shortId} ${res.target.title || "(untitled)"} (${res.target.url})`);
-    return;
-  }
-
-  if (cmd === "close") {
-    const targets = rest.length > 0 ? rest : flags.tab ? [flags.tab] : [];
-    if (targets.length === 0) {
-      throw new Error("usage: pw-cdp-broker.mjs close <tab-id|index>...");
-    }
-    const { paths } = await ensureDaemon(flags);
-    const res = await unixRequest(paths.socketPath, "POST", "/close", { tabs: targets });
-    if (flags.json) console.log(JSON.stringify(res, null, 2));
-    else {
-      for (const item of res.closed || []) {
-        console.log(`closed [${item.index}] ${item.shortId} ${item.title || "(untitled)"} (${item.url})`);
-      }
-    }
-    return;
-  }
-
-  if (cmd === "new") {
-    const targetUrl = rest[0] || flags.url || "about:blank";
-    const { paths } = await ensureDaemon(flags);
-    const res = await unixRequest(paths.socketPath, "POST", "/new", { url: targetUrl });
-    if (flags.json) console.log(JSON.stringify(res, null, 2));
-    else console.log(`opened ${res.shortId} (${res.targetId}) ${res.url}`);
-    return;
-  }
-
-  if (cmd === "proxy-url") {
-    const tabArg = flags.tab || rest[0] || "";
-    if (!tabArg && !flags.match && !flags.url && !flags.title) {
-      throw new Error("usage: pw-cdp-broker.mjs proxy-url --tab=<id|index> | --match=<substr>");
-    }
-    const { paths } = await ensureDaemon(flags);
-    const res = await unixRequest(paths.socketPath, "POST", "/proxy-url", {
-      tab: tabArg,
-      match: flags.match,
-      url: flags.url,
-      title: flags.title,
-    });
-    if (flags.json) console.log(JSON.stringify(res, null, 2));
-    else console.log(res.wsUrl);
-    return;
-  }
-
-  throw new Error(`unknown broker command: ${cmd || "(empty)"}`);
+  return opts;
 }
 
 function isExecutedDirectly() {
@@ -1767,8 +1583,14 @@ function isExecutedDirectly() {
 }
 
 if (isExecutedDirectly()) {
-  runCli(process.argv.slice(2)).catch((err) => {
-    console.error(`pw-cdp-broker: ${err?.message || err}`);
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === "daemon") {
+    runDaemon(parseDaemonArgs(rest)).catch((err) => {
+      console.error(`cdp-broker: ${err?.message || err}`);
+      process.exit(1);
+    });
+  } else {
+    console.error("usage: cdp-broker.mjs daemon [options] (use pw-chrome for CLI commands)");
     process.exit(1);
-  });
+  }
 }
