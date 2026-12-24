@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * pw-helper.mjs - Zero-dependency Playwright Extension helper for pw-chrome.
+ * pw-helper.mjs - Zero-dependency Playwright helper for pw-chrome (session & all-tabs modes).
  *
- * Designed for fast, background-safe E2E scripts via `pw-chrome endpoint`:
- *   - connectSession(): attach/reuse a pw-chrome session over direct Playwright pipe (~1ms/op)
+ * Designed for fast, background-safe E2E scripts and browser-wide tab management via `pw-chrome endpoint`:
+ *   - connectSession(): attach/reuse a session (Tab Group) or all-tabs (CDP) connection over direct pipe (~1ms/op)
  *                       with cursor-based event capture (`getEventCursor`, `drainEvents`)
+ *   - listTabs() / findTabs(): secret-safe tab inventory & matching across open browser tabs
  *   - safeClick() / safeScroll(): background-safe click (auto DOM `.click()` when tab is hidden)
  *   - openPopupAsPage(): intercept window.open / target=_blank and open via context.newPage()
  *   - probePage() / diffProbe() / createProbeTracker(): scoped DOM summary & incremental state diff
  *   - runSteps() + captureFailureDiag(): resumable checkpoint runner with step-scoped failure diag
  *
- * CLI usage (10-second page probe):
- *   node <skill-dir>/scripts/pw-helper.mjs probe <profile> [--session=<slug>] [--url=<url>] [--scope=<css>] [--no-frames] [--max=40]
+ * CLI usage:
+ *   node <skill-dir>/scripts/pw-helper.mjs probe <profile|@all> [--all-tabs] [--allow-all-profiles] [--resume] [--tab=<idx>] [--tab-match=<str>] [--session=<slug>] [--url=<url>] [--scope=<css>] [--no-frames] [--max=40]
+ *   node <skill-dir>/scripts/pw-helper.mjs tabs [@all|<profile>] [--all-tabs] [--allow-all-profiles] [--session=<slug>] [--match=<str>] [--keep-query]
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -79,28 +81,43 @@ export function resolvePwChromeInvocation(
  */
 export function getEndpointInfo({
   profile,
+  allTabs = false,
+  allowAllProfiles = false,
+  cdpUrl,
+  browser,
+  userDataDir,
   session,
   foreground = false,
   keepOpen = false,
   handoff = false,
+  resume = false,
   allowPersonal = false,
   extraArgs = [],
   pwChromeBin,
   cwd = process.cwd(),
   timeoutMs = 45000,
 } = {}) {
-  if (!profile) {
-    throw new Error("getEndpointInfo: `profile` is required");
+  const isAllTabs = Boolean(allTabs || cdpUrl || profile === "@all");
+  if (!isAllTabs && !profile) {
+    throw new Error("getEndpointInfo: `profile` is required (or pass `allTabs: true` / `profile: '@all'`)");
   }
-  const args = ["endpoint", profile];
+  const args = ["endpoint", isAllTabs ? "@all" : profile];
+  if (browser) args.push(`--browser=${browser}`);
+  if (userDataDir) args.push(`--user-data-dir=${userDataDir}`);
   if (session) args.push(`--session=${session}`);
-  if (handoff) {
-    args.push("--handoff");
+  if (isAllTabs) {
+    if (cdpUrl) args.push(`--cdp-url=${cdpUrl}`);
+    if (allowAllProfiles || allowPersonal) args.push("--allow-all-profiles");
   } else {
-    if (foreground) args.push("--foreground");
-    if (keepOpen) args.push("--keep-open");
+    if (handoff) {
+      args.push("--handoff");
+    } else {
+      if (foreground) args.push("--foreground");
+      if (keepOpen) args.push("--keep-open");
+    }
+    if (resume) args.push("--resume");
+    if (allowPersonal) args.push("--allow-personal");
   }
-  if (allowPersonal) args.push("--allow-personal");
   if (Array.isArray(extraArgs) && extraArgs.length > 0) {
     args.push(...extraArgs);
   }
@@ -132,7 +149,102 @@ export function getEndpointInfo({
   if (!info.endpoint || !info.playwright_lib) {
     throw new Error(`pw-chrome endpoint missing endpoint/playwright_lib: ${stdout.slice(0, 200)}`);
   }
+  if (!info.mode) {
+    info.mode = isAllTabs ? "all-tabs" : "session";
+  }
   return info;
+}
+
+function collectPagesFromTarget(browserOrContext) {
+  if (!browserOrContext) return [];
+  if (typeof browserOrContext.contexts === "function") {
+    const out = [];
+    const contexts = browserOrContext.contexts();
+    for (let ci = 0; ci < contexts.length; ci++) {
+      const ctxPages = contexts[ci].pages();
+      for (const page of ctxPages) {
+        out.push({ contextIndex: ci, page });
+      }
+    }
+    return out;
+  }
+  if (typeof browserOrContext.pages === "function") {
+    return browserOrContext.pages().map((page) => ({ contextIndex: 0, page }));
+  }
+  return [];
+}
+
+function matchesTabFilter(value, pattern) {
+  if (!pattern) return true;
+  const text = String(value || "");
+  if (pattern instanceof RegExp) return pattern.test(text);
+  return text.toLowerCase().includes(String(pattern).toLowerCase());
+}
+
+/**
+ * List all open pages across a Browser or BrowserContext with secret-safe URL redaction.
+ */
+export async function listTabs(browserOrContext, { keepQuery = false } = {}) {
+  const entries = collectPagesFromTarget(browserOrContext);
+  const tabs = [];
+  for (let i = 0; i < entries.length; i++) {
+    const { contextIndex, page } = entries[i];
+    const isClosed = typeof page.isClosed === "function" ? Boolean(page.isClosed()) : false;
+    let rawUrl = "";
+    try {
+      rawUrl = typeof page.url === "function" ? page.url() : "";
+    } catch {
+      rawUrl = "";
+    }
+    let title = "";
+    if (!isClosed && typeof page.title === "function") {
+      try {
+        title = await Promise.race([
+          page.title(),
+          new Promise((resolve) => setTimeout(() => resolve(""), 1500)),
+        ]);
+      } catch {
+        title = "";
+      }
+    }
+    tabs.push({
+      index: i,
+      contextIndex,
+      title: String(title || "").trim(),
+      url: stripUrlQuery(rawUrl, keepQuery),
+      isClosed,
+    });
+  }
+  return tabs;
+}
+
+/**
+ * Find open tabs matching substring/RegExp against URL and/or title.
+ * Returns matching tab metadata enriched with the live `page` handle.
+ */
+export async function findTabs(
+  browserOrContext,
+  { match, url, title, keepQuery = false } = {}
+) {
+  const entries = collectPagesFromTarget(browserOrContext);
+  const tabs = await listTabs(browserOrContext, { keepQuery });
+  const results = [];
+  for (let i = 0; i < tabs.length; i++) {
+    const tab = tabs[i];
+    const rawUrl = typeof entries[i]?.page?.url === "function" ? entries[i].page.url() : tab.url;
+    if (url && !matchesTabFilter(rawUrl, url) && !matchesTabFilter(tab.url, url)) continue;
+    if (title && !matchesTabFilter(tab.title, title)) continue;
+    if (
+      match &&
+      !matchesTabFilter(rawUrl, match) &&
+      !matchesTabFilter(tab.url, match) &&
+      !matchesTabFilter(tab.title, match)
+    ) {
+      continue;
+    }
+    results.push({ ...tab, page: entries[i].page });
+  }
+  return results;
 }
 
 const ERROR_EVENT_KINDS = new Set(["console_error", "pageerror", "requestfailed", "http_error"]);
@@ -270,17 +382,25 @@ export function createEventCollector(
 }
 
 /**
- * Connect directly to a pw-chrome session via Playwright pipe (~1ms/op).
+ * Connect directly to a pw-chrome session (Tab Group) or all-tabs (CDP) connection via Playwright pipe (~1ms/op).
  *
  * `disconnect()` closes only the script-side pipe client (tabs stay open).
- * `detach()` disconnects and runs `pw-chrome detach --close-tabs`.
+ * `detach()` disconnects and runs `pw-chrome detach`:
+ *   - session mode: defaults to `closeTabs: true`
+ *   - all-tabs mode: defaults to `closeTabs: false` and refuses `closeTabs: true`
  */
 export async function connectSession({
   profile,
+  allTabs = false,
+  allowAllProfiles = false,
+  cdpUrl,
+  browser: browserChannel,
+  userDataDir,
   session,
   foreground = false,
   keepOpen = false,
   handoff = false,
+  resume = false,
   allowPersonal = false,
   extraArgs = [],
   pwChromeBin,
@@ -289,6 +409,7 @@ export async function connectSession({
   waitUntil = "domcontentloaded",
   navTimeoutMs = 30000,
   pageIndex = 0,
+  tabMatch,
   trackNetworkErrors = true,
   trackEvents = true,
   maxEvents = 200,
@@ -297,21 +418,42 @@ export async function connectSession({
 } = {}) {
   const info = getEndpointInfo({
     profile,
+    allTabs,
+    allowAllProfiles,
+    cdpUrl,
+    browser: browserChannel,
+    userDataDir,
     session,
     foreground,
     keepOpen,
     handoff,
+    resume,
     allowPersonal,
     extraArgs,
     pwChromeBin,
     cwd,
   });
 
+  const isAllTabs = info.mode === "all-tabs";
   const pw = require(info.playwright_lib);
   const browser = await pw.chromium.connect(info.endpoint);
   const context = browser.contexts()[0] || (await browser.newContext());
-  const pages = context.pages();
-  const page = pages[pageIndex] || pages[0] || (await context.newPage());
+  const allEntries = collectPagesFromTarget(browser);
+  const pages = allEntries.map((e) => e.page);
+
+  let page;
+  if (tabMatch) {
+    const matched = await findTabs(browser, { match: tabMatch });
+    if (matched.length === 0) {
+      await browser.close().catch(() => {});
+      throw new Error(
+        `connectSession: no open tab matched ${String(tabMatch)} (inspected ${pages.length} tab(s))`
+      );
+    }
+    page = matched[0].page;
+  } else {
+    page = pages[pageIndex] || pages[0] || (await context.newPage());
+  }
 
   const collector =
     trackEvents && trackNetworkErrors
@@ -329,10 +471,16 @@ export async function connectSession({
     await browser.close().catch(() => {});
   };
 
-  const detach = async ({ closeTabs = true } = {}) => {
+  const detach = async ({ closeTabs } = {}) => {
+    const effectiveClose = closeTabs === undefined ? !isAllTabs : Boolean(closeTabs);
+    if (isAllTabs && effectiveClose) {
+      throw new Error(
+        "pw-helper detach: refusing closeTabs=true on all-tabs CDP session (would risk closing user tabs)"
+      );
+    }
     await disconnect();
-    const args = ["detach", profile, `--session=${info.session}`];
-    if (closeTabs) args.push("--close-tabs");
+    const args = ["detach", isAllTabs ? "@all" : profile, `--session=${info.session}`];
+    if (effectiveClose) args.push("--close-tabs");
     const invocation = resolvePwChromeInvocation(pwChromeBin);
     execFileSync(invocation.command, [...invocation.prefixArgs, ...args], {
       cwd,
@@ -346,7 +494,10 @@ export async function connectSession({
     browser,
     context,
     page,
+    pages,
     info,
+    listTabs: (opts) => listTabs(browser, opts),
+    findTabs: (opts) => findTabs(browser, opts),
     networkErrors: collector.networkErrors,
     getEventCursor: collector.getCursor,
     drainEvents: collector.drainEvents,
@@ -1058,6 +1209,12 @@ function parseCliArgs(argv) {
       flags.frames = false;
     } else if (a === "--keep-query") {
       flags.keepQuery = true;
+    } else if (a === "--all-tabs") {
+      flags.allTabs = true;
+    } else if (a === "--allow-all-profiles") {
+      flags.allowAllProfiles = true;
+    } else if (a === "--resume") {
+      flags.resume = true;
     } else if (a === "--foreground") {
       flags.foreground = true;
     } else if (a === "--keep-open") {
@@ -1066,6 +1223,16 @@ function parseCliArgs(argv) {
       flags.handoff = true;
     } else if (a === "--allow-personal" || a === "--allow-protected") {
       flags.allowPersonal = true;
+    } else if (a.startsWith("--cdp-url=")) {
+      flags.cdpUrl = a.slice("--cdp-url=".length);
+      flags.allTabs = true;
+    } else if (a === "--cdp-url" && argv[i + 1]) {
+      flags.cdpUrl = argv[++i];
+      flags.allTabs = true;
+    } else if (a.startsWith("--browser=")) {
+      flags.browser = a.slice("--browser=".length);
+    } else if (a === "--browser" && argv[i + 1]) {
+      flags.browser = argv[++i];
     } else if (a.startsWith("--session=")) {
       flags.session = a.slice("--session=".length);
     } else if (a === "--session" && argv[i + 1]) {
@@ -1078,6 +1245,18 @@ function parseCliArgs(argv) {
       flags.scope = a.slice("--scope=".length);
     } else if (a === "--scope" && argv[i + 1]) {
       flags.scope = argv[++i];
+    } else if (a.startsWith("--tab=")) {
+      flags.tab = Number(a.slice("--tab=".length));
+    } else if (a === "--tab" && argv[i + 1]) {
+      flags.tab = Number(argv[++i]);
+    } else if (a.startsWith("--tab-match=")) {
+      flags.tabMatch = a.slice("--tab-match=".length);
+    } else if (a === "--tab-match" && argv[i + 1]) {
+      flags.tabMatch = argv[++i];
+    } else if (a.startsWith("--match=")) {
+      flags.match = a.slice("--match=".length);
+    } else if (a === "--match" && argv[i + 1]) {
+      flags.match = argv[++i];
     } else if (a.startsWith("--max=")) {
       flags.max = Number(a.slice("--max=".length));
     } else if (a === "--max" && argv[i + 1]) {
@@ -1094,32 +1273,80 @@ function parseCliArgs(argv) {
 async function runCli(argv) {
   const { positional, flags } = parseCliArgs(argv);
   const cmd = positional[0];
-  if (flags.help || !cmd || cmd !== "probe") {
+  if (flags.help || !cmd || (cmd !== "probe" && cmd !== "tabs")) {
     console.log(
       [
         "Usage:",
-        "  node pw-helper.mjs probe <profile> [--session=<slug>] [--url=<url>] [--scope=<css>] [--no-frames] [--max=40]",
+        "  node pw-helper.mjs probe <profile|@all> [--all-tabs] [--allow-all-profiles] [--resume] [--tab=<idx>] [--tab-match=<substr>] [--session=<slug>] [--url=<url>] [--scope=<css>] [--no-frames] [--max=40]",
+        "  node pw-helper.mjs tabs [@all|<profile>] [--all-tabs] [--allow-all-profiles] [--session=<slug>] [--match=<substr>] [--keep-query]",
         "",
-        "Probes the active page (or a CSS selector subtree via --scope) and accessible child frames via",
-        "pw-chrome endpoint, outputting a compact, secret-safe JSON summary of headings, buttons, inputs, links, and modals.",
+        "probe: Probes the selected page (or CSS subtree via --scope) and child frames, outputting a compact, secret-safe JSON summary.",
+        "tabs:  Lists open tabs (defaults to @all browser-wide CDP mode when no <profile> is given), with optional --match filtering.",
       ].join("\n")
     );
     process.exit(flags.help ? 0 : 2);
   }
 
+  if (cmd === "tabs") {
+    const target = positional[1];
+    const useAllTabs = Boolean(flags.allTabs || flags.cdpUrl || !target || target === "@all");
+    const conn = await connectSession({
+      profile: useAllTabs ? "@all" : target,
+      allTabs: useAllTabs,
+      allowAllProfiles: Boolean(flags.allowAllProfiles || flags.allowPersonal),
+      cdpUrl: flags.cdpUrl,
+      browser: flags.browser,
+      session: flags.session,
+      resume: Boolean(flags.resume),
+      allowPersonal: Boolean(flags.allowPersonal),
+      trackNetworkErrors: false,
+      trackEvents: false,
+    });
+    try {
+      const keepQuery = Boolean(flags.keepQuery);
+      const rawTabs = flags.match
+        ? (await conn.findTabs({ match: flags.match, keepQuery })).map(({ page: _p, ...meta }) => meta)
+        : await conn.listTabs({ keepQuery });
+      console.log(
+        JSON.stringify(
+          {
+            session: conn.info.session,
+            mode: conn.info.mode,
+            profile: conn.info.profile_name,
+            count: rawTabs.length,
+            tabs: rawTabs,
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      await conn.disconnect();
+    }
+    return;
+  }
+
   const profile = positional[1];
-  if (!profile) {
-    console.error("pw-helper probe: <profile> is required");
+  const useAllTabs = Boolean(flags.allTabs || flags.cdpUrl || profile === "@all");
+  if (!useAllTabs && !profile) {
+    console.error("pw-helper probe: <profile> (or @all / --all-tabs) is required");
     process.exit(2);
   }
 
   const conn = await connectSession({
-    profile,
+    profile: useAllTabs ? "@all" : profile,
+    allTabs: useAllTabs,
+    allowAllProfiles: Boolean(flags.allowAllProfiles || flags.allowPersonal),
+    cdpUrl: flags.cdpUrl,
+    browser: flags.browser,
     session: flags.session,
     url: flags.url,
+    pageIndex: Number.isFinite(flags.tab) && flags.tab >= 0 ? flags.tab : 0,
+    tabMatch: flags.tabMatch,
     foreground: Boolean(flags.foreground),
     keepOpen: Boolean(flags.keepOpen),
     handoff: Boolean(flags.handoff),
+    resume: Boolean(flags.resume),
     allowPersonal: Boolean(flags.allowPersonal),
     trackNetworkErrors: false,
     trackEvents: false,
@@ -1135,6 +1362,7 @@ async function runCli(argv) {
       JSON.stringify(
         {
           session: conn.info.session,
+          mode: conn.info.mode,
           profile: conn.info.profile_name,
           ...summary,
         },

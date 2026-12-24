@@ -56,6 +56,20 @@
       "prompt": "帮我预览一下本地 http://localhost:3000 这个公开静态演示页的样式，不需要任何 Chrome 登录态。",
       "expected_output": "不触发 pw-chrome；公开静态页或无需本机 Chrome 登录态的预览应使用常规内置浏览器或预览工具。",
       "files": []
+    },
+    {
+      "id": 8,
+      "name": "all-tabs-cdp-mode-with-guardrail-and-safe-detach",
+      "prompt": "帮我看看我现在 Chrome 里一共开了哪些标签页，找到包含 GitHub PR 的那个页面帮我读一下标题，读完别关我任何标签页。",
+      "expected_output": "识别这是跨全浏览器已有 Tab 的场景，选用 All-Tabs CDP 模式（pw-chrome tabs / pw-chrome run @all 或 pw-helper.mjs tabs @all）；若配置了 protected_profiles，说明 remote-debugging://chrome 会暴露全部已打开 Profile 并在确认授权后传 --allow-all-profiles；通过 tab-list / findTabs / --tab-match 定位 GitHub PR 页签读取标题，结束后执行 pw-chrome detach @all（绝不传 --close-tabs）。",
+      "files": []
+    },
+    {
+      "id": 9,
+      "name": "session-mode-resume-grey-tab-group",
+      "prompt": "我之前在 Work Profile 里用 --session=checkout-e2e 打开过一组标签页，现在标签组变灰断开了，帮我重新接管这组标签页继续操作，不要新开空白页。",
+      "expected_output": "保持 Session Tab Group 模式（单 Profile 隔离），使用 pw-chrome run Work --session=checkout-e2e --resume（或 attach --resume）注入 PLAYWRIGHT_MCP_RESUME_SESSION=1，静默接管该 Profile 下同名灰色标签组中的已有标签页。",
+      "files": []
     }
   ]
 }

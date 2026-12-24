@@ -104,7 +104,16 @@ python3 "$S/pw-chrome-setup.py" configure \
 bash "$S/pw-chrome" config
 ```
 
-常用补充参数：`--browser msedge`、`--alias work=Profile 1`、`--color Work=blue`、`--unprotect <name>`、`--set-protected <csv>`、`--clear-default-profile`。
+常用补充参数：`--browser msedge`、`--alias work=Profile 1`、`--color Work=blue`、`--unprotect <name>`、`--set-protected <csv>`、`--clear-default-profile`、`--allow-all-tabs true|false`。
+
+### 可选：开启浏览器原生远程调试（供 All-Tabs 模式操控全部已有标签页）
+
+如果你除了按 Profile 隔离的 Session Tab Group 模式外，还希望用 `pw-chrome tabs` / `pw-chrome run @all` 直接查看和操控 Chrome 里**已打开的全部标签页**：
+
+1. 在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging`（Edge 为 `edge://inspect/#remote-debugging`）。
+2. 勾选 **Allow remote debugging for this browser instance**。
+3. 运行 `python3 "$S/pw-chrome-setup.py" doctor`，确认输出 `all-tabs (CDP): available (remote-debugging://chrome)`。
+4. **安全提示**：浏览器远程调试会暴露该浏览器进程下**所有已打开 Profile 的标签页**（包括 `protected_profiles`）。若配置了 `protected_profiles`，使用 `@all` / `--all-tabs` 时默认需要每次显式传 `--allow-all-profiles`（或显式执行 `pw-chrome-setup.py configure --allow-all-tabs true` 放行）。All-Tabs 模式下的 `detach`、`cleanup` 与 `Stop` Hook 只断开连接，**永不自动关闭任何标签页**。
 
 ## Step 6：可选——安装命令与配置当前 Agent `Stop` Hook
 

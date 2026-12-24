@@ -220,6 +220,129 @@ try {
   assert.equal(stepErr.diag.stepEvents[0].status, 502);
   assert.ok(!stepErr.diag.stepEvents[0].url.includes("XYZ"));
 
+  // 8. listTabs / findTabs across multi-context browser + URL query redaction.
+  const fakeBrowser = {
+    contexts: () => [
+      {
+        pages: () => [
+          {
+            url: () => "https://github.com/mingmxren/pw-chrome?token=secret123",
+            title: async () => "mingmxren/pw-chrome",
+            isClosed: () => false,
+          },
+          {
+            url: () => "https://docs.example.com/guide?tab=2",
+            title: async () => "Guide Docs",
+            isClosed: () => false,
+          },
+        ],
+      },
+      {
+        pages: () => [
+          {
+            url: () => "https://console.internal.test/orders?auth=xyz",
+            title: async () => "Orders Console",
+            isClosed: () => false,
+          },
+        ],
+      },
+    ],
+  };
+
+  const tabsDefault = await mod.listTabs(fakeBrowser);
+  assert.equal(tabsDefault.length, 3);
+  assert.equal(tabsDefault[0].index, 0);
+  assert.equal(tabsDefault[0].contextIndex, 0);
+  assert.equal(tabsDefault[0].url, "https://github.com/mingmxren/pw-chrome");
+  assert.ok(!tabsDefault[0].url.includes("secret123"));
+  assert.equal(tabsDefault[2].index, 2);
+  assert.equal(tabsDefault[2].contextIndex, 1);
+  assert.equal(tabsDefault[2].url, "https://console.internal.test/orders");
+
+  const tabsWithQuery = await mod.listTabs(fakeBrowser, { keepQuery: true });
+  assert.ok(tabsWithQuery[0].url.includes("token=secret123"));
+
+  const foundBySub = await mod.findTabs(fakeBrowser, { match: "pw-chrome" });
+  assert.equal(foundBySub.length, 1);
+  assert.equal(foundBySub[0].index, 0);
+  assert.equal(typeof foundBySub[0].page.url, "function");
+
+  const foundByRegex = await mod.findTabs(fakeBrowser, { title: /orders/i });
+  assert.equal(foundByRegex.length, 1);
+  assert.equal(foundByRegex[0].index, 2);
+
+  // 9. getEndpointInfo + connectSession allTabs/resume arg wiring & safe detach.
+  const fakePwChromeCli = path.join(workDir, "fake-pw-chrome-dual.sh");
+  const fakePwLibPath = path.join(workDir, "fake-pw-lib-dual.cjs");
+  const argLogPath = path.join(workDir, "pw-chrome-args.log");
+
+  fs.writeFileSync(
+    fakePwLibPath,
+    `module.exports = {
+      chromium: {
+        connect: async () => ({
+          contexts: () => [{
+            pages: () => [
+              { url: () => "https://a.test/home", title: async () => "Home", isClosed: () => false, on: () => {} },
+              { url: () => "https://github.com/mingmxren/pw-chrome", title: async () => "PW Repo", isClosed: () => false, on: () => {} },
+            ],
+            newPage: async () => ({ url: () => "about:blank", title: async () => "", isClosed: () => false, on: () => {} }),
+          }],
+          close: async () => {},
+        }),
+      },
+    };\n`
+  );
+  fs.writeFileSync(
+    fakePwChromeCli,
+    `#!/bin/sh
+echo "$*" >> ${JSON.stringify(argLogPath)}
+if [ "$1" = "endpoint" ]; then
+  if [ "$2" = "@all" ]; then
+    printf '{"session":"all-s","mode":"all-tabs","endpoint":"ws://fake","playwright_lib":"%s","profile_dir":"","profile_name":"@all","cdp_url":"remote-debugging://chrome"}\\n' ${JSON.stringify(fakePwLibPath)}
+  else
+    printf '{"session":"work-s","mode":"session","endpoint":"ws://fake","playwright_lib":"%s","profile_dir":"Profile 1","profile_name":"Work"}\\n' ${JSON.stringify(fakePwLibPath)}
+  fi
+fi
+`,
+    { mode: 0o755 }
+  );
+
+  const resEp = mod.getEndpointInfo({
+    profile: "Work",
+    session: "work-s",
+    resume: true,
+    pwChromeBin: fakePwChromeCli,
+  });
+  assert.equal(resEp.mode, "session");
+
+  const allConn = await mod.connectSession({
+    allTabs: true,
+    allowAllProfiles: true,
+    session: "all-s",
+    tabMatch: "pw-chrome",
+    pwChromeBin: fakePwChromeCli,
+    trackEvents: false,
+    trackNetworkErrors: false,
+  });
+  assert.equal(allConn.info.mode, "all-tabs");
+  assert.equal(allConn.page.url(), "https://github.com/mingmxren/pw-chrome");
+  assert.equal((await allConn.listTabs()).length, 2);
+
+  let closeErr = null;
+  try {
+    await allConn.detach({ closeTabs: true });
+  } catch (e) {
+    closeErr = e;
+  }
+  assert.ok(closeErr && /refusing closeTabs=true/.test(closeErr.message));
+
+  await allConn.detach();
+  const loggedLines = fs.readFileSync(argLogPath, "utf8").trim().split("\n");
+  assert.ok(loggedLines[0].includes("endpoint Work --session=work-s --resume --json"));
+  assert.ok(loggedLines[1].includes("endpoint @all --session=all-s --allow-all-profiles --json"));
+  assert.ok(loggedLines[2] === "detach @all --session=all-s");
+
   console.log("PASS: pw_helper_test.mjs (all assertions passed)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -208,6 +208,44 @@ class PwChromeSetupTest(unittest.TestCase):
         self.assertEqual(saved2["protected_profiles"], ["Default"])
         self.assertNotIn("default_profile", saved2)
 
+        # Configure allow_all_tabs + doctor remote debugging readiness
+        allow_res = self._run_setup(["configure", "--allow-all-tabs", "true"])
+        self.assertEqual(allow_res.returncode, 0, allow_res.stderr)
+        saved3 = json.loads(local_cfg.read_text(encoding="utf-8"))
+        self.assertIs(saved3["allow_all_tabs"], True)
+
+    def test_doctor_reports_all_tabs_remote_debugging_status(self) -> None:
+        if not shutil.which("jq"):
+            self.skipTest("jq required for doctor profile inspection")
+        self._write_chrome_profiles(
+            {
+                "Default": {"name": "Personal", "ext": False},
+                "Profile 1": {"name": "Work", "ext": True},
+            }
+        )
+        tokens_path = self.cfg_dir / "tokens.env"
+        tokens_path.write_text("Work=tok-123\n", encoding="utf-8")
+        tokens_path.chmod(0o600)
+
+        res_off = self._run_setup(["doctor", "--json"])
+        self.assertEqual(res_off.returncode, 0, res_off.stderr + res_off.stdout)
+        data_off = json.loads(res_off.stdout)
+        self.assertFalse(data_off["all_tabs_ready"])
+        self.assertFalse(data_off["remote_debugging"]["available"])
+
+        (self.chrome_ud / "DevToolsActivePort").write_text(
+            "9222\n/devtools/browser/test\n", encoding="utf-8"
+        )
+        res_on = self._run_setup(["doctor", "--json"])
+        self.assertEqual(res_on.returncode, 0, res_on.stderr + res_on.stdout)
+        data_on = json.loads(res_on.stdout)
+        self.assertTrue(data_on["all_tabs_ready"])
+        self.assertTrue(data_on["remote_debugging"]["available"])
+
+        human = self._run_setup(["doctor"])
+        self.assertEqual(human.returncode, 0, human.stderr + human.stdout)
+        self.assertIn("all-tabs (CDP): available", human.stdout)
+
     def test_configure_rejects_symlink_and_invalid_values(self) -> None:
         real_file = self.root / "elsewhere.json"
         real_file.write_text("{}", encoding="utf-8")

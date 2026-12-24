@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
-# pw-chrome: attach and drive Chrome/Edge profiles via playwright-cli + Playwright Extension.
+# pw-chrome: attach and drive Chrome/Edge via playwright-cli in two modes:
+#   1. Session Tab Group mode (default): Playwright Extension per-profile isolation.
+#   2. All-Tabs CDP mode (@all / --all-tabs): browser-wide remote-debugging:// control of all open tabs.
 #
 #   pw-chrome profiles  [--browser CH] [--user-data-dir DIR] [--shared-session] [--json]
 #   pw-chrome init      [--browser CH] [--user-data-dir DIR] [--all]
 #   pw-chrome config    [--browser CH] [--user-data-dir DIR]
-#   pw-chrome attach    <profile> [options]
-#   pw-chrome run       <profile> [options] [--] <playwright-cli subcommand...>
-#   pw-chrome endpoint  <profile> [options] [--json]
-#   pw-chrome detach    [<profile>] [--browser CH] [--user-data-dir DIR] [--session NAME] [--shared-session] [--close-tabs] [--no-close-popups]
+#   pw-chrome attach    <profile|@all> [options]
+#   pw-chrome run       <profile|@all> [options] [--] <playwright-cli subcommand...>
+#   pw-chrome tabs      [<profile|@all>] [options]
+#   pw-chrome endpoint  <profile|@all> [options] [--json]
+#   pw-chrome detach    [<profile|@all>] [options]
 #   pw-chrome cleanup   [--conversation ID] [--all] [--close-tabs | --keep-tabs]
 #   pw-chrome stop-hook [--runtime auto|antigravity|claude|codex|generic] (releases conversation sessions on turn end)
 #
 # <profile>: Chrome profile display name (e.g. Work, Person 1), directory name (e.g. Profile 1, Default),
-#            configured alias, or @default.
+#            configured alias, @default, or @all (all-tabs browser-wide CDP mode).
 # Options:   --browser CH, --user-data-dir DIR, --session/-s NAME, --shared-session, --color COLOR,
+#            --all-tabs/--mode session|all-tabs, --cdp-url URL, --allow-all-profiles,
 #            --foreground, --background, --keep-open, --handoff, --close-on-stop, --allow-personal/--allow-protected,
 #            --allow-beforeunload, --suppress-beforeunload, --close-popups, --no-close-popups,
-#            --interactive, --no-tab-group, --idle-timeout MS (0 disables)
+#            --interactive, --resume, --no-tab-group, --idle-timeout MS (0 disables)
 # Config:    ${PW_CHROME_CONFIG_FILE:-~/.config/playwright-chrome/config.json} (profile-managed)
 #            ${PW_CHROME_LOCAL_CONFIG_FILE:-~/.config/playwright-chrome/config.local.json} (per-machine override)
 # Tokens:    ${PW_CHROME_TOKENS_FILE:-~/.config/playwright-chrome/tokens.env} (chmod 600, per-machine)
@@ -47,6 +51,7 @@ CHROME_SESSION_SCOPE="auto"
 CHROME_SUPPRESS_BEFOREUNLOAD=1
 CHROME_CLOSE_POPUPS=1
 CHROME_IDLE_TIMEOUT_MS="$PW_CHROME_DEFAULT_IDLE_TIMEOUT_MS"
+CHROME_ALLOW_ALL_TABS=0
 
 die() {
   echo "pw-chrome: $*" >&2
@@ -111,7 +116,30 @@ ensure_runtime_path() {
 }
 
 usage() {
-  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+pw-chrome: attach and drive Chrome/Edge via playwright-cli in two modes:
+  1. Session Tab Group mode (default): Playwright Extension per-profile isolation.
+  2. All-Tabs CDP mode (@all / --all-tabs): browser-wide remote-debugging:// control of all open tabs.
+
+  pw-chrome profiles  [--browser CH] [--user-data-dir DIR] [--shared-session] [--json]
+  pw-chrome init      [--browser CH] [--user-data-dir DIR] [--all]
+  pw-chrome config    [--browser CH] [--user-data-dir DIR]
+  pw-chrome attach    <profile|@all> [options]
+  pw-chrome run       <profile|@all> [options] [--] <playwright-cli subcommand...>
+  pw-chrome tabs      [<profile|@all>] [options]
+  pw-chrome endpoint  <profile|@all> [options] [--json]
+  pw-chrome detach    [<profile|@all>] [options]
+  pw-chrome cleanup   [--conversation ID] [--all] [--close-tabs | --keep-tabs]
+  pw-chrome stop-hook [--runtime auto|antigravity|claude|codex|generic]
+
+<profile>: Chrome profile display name (e.g. Work, Person 1), directory name (e.g. Profile 1, Default),
+           configured alias, @default, or @all (all-tabs browser-wide CDP mode).
+Options:   --browser CH, --user-data-dir DIR, --session/-s NAME, --shared-session, --color COLOR,
+           --all-tabs/--mode session|all-tabs, --cdp-url URL, --allow-all-profiles,
+           --foreground, --background, --keep-open, --handoff, --close-on-stop, --allow-personal/--allow-protected,
+           --allow-beforeunload, --suppress-beforeunload, --close-popups, --no-close-popups,
+           --interactive, --resume, --no-tab-group, --idle-timeout MS (0 disables)
+EOF
 }
 
 default_user_data_dir_for_browser() {
@@ -190,6 +218,7 @@ load_config() {
       suppress_beforeunload: true,
       close_popups: true,
       idle_timeout_ms: $idle,
+      allow_all_tabs: false,
       protected_profiles: [],
       aliases: {},
       session_colors: {}
@@ -210,7 +239,8 @@ load_config() {
       (.session_scope // "auto"),
       (if .suppress_beforeunload == false then "0" else "1" end),
       (if .close_popups == false then "0" else "1" end),
-      (if .idle_timeout_ms == null then ($idle | tostring) else (.idle_timeout_ms | tostring) end)
+      (if .idle_timeout_ms == null then ($idle | tostring) else (.idle_timeout_ms | tostring) end),
+      (if .allow_all_tabs == true then "1" else "0" end)
     ' ${cfg_files[@]+"${cfg_files[@]}"} </dev/null 2>/dev/null); then
     local f
     for f in ${cfg_files[@]+"${cfg_files[@]}"}; do
@@ -219,7 +249,7 @@ load_config() {
     die "failed to load pw-chrome configuration"
   fi
 
-  local cfg_browser cfg_user_data_dir cfg_ext_id cfg_bg cfg_default_profile cfg_default_color cfg_scope cfg_suppress_bu cfg_close_popups cfg_idle_ms
+  local cfg_browser cfg_user_data_dir cfg_ext_id cfg_bg cfg_default_profile cfg_default_color cfg_scope cfg_suppress_bu cfg_close_popups cfg_idle_ms cfg_allow_all_tabs
   {
     IFS= read -r EFFECTIVE_CONFIG_JSON
     IFS= read -r cfg_browser
@@ -232,6 +262,7 @@ load_config() {
     IFS= read -r cfg_suppress_bu
     IFS= read -r cfg_close_popups
     IFS= read -r cfg_idle_ms
+    IFS= read -r cfg_allow_all_tabs
   } <<<"$jq_out"
 
   CHROME_BROWSER="${cli_browser:-${PW_CHROME_BROWSER:-$cfg_browser}}"
@@ -268,6 +299,12 @@ load_config() {
     CHROME_IDLE_TIMEOUT_MS=$(parse_nonneg_int "$cfg_idle_ms")
   fi
 
+  if [[ -n "${PW_CHROME_ALLOW_ALL_TABS:-}" ]]; then
+    CHROME_ALLOW_ALL_TABS=$(parse_bool "$PW_CHROME_ALLOW_ALL_TABS")
+  else
+    CHROME_ALLOW_ALL_TABS=$cfg_allow_all_tabs
+  fi
+
   local explicit_ud="${cli_user_data_dir:-${PW_CHROME_USER_DATA_DIR:-$cfg_user_data_dir}}"
   if [[ -n "$explicit_ud" ]]; then
     CHROME_USER_DATA_DIR=$(expand_tilde "$explicit_ud")
@@ -281,6 +318,64 @@ load_config() {
 
 local_state_path() {
   printf '%s/Local State' "$CHROME_USER_DATA_DIR"
+}
+
+devtools_active_port_path() {
+  printf '%s/DevToolsActivePort' "$CHROME_USER_DATA_DIR"
+}
+
+remote_debugging_available() {
+  [[ -s "$(devtools_active_port_path)" ]]
+}
+
+remote_debugging_inspect_url() {
+  case "$(lower "$CHROME_BROWSER")" in
+    msedge*) printf 'edge://inspect/#remote-debugging' ;;
+    *) printf 'chrome://inspect/#remote-debugging' ;;
+  esac
+}
+
+build_remote_debugging_url() {
+  if [[ "$CUSTOM_USER_DATA_DIR" == "1" ]]; then
+    local enc
+    enc=$(jq -nr --arg u "$CHROME_USER_DATA_DIR" '$u | @uri')
+    printf 'remote-debugging://%s?userDataDir=%s' "$CHROME_BROWSER" "$enc"
+  else
+    printf 'remote-debugging://%s' "$CHROME_BROWSER"
+  fi
+}
+
+configured_protected_profiles_csv() {
+  jq -r '(.protected_profiles // []) | join(", ")' <<<"$EFFECTIVE_CONFIG_JSON" 2>/dev/null || true
+}
+
+check_all_tabs_guard() {
+  local allow_all_profiles=${1:-0}
+  if [[ "$allow_all_profiles" == "1" || "$CHROME_ALLOW_ALL_TABS" == "1" ]]; then
+    return 0
+  fi
+  local prot_csv
+  prot_csv=$(configured_protected_profiles_csv)
+  if [[ -n "$prot_csv" ]]; then
+    die "refusing all-tabs CDP attach while protected_profiles are configured (${prot_csv}); Chrome remote debugging exposes ALL open browser profiles. Pass --allow-all-profiles (or --allow-personal) if explicitly requested"
+  fi
+}
+
+default_all_tabs_session_name() {
+  local scope=${1:-$CHROME_SESSION_SCOPE}
+  local raw
+  raw=$(lower "${CHROME_BROWSER:-chrome}")
+  raw=$(printf '%s' "$raw" | LC_ALL=C sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')
+  [[ -n "$raw" ]] || raw="chrome"
+  raw="${raw}-all"
+  if [[ "$scope" == "auto" || "$scope" == "conversation" ]]; then
+    local conv_id
+    conv_id=$(conversation_scope_id)
+    if [[ -n "$conv_id" ]]; then
+      raw="${raw}-${conv_id}"
+    fi
+  fi
+  printf '%s' "$raw"
 }
 
 extension_installed_in_dir() {
@@ -354,20 +449,53 @@ warm_marker_path() {
   printf '%s/sessions/%s__%s.open' "$PW_CHROME_STATE_DIR" "$sess_key" "$cwd_crc"
 }
 
-mark_session_warm() {
+session_mode_marker_path() {
   local session=$1 rec_cwd=${2:-$PWD}
-  local marker
+  local sess_key cwd_crc
+  sess_key=$(sanitize_state_key "$session")
+  cwd_crc=$(printf '%s' "$rec_cwd" | cksum | awk '{print $1}')
+  printf '%s/sessions/%s__%s.mode' "$PW_CHROME_STATE_DIR" "$sess_key" "$cwd_crc"
+}
+
+mark_session_warm() {
+  local session=$1 rec_cwd=${2:-$PWD} session_mode=${3:-}
+  local marker mode_marker
   marker=$(warm_marker_path "$session" "$rec_cwd")
   mkdir -p "${PW_CHROME_STATE_DIR}/sessions" 2>/dev/null || return 0
   chmod 700 "$PW_CHROME_STATE_DIR" "${PW_CHROME_STATE_DIR}/sessions" 2>/dev/null || true
   : > "$marker" 2>/dev/null || true
+  if [[ -n "$session_mode" ]]; then
+    mode_marker=$(session_mode_marker_path "$session" "$rec_cwd")
+    printf '%s\n' "$session_mode" > "$mode_marker" 2>/dev/null || true
+  fi
+}
+
+session_recorded_mode() {
+  local session=$1 rec_cwd=${2:-$PWD}
+  local mode_marker
+  mode_marker=$(session_mode_marker_path "$session" "$rec_cwd")
+  if [[ -f "$mode_marker" ]]; then
+    tr -d '[:space:]' < "$mode_marker" 2>/dev/null || true
+    return 0
+  fi
+  local conv_id rec_path
+  conv_id=$(conversation_raw_id)
+  if [[ -n "$conv_id" ]]; then
+    rec_path=$(state_record_path "$conv_id" "$session" "$rec_cwd")
+    if [[ -f "$rec_path" ]]; then
+      jq -r '.mode // "session"' "$rec_path" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  printf 'session'
 }
 
 clear_session_warm() {
   local session=$1 rec_cwd=${2:-$PWD}
-  local marker
+  local marker mode_marker
   marker=$(warm_marker_path "$session" "$rec_cwd")
-  rm -f "$marker" 2>/dev/null || true
+  mode_marker=$(session_mode_marker_path "$session" "$rec_cwd")
+  rm -f "$marker" "$mode_marker" 2>/dev/null || true
 }
 
 deliverable_marker_path() {
@@ -405,7 +533,7 @@ clear_session_deliverable() {
 #   "temp" (or "0")        -> close tabs on turn end (and clear any prior deliverable mark)
 #   ""                     -> preserve existing turn state / sticky deliverable mark (default "temp")
 record_conversation_session() {
-  local session=$1 dir=$2 name=$3 retention_mode=${4:-}
+  local session=$1 dir=$2 name=$3 retention_mode=${4:-} session_mode=${5:-session}
   local conv_id
   conv_id=$(conversation_raw_id)
   [[ -n "$conv_id" ]] || return 0
@@ -416,46 +544,56 @@ record_conversation_session() {
   rec_path=$(state_record_path "$conv_id" "$session" "$rec_cwd")
   # Hot-path: skip rewriting JSON when already recorded and retention flag did not change.
   if [[ -z "$retention_mode" && -f "$rec_path" ]]; then
-    return 0
+    local existing_mode
+    existing_mode=$(jq -r '.mode // "session"' "$rec_path" 2>/dev/null || echo "session")
+    if [[ "$existing_mode" == "$session_mode" ]]; then
+      return 0
+    fi
   fi
 
   mkdir -p "$conv_dir"
   chmod 700 "$PW_CHROME_STATE_DIR" "$PW_CHROME_STATE_DIR/conversations" "$conv_dir" 2>/dev/null || true
 
   local retention="temp" keep_open_json="false"
-  case "$retention_mode" in
-    1|deliverable)
-      retention="deliverable"
-      keep_open_json="true"
-      mark_session_deliverable "$conv_id" "$session" "$rec_cwd"
-      ;;
-    handoff)
-      retention="handoff"
-      keep_open_json="true"
-      clear_session_deliverable "$conv_id" "$session" "$rec_cwd"
-      ;;
-    0|temp)
-      retention="temp"
-      keep_open_json="false"
-      clear_session_deliverable "$conv_id" "$session" "$rec_cwd"
-      ;;
-    "")
-      if [[ -f "$rec_path" ]]; then
-        retention=$(jq -r '.retention // (if .keep_open == true then "deliverable" else "temp" end)' "$rec_path" 2>/dev/null || echo "temp")
-      else
-        deliv_marker=$(deliverable_marker_path "$conv_id" "$session" "$rec_cwd")
-        if [[ -f "$deliv_marker" ]]; then
-          retention="deliverable"
-        fi
-      fi
-      if [[ "$retention" == "deliverable" || "$retention" == "handoff" ]]; then
+  if [[ "$session_mode" == "all-tabs" ]]; then
+    # All-tabs CDP sessions attach to the entire browser; never auto-close user tabs.
+    retention="all-tabs"
+    keep_open_json="true"
+  else
+    case "$retention_mode" in
+      1|deliverable)
+        retention="deliverable"
         keep_open_json="true"
-      else
+        mark_session_deliverable "$conv_id" "$session" "$rec_cwd"
+        ;;
+      handoff)
+        retention="handoff"
+        keep_open_json="true"
+        clear_session_deliverable "$conv_id" "$session" "$rec_cwd"
+        ;;
+      0|temp)
         retention="temp"
         keep_open_json="false"
-      fi
-      ;;
-  esac
+        clear_session_deliverable "$conv_id" "$session" "$rec_cwd"
+        ;;
+      "")
+        if [[ -f "$rec_path" ]]; then
+          retention=$(jq -r '.retention // (if .keep_open == true then "deliverable" else "temp" end)' "$rec_path" 2>/dev/null || echo "temp")
+        else
+          deliv_marker=$(deliverable_marker_path "$conv_id" "$session" "$rec_cwd")
+          if [[ -f "$deliv_marker" ]]; then
+            retention="deliverable"
+          fi
+        fi
+        if [[ "$retention" == "deliverable" || "$retention" == "handoff" ]]; then
+          keep_open_json="true"
+        else
+          retention="temp"
+          keep_open_json="false"
+        fi
+        ;;
+    esac
+  fi
 
   local now created_at tmp_path
   now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -470,6 +608,7 @@ record_conversation_session() {
   jq -nc \
     --arg conv "$conv_id" \
     --arg session "$session" \
+    --arg mode "$session_mode" \
     --arg dir "$dir" \
     --arg name "$name" \
     --arg cwd "$rec_cwd" \
@@ -480,6 +619,7 @@ record_conversation_session() {
     '{
       conversation_id: $conv,
       session: $session,
+      mode: $mode,
       profile_dir: $dir,
       profile_name: $name,
       cwd: $cwd,
@@ -1161,7 +1301,7 @@ cmd_config() {
 
   load_config "$cli_browser" "$cli_user_data_dir"
 
-  local pw_found=false cfg_exists=false local_cfg_exists=false tok_exists=false bg_json=true suppress_bu_json=true close_popups_json=true conv_id
+  local pw_found=false cfg_exists=false local_cfg_exists=false tok_exists=false bg_json=true suppress_bu_json=true close_popups_json=true rd_avail=false allow_all_tabs_json=false conv_id rd_port_path rd_cdp_url
   command -v "$PW_CHROME_BIN" >/dev/null 2>&1 && pw_found=true
   [[ -f "$PW_CHROME_CONFIG_FILE" ]] && cfg_exists=true
   [[ -f "$PW_CHROME_LOCAL_CONFIG_FILE" ]] && local_cfg_exists=true
@@ -1169,6 +1309,10 @@ cmd_config() {
   [[ "$CHROME_BACKGROUND" == "0" ]] && bg_json=false
   [[ "$CHROME_SUPPRESS_BEFOREUNLOAD" == "0" ]] && suppress_bu_json=false
   [[ "$CHROME_CLOSE_POPUPS" == "0" ]] && close_popups_json=false
+  [[ "$CHROME_ALLOW_ALL_TABS" == "1" ]] && allow_all_tabs_json=true
+  rd_port_path=$(devtools_active_port_path)
+  rd_cdp_url=$(build_remote_debugging_url)
+  remote_debugging_available && rd_avail=true
   conv_id=$(conversation_scope_id)
 
   jq -n \
@@ -1184,6 +1328,10 @@ cmd_config() {
     --argjson suppress_beforeunload "$suppress_bu_json" \
     --argjson close_popups "$close_popups_json" \
     --argjson idle_timeout_ms "$CHROME_IDLE_TIMEOUT_MS" \
+    --argjson allow_all_tabs "$allow_all_tabs_json" \
+    --argjson rd_available "$rd_avail" \
+    --arg rd_port_path "$rd_port_path" \
+    --arg rd_cdp_url "$rd_cdp_url" \
     --arg config_file "$PW_CHROME_CONFIG_FILE" \
     --argjson config_file_exists "$cfg_exists" \
     --arg local_config_file "$PW_CHROME_LOCAL_CONFIG_FILE" \
@@ -1205,9 +1353,15 @@ cmd_config() {
       suppress_beforeunload: $suppress_beforeunload,
       close_popups: $close_popups,
       idle_timeout_ms: $idle_timeout_ms,
+      allow_all_tabs: $allow_all_tabs,
       protected_profiles: ($effective.protected_profiles // []),
       aliases: ($effective.aliases // {}),
       session_colors: ($effective.session_colors // {}),
+      remote_debugging: {
+        available: $rd_available,
+        devtools_active_port: $rd_port_path,
+        cdp_url: $rd_cdp_url
+      },
       paths: {
         config_file: $config_file,
         config_file_exists: $config_file_exists,
@@ -1319,19 +1473,25 @@ EOF
 }
 
 do_attach() {
-  local dir=$1 name=$2 alias_name=$3 session=$4 color=$5 background=$6 interactive=$7 no_tab_group=$8 idle_timeout=$9 suppress_beforeunload=${10} close_popups=${11}
+  local dir=$1 name=$2 alias_name=$3 session=$4 color=$5 background=$6 interactive=$7 no_tab_group=$8 idle_timeout=$9 suppress_beforeunload=${10} close_popups=${11} resume=${12:-0}
 
   if ! extension_installed_in_dir "$dir"; then
     die "Playwright Extension ($CHROME_EXT_ID) is not installed in profile '$name' ($dir)"
+  fi
+  if [[ "$resume" == "1" && "$no_tab_group" == "1" ]]; then
+    die "cannot combine --resume with --no-tab-group (resuming a grey Tab Group requires Tab Group mode)"
   fi
 
   check_tokens_file_perms
 
   local token=""
-  if token=$(lookup_token "$dir" "$name" "$alias_name"); then
-    :
-  elif [[ "$interactive" == "1" ]]; then
+  if [[ "$interactive" == "1" ]]; then
+    # Interactive mode explicitly opens the extension picker UI so the user can
+    # select existing tabs or tab groups in this profile.
     token=""
+    background=0
+  elif token=$(lookup_token "$dir" "$name" "$alias_name"); then
+    :
   else
     die "missing token for profile '$name' ($dir) in $PW_CHROME_TOKENS_FILE (run 'pw-chrome init', add '${name}=<token>', or pass --interactive)"
   fi
@@ -1356,6 +1516,9 @@ do_attach() {
   if [[ -z "$token" ]]; then
     env_args+=(-u PLAYWRIGHT_MCP_EXTENSION_TOKEN)
   fi
+  if [[ "$resume" != "1" ]]; then
+    env_args+=(-u PLAYWRIGHT_MCP_RESUME_SESSION)
+  fi
   env_args+=("PLAYWRIGHT_MCP_PROFILE_DIR_NAME=$dir" "PLAYWRIGHT_MCP_OUTPUT_DIR=$output_dir")
   if [[ "$CUSTOM_USER_DATA_DIR" == "1" ]]; then
     env_args+=("PLAYWRIGHT_MCP_USER_DATA_DIR=$CHROME_USER_DATA_DIR")
@@ -1365,6 +1528,9 @@ do_attach() {
   fi
   if [[ -n "$token" ]]; then
     env_args+=("PLAYWRIGHT_MCP_EXTENSION_TOKEN=$token")
+  fi
+  if [[ "$resume" == "1" ]]; then
+    env_args+=("PLAYWRIGHT_MCP_RESUME_SESSION=1")
   fi
   if [[ ( "$suppress_beforeunload" == "1" || "$close_popups" == "1" ) && -z "${PLAYWRIGHT_MCP_INIT_SCRIPT:-}" ]]; then
     local init_script
@@ -1377,18 +1543,85 @@ do_attach() {
   "${env_args[@]}" "$PW_CHROME_BIN" "${cmd_args[@]}"
 }
 
-cmd_attach() {
-  [[ $# -ge 1 ]] || die "usage: pw-chrome attach <profile> [options]"
-  local profile=$1
-  shift
+# Attach directly to the entire browser via Chrome/Edge native remote debugging
+# (remote-debugging://<channel> via DevToolsActivePort, or an explicit --cdp-url).
+# Exposes all open tabs across all open profiles; never injects beforeunload/popup
+# init scripts and never auto-closes tabs on detach.
+do_attach_cdp() {
+  local session=$1 idle_timeout=$2 explicit_cdp_url=${3:-}
 
-  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 no_tab_group=0 shared_session=0 idle_timeout=""
+  local cdp_target=""
+  if [[ -n "$explicit_cdp_url" ]]; then
+    cdp_target=$explicit_cdp_url
+  else
+    if ! remote_debugging_available; then
+      local port_path inspect_url
+      port_path=$(devtools_active_port_path)
+      inspect_url=$(remote_debugging_inspect_url)
+      die "remote debugging is not enabled for '$CHROME_BROWSER' (missing $port_path). Open ${inspect_url} in your browser and enable \"Allow remote debugging for this browser instance\", or pass --cdp-url <url>"
+    fi
+    cdp_target=$(build_remote_debugging_url)
+  fi
+
+  local -a cmd_args=(attach --cdp="$cdp_target" --session="$session")
+  if [[ -n "$idle_timeout" && "$idle_timeout" != "0" ]]; then
+    cmd_args+=(--idle-timeout="$idle_timeout")
+  fi
+
+  local output_dir="${PLAYWRIGHT_MCP_OUTPUT_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pw-chrome}"
+  mkdir -p "$output_dir"
+
+  local -a env_args=(
+    env
+    -u PLAYWRIGHT_MCP_EXTENSION_TOKEN
+    -u PLAYWRIGHT_MCP_PROFILE_DIR_NAME
+    -u PLAYWRIGHT_MCP_BACKGROUND
+    -u PLAYWRIGHT_MCP_RESUME_SESSION
+    -u PLAYWRIGHT_MCP_INIT_SCRIPT
+    "PLAYWRIGHT_MCP_OUTPUT_DIR=$output_dir"
+  )
+
+  "${env_args[@]}" "$PW_CHROME_BIN" "${cmd_args[@]}"
+}
+
+cmd_attach() {
+  [[ $# -ge 1 ]] || die "usage: pw-chrome attach <profile|@all> [options]"
+  local profile="" all_tabs=0
+  if [[ "$1" == "@all" ]]; then
+    all_tabs=1
+    shift
+  elif [[ "$1" != -* ]]; then
+    profile=$1
+    shift
+  fi
+
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
       --browser=*) cli_browser=${1#*=}; shift ;;
       --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
       --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --all-tabs) all_tabs=1; shift ;;
+      --mode)
+        [[ $# -ge 2 ]] || die "--mode requires a value"
+        case "$(lower "$2")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '$2' (expected: session, all-tabs)" ;;
+        esac
+        shift 2
+        ;;
+      --mode=*)
+        case "$(lower "${1#*=}")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '${1#*=}' (expected: session, all-tabs)" ;;
+        esac
+        shift
+        ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; all_tabs=1; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; all_tabs=1; shift ;;
       --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
       --session=*) session=${1#*=}; shift ;;
       --shared-session) shared_session=1; shift ;;
@@ -1403,8 +1636,9 @@ cmd_attach() {
       --suppress-beforeunload) suppress_override=1; shift ;;
       --no-close-popups) close_popups_override=0; shift ;;
       --close-popups) close_popups_override=1; shift ;;
-      --allow-personal|--allow-protected) allow_protected=1; shift ;;
+      --allow-personal|--allow-protected|--allow-all-profiles) allow_protected=1; shift ;;
       --interactive) interactive=1; shift ;;
+      --resume) resume=1; shift ;;
       --no-tab-group) no_tab_group=1; shift ;;
       --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
       --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
@@ -1412,7 +1646,31 @@ cmd_attach() {
     esac
   done
 
+  if [[ "$all_tabs" == "1" && -n "$profile" ]]; then
+    die "cannot combine profile '$profile' with --all-tabs (remote debugging connects to all browser profiles; use '@all' or omit <profile>)"
+  fi
+  if [[ "$all_tabs" != "1" && -z "$profile" ]]; then
+    die "usage: pw-chrome attach <profile|@all> [options]"
+  fi
+
   load_config "$cli_browser" "$cli_user_data_dir"
+
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  local scope=$CHROME_SESSION_SCOPE
+  [[ "$shared_session" == "1" ]] && scope="profile"
+
+  if [[ "$all_tabs" == "1" ]]; then
+    if [[ "$keep_open_override" == "temp" ]]; then
+      die "refusing --close-on-stop on all-tabs CDP session (all-tabs mode never auto-closes browser tabs)"
+    fi
+    check_all_tabs_guard "$allow_protected"
+    [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+    do_attach_cdp "$session" "$effective_idle" "$explicit_cdp_url"
+    mark_session_warm "$session" "$PWD" "all-tabs"
+    record_conversation_session "$session" "" "@all" "all-tabs" "all-tabs"
+    return 0
+  fi
 
   local background=$CHROME_BACKGROUND
   [[ -n "$mode_override" ]] && background=$mode_override
@@ -1420,10 +1678,6 @@ cmd_attach() {
   [[ -n "$suppress_override" ]] && suppress_beforeunload=$suppress_override
   local close_popups=$CHROME_CLOSE_POPUPS
   [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
-  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
-  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
-  local scope=$CHROME_SESSION_SCOPE
-  [[ "$shared_session" == "1" ]] && scope="profile"
 
   local resolved dir name alias_name
   resolved=$(resolve_profile "$profile")
@@ -1435,23 +1689,49 @@ cmd_attach() {
   [[ -n "$session" ]] || session=$(default_session_name "$dir" "$name" "$scope")
   [[ -n "$color" ]] || color=$(default_session_color "$dir" "$name" "$alias_name")
 
-  do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups"
-  mark_session_warm "$session" "$PWD"
-  record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
+  do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups" "$resume"
+  mark_session_warm "$session" "$PWD" "session"
+  record_conversation_session "$session" "$dir" "$name" "$keep_open_override" "session"
 }
 
 cmd_run() {
-  [[ $# -ge 2 ]] || die "usage: pw-chrome run <profile> [attach options...] [--] <playwright-cli subcommand...>"
-  local profile=$1
-  shift
+  [[ $# -ge 2 ]] || die "usage: pw-chrome run <profile|@all> [attach options...] [--] <playwright-cli subcommand...>"
+  local profile="" all_tabs=0
+  if [[ "$1" == "@all" ]]; then
+    all_tabs=1
+    shift
+  elif [[ "$1" != -* ]]; then
+    profile=$1
+    shift
+  fi
 
-  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 no_tab_group=0 shared_session=0 idle_timeout=""
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
       --browser=*) cli_browser=${1#*=}; shift ;;
       --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
       --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --all-tabs) all_tabs=1; shift ;;
+      --mode)
+        [[ $# -ge 2 ]] || die "--mode requires a value"
+        case "$(lower "$2")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '$2' (expected: session, all-tabs)" ;;
+        esac
+        shift 2
+        ;;
+      --mode=*)
+        case "$(lower "${1#*=}")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '${1#*=}' (expected: session, all-tabs)" ;;
+        esac
+        shift
+        ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; all_tabs=1; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; all_tabs=1; shift ;;
       --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
       --session=*) session=${1#*=}; shift ;;
       --shared-session) shared_session=1; shift ;;
@@ -1466,8 +1746,9 @@ cmd_run() {
       --suppress-beforeunload) suppress_override=1; shift ;;
       --no-close-popups) close_popups_override=0; shift ;;
       --close-popups) close_popups_override=1; shift ;;
-      --allow-personal|--allow-protected) allow_protected=1; shift ;;
+      --allow-personal|--allow-protected|--allow-all-profiles) allow_protected=1; shift ;;
       --interactive) interactive=1; shift ;;
+      --resume) resume=1; shift ;;
       --no-tab-group) no_tab_group=1; shift ;;
       --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
       --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
@@ -1476,9 +1757,61 @@ cmd_run() {
     esac
   done
 
-  [[ $# -ge 1 ]] || die "missing playwright-cli subcommand after profile '$profile'"
+  if [[ "$all_tabs" == "1" && -n "$profile" ]]; then
+    die "cannot combine profile '$profile' with --all-tabs (remote debugging connects to all browser profiles; use '@all' or omit <profile>)"
+  fi
+  if [[ "$all_tabs" != "1" && -z "$profile" ]]; then
+    die "usage: pw-chrome run <profile|@all> [attach options...] [--] <playwright-cli subcommand...>"
+  fi
+  [[ $# -ge 1 ]] || die "missing playwright-cli subcommand after target '${profile:-@all}'"
 
   load_config "$cli_browser" "$cli_user_data_dir"
+
+  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
+  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
+  local scope=$CHROME_SESSION_SCOPE
+  [[ "$shared_session" == "1" ]] && scope="profile"
+
+  if [[ "$all_tabs" == "1" ]]; then
+    if [[ "$keep_open_override" == "temp" ]]; then
+      die "refusing --close-on-stop on all-tabs CDP session (all-tabs mode never auto-closes browser tabs)"
+    fi
+    check_all_tabs_guard "$allow_protected"
+    [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+
+    local warm_marker
+    warm_marker=$(warm_marker_path "$session" "$PWD")
+    if [[ -f "$warm_marker" && "$(session_recorded_mode "$session" "$PWD")" == "all-tabs" ]]; then
+      record_conversation_session "$session" "" "@all" "all-tabs" "all-tabs"
+      local tmp_out tmp_err rc=0
+      tmp_out=$(mktemp "${TMPDIR:-/tmp}/pw-chrome-out.XXXXXX")
+      tmp_err=$(mktemp "${TMPDIR:-/tmp}/pw-chrome-err.XXXXXX")
+      "$PW_CHROME_BIN" -s="$session" "$@" >"$tmp_out" 2>"$tmp_err" || rc=$?
+      if [[ "$rc" -ne 0 ]] && (grep -qE "is not open(, please run open first|\. Run)" "$tmp_out" "$tmp_err" 2>/dev/null); then
+        rm -f "$tmp_out" "$tmp_err" "$warm_marker"
+      else
+        [[ -s "$tmp_out" ]] && cat "$tmp_out"
+        [[ -s "$tmp_err" ]] && cat "$tmp_err" >&2
+        rm -f "$tmp_out" "$tmp_err"
+        exit "$rc"
+      fi
+    fi
+
+    if ! session_is_open "$session"; then
+      acquire_attach_lock "$session" "$PWD"
+      if ! session_is_open "$session"; then
+        local cdp_display="${explicit_cdp_url:-$(build_remote_debugging_url)}"
+        do_attach_cdp "$session" "$effective_idle" "$explicit_cdp_url" >/dev/null
+        echo "pw-chrome: attached all-tabs session '$session' -> ${cdp_display} (browser-wide CDP; tabs will NOT be auto-closed)" >&2
+      fi
+      release_attach_lock
+      trap - EXIT INT TERM
+    fi
+    mark_session_warm "$session" "$PWD" "all-tabs"
+    record_conversation_session "$session" "" "@all" "all-tabs" "all-tabs"
+
+    exec "$PW_CHROME_BIN" -s="$session" "$@"
+  fi
 
   local background=$CHROME_BACKGROUND
   [[ -n "$mode_override" ]] && background=$mode_override
@@ -1486,10 +1819,6 @@ cmd_run() {
   [[ -n "$suppress_override" ]] && suppress_beforeunload=$suppress_override
   local close_popups=$CHROME_CLOSE_POPUPS
   [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
-  local effective_idle=$CHROME_IDLE_TIMEOUT_MS
-  [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
-  local scope=$CHROME_SESSION_SCOPE
-  [[ "$shared_session" == "1" ]] && scope="profile"
 
   local resolved dir name alias_name
   resolved=$(resolve_profile "$profile")
@@ -1506,7 +1835,7 @@ cmd_run() {
   local warm_marker
   warm_marker=$(warm_marker_path "$session" "$PWD")
   if [[ -f "$warm_marker" ]]; then
-    record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
+    record_conversation_session "$session" "$dir" "$name" "$keep_open_override" "session"
     local tmp_out tmp_err rc=0
     tmp_out=$(mktemp "${TMPDIR:-/tmp}/pw-chrome-out.XXXXXX")
     tmp_err=$(mktemp "${TMPDIR:-/tmp}/pw-chrome-err.XXXXXX")
@@ -1526,30 +1855,64 @@ cmd_run() {
   if ! session_is_open "$session"; then
     acquire_attach_lock "$session" "$PWD"
     if ! session_is_open "$session"; then
-      do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups" >/dev/null
+      do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups" "$resume" >/dev/null
       echo "pw-chrome: attached session '$session' -> Chrome '$name' ($dir)" >&2
     fi
     release_attach_lock
     trap - EXIT INT TERM
   fi
-  mark_session_warm "$session" "$PWD"
-  record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
+  mark_session_warm "$session" "$PWD" "session"
+  record_conversation_session "$session" "$dir" "$name" "$keep_open_override" "session"
 
   exec "$PW_CHROME_BIN" -s="$session" "$@"
 }
 
-cmd_endpoint() {
-  [[ $# -ge 1 ]] || die "usage: pw-chrome endpoint <profile> [attach options...] [--json]"
-  local profile=$1
-  shift
+cmd_tabs() {
+  if [[ $# -eq 0 || "$1" == -* ]]; then
+    cmd_run @all "$@" -- tab-list
+  else
+    cmd_run "$@" -- tab-list
+  fi
+}
 
-  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 no_tab_group=0 shared_session=0 idle_timeout="" json_out=0
+cmd_endpoint() {
+  [[ $# -ge 1 ]] || die "usage: pw-chrome endpoint <profile|@all> [attach options...] [--json]"
+  local profile="" all_tabs=0
+  if [[ "$1" == "@all" ]]; then
+    all_tabs=1
+    shift
+  elif [[ "$1" != -* ]]; then
+    profile=$1
+    shift
+  fi
+
+  local cli_browser="" cli_user_data_dir="" session="" color="" mode_override="" suppress_override="" close_popups_override="" keep_open_override="" allow_protected=0 interactive=0 resume=0 no_tab_group=0 shared_session=0 idle_timeout="" explicit_cdp_url="" json_out=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --browser) [[ $# -ge 2 ]] || die "--browser requires a value"; cli_browser=$2; shift 2 ;;
       --browser=*) cli_browser=${1#*=}; shift ;;
       --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
       --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --all-tabs) all_tabs=1; shift ;;
+      --mode)
+        [[ $# -ge 2 ]] || die "--mode requires a value"
+        case "$(lower "$2")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '$2' (expected: session, all-tabs)" ;;
+        esac
+        shift 2
+        ;;
+      --mode=*)
+        case "$(lower "${1#*=}")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '${1#*=}' (expected: session, all-tabs)" ;;
+        esac
+        shift
+        ;;
+      --cdp-url) [[ $# -ge 2 ]] || die "--cdp-url requires a value"; explicit_cdp_url=$2; all_tabs=1; shift 2 ;;
+      --cdp-url=*) explicit_cdp_url=${1#*=}; all_tabs=1; shift ;;
       --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
       --session=*) session=${1#*=}; shift ;;
       --shared-session) shared_session=1; shift ;;
@@ -1564,8 +1927,9 @@ cmd_endpoint() {
       --suppress-beforeunload) suppress_override=1; shift ;;
       --no-close-popups) close_popups_override=0; shift ;;
       --close-popups) close_popups_override=1; shift ;;
-      --allow-personal|--allow-protected) allow_protected=1; shift ;;
+      --allow-personal|--allow-protected|--allow-all-profiles) allow_protected=1; shift ;;
       --interactive) interactive=1; shift ;;
+      --resume) resume=1; shift ;;
       --no-tab-group) no_tab_group=1; shift ;;
       --idle-timeout) [[ $# -ge 2 ]] || die "--idle-timeout requires a value"; idle_timeout=$(parse_nonneg_int "$2"); shift 2 ;;
       --idle-timeout=*) idle_timeout=$(parse_nonneg_int "${1#*=}"); shift ;;
@@ -1574,40 +1938,72 @@ cmd_endpoint() {
     esac
   done
 
+  if [[ "$all_tabs" == "1" && -n "$profile" ]]; then
+    die "cannot combine profile '$profile' with --all-tabs (remote debugging connects to all browser profiles; use '@all' or omit <profile>)"
+  fi
+  if [[ "$all_tabs" != "1" && -z "$profile" ]]; then
+    die "usage: pw-chrome endpoint <profile|@all> [attach options...] [--json]"
+  fi
+
   load_config "$cli_browser" "$cli_user_data_dir"
 
-  local background=$CHROME_BACKGROUND
-  [[ -n "$mode_override" ]] && background=$mode_override
-  local suppress_beforeunload=$CHROME_SUPPRESS_BEFOREUNLOAD
-  [[ -n "$suppress_override" ]] && suppress_beforeunload=$suppress_override
-  local close_popups=$CHROME_CLOSE_POPUPS
-  [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
   local effective_idle=$CHROME_IDLE_TIMEOUT_MS
   [[ -n "$idle_timeout" ]] && effective_idle=$idle_timeout
   local scope=$CHROME_SESSION_SCOPE
   [[ "$shared_session" == "1" ]] && scope="profile"
 
-  local resolved dir name alias_name
-  resolved=$(resolve_profile "$profile")
-  IFS=$'\t' read -r dir name alias_name <<<"$resolved"
-  if is_protected_profile "$dir" "$name" "$alias_name" && [[ "$allow_protected" != "1" ]]; then
-    die "refusing to access protected profile '$name' ($dir); pass --allow-personal if explicitly requested"
-  fi
-
-  [[ -n "$session" ]] || session=$(default_session_name "$dir" "$name" "$scope")
-  [[ -n "$color" ]] || color=$(default_session_color "$dir" "$name" "$alias_name")
-
-  if ! session_is_open "$session"; then
-    acquire_attach_lock "$session" "$PWD"
-    if ! session_is_open "$session"; then
-      do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups" >/dev/null
-      echo "pw-chrome: attached session '$session' -> Chrome '$name' ($dir)" >&2
+  local session_mode="session" dir="" name="" cdp_display=""
+  if [[ "$all_tabs" == "1" ]]; then
+    if [[ "$keep_open_override" == "temp" ]]; then
+      die "refusing --close-on-stop on all-tabs CDP session (all-tabs mode never auto-closes browser tabs)"
     fi
-    release_attach_lock
-    trap - EXIT INT TERM
+    check_all_tabs_guard "$allow_protected"
+    session_mode="all-tabs"
+    name="@all"
+    cdp_display="${explicit_cdp_url:-$(build_remote_debugging_url)}"
+    [[ -n "$session" ]] || session=$(default_all_tabs_session_name "$scope")
+
+    if ! session_is_open "$session"; then
+      acquire_attach_lock "$session" "$PWD"
+      if ! session_is_open "$session"; then
+        do_attach_cdp "$session" "$effective_idle" "$explicit_cdp_url" >/dev/null
+        echo "pw-chrome: attached all-tabs session '$session' -> ${cdp_display} (browser-wide CDP; tabs will NOT be auto-closed)" >&2
+      fi
+      release_attach_lock
+      trap - EXIT INT TERM
+    fi
+    mark_session_warm "$session" "$PWD" "all-tabs"
+    record_conversation_session "$session" "" "@all" "all-tabs" "all-tabs"
+  else
+    local background=$CHROME_BACKGROUND
+    [[ -n "$mode_override" ]] && background=$mode_override
+    local suppress_beforeunload=$CHROME_SUPPRESS_BEFOREUNLOAD
+    [[ -n "$suppress_override" ]] && suppress_beforeunload=$suppress_override
+    local close_popups=$CHROME_CLOSE_POPUPS
+    [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
+
+    local resolved alias_name
+    resolved=$(resolve_profile "$profile")
+    IFS=$'\t' read -r dir name alias_name <<<"$resolved"
+    if is_protected_profile "$dir" "$name" "$alias_name" && [[ "$allow_protected" != "1" ]]; then
+      die "refusing to access protected profile '$name' ($dir); pass --allow-personal if explicitly requested"
+    fi
+
+    [[ -n "$session" ]] || session=$(default_session_name "$dir" "$name" "$scope")
+    [[ -n "$color" ]] || color=$(default_session_color "$dir" "$name" "$alias_name")
+
+    if ! session_is_open "$session"; then
+      acquire_attach_lock "$session" "$PWD"
+      if ! session_is_open "$session"; then
+        do_attach "$dir" "$name" "$alias_name" "$session" "$color" "$background" "$interactive" "$no_tab_group" "$effective_idle" "$suppress_beforeunload" "$close_popups" "$resume" >/dev/null
+        echo "pw-chrome: attached session '$session' -> Chrome '$name' ($dir)" >&2
+      fi
+      release_attach_lock
+      trap - EXIT INT TERM
+    fi
+    mark_session_warm "$session" "$PWD" "session"
+    record_conversation_session "$session" "$dir" "$name" "$keep_open_override" "session"
   fi
-  mark_session_warm "$session" "$PWD"
-  record_conversation_session "$session" "$dir" "$name" "$keep_open_override"
 
   local all_json srv_endpoint srv_lib
   all_json=$("$PW_CHROME_BIN" list --all --json 2>/dev/null) || die "failed to query playwright-cli server endpoints"
@@ -1627,17 +2023,20 @@ cmd_endpoint() {
   if [[ "$json_out" == "1" ]]; then
     jq -n \
       --arg session "$session" \
+      --arg mode "$session_mode" \
       --arg endpoint "$srv_endpoint" \
       --arg playwright_lib "$srv_lib" \
       --arg profile_dir "$dir" \
       --arg profile_name "$name" \
+      --arg cdp_url "$cdp_display" \
       '{
         session: $session,
+        mode: $mode,
         endpoint: $endpoint,
         playwright_lib: $playwright_lib,
         profile_dir: $profile_dir,
         profile_name: $profile_name
-      }'
+      } + (if $cdp_url != "" then { cdp_url: $cdp_url } else {} end)'
   else
     printf '%s\n' "$srv_endpoint"
   fi
@@ -1663,9 +2062,12 @@ detach_session_in_cwd() {
 }
 
 cmd_detach() {
-  [[ $# -ge 1 ]] || die "usage: pw-chrome detach [<profile>] [--browser CH] [--user-data-dir DIR] [--session NAME] [--shared-session] [--close-tabs] [--no-close-popups]"
-  local profile=""
-  if [[ "$1" != -* ]]; then
+  [[ $# -ge 1 ]] || die "usage: pw-chrome detach [<profile|@all>] [--all-tabs] [--browser CH] [--user-data-dir DIR] [--session NAME] [--shared-session] [--close-tabs] [--no-close-popups]"
+  local profile="" all_tabs=0
+  if [[ "$1" == "@all" ]]; then
+    all_tabs=1
+    shift
+  elif [[ "$1" != -* ]]; then
     profile=$1
     shift
   fi
@@ -1677,6 +2079,24 @@ cmd_detach() {
       --browser=*) cli_browser=${1#*=}; shift ;;
       --user-data-dir) [[ $# -ge 2 ]] || die "--user-data-dir requires a value"; cli_user_data_dir=$2; shift 2 ;;
       --user-data-dir=*) cli_user_data_dir=${1#*=}; shift ;;
+      --all-tabs) all_tabs=1; shift ;;
+      --mode)
+        [[ $# -ge 2 ]] || die "--mode requires a value"
+        case "$(lower "$2")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '$2' (expected: session, all-tabs)" ;;
+        esac
+        shift 2
+        ;;
+      --mode=*)
+        case "$(lower "${1#*=}")" in
+          all-tabs|cdp) all_tabs=1 ;;
+          session|extension) all_tabs=0 ;;
+          *) die "invalid --mode '${1#*=}' (expected: session, all-tabs)" ;;
+        esac
+        shift
+        ;;
       --session|-s) [[ $# -ge 2 ]] || die "--session requires a value"; session=$2; shift 2 ;;
       --session=*) session=${1#*=}; shift ;;
       --shared-session) shared_session=1; shift ;;
@@ -1687,18 +2107,35 @@ cmd_detach() {
     esac
   done
 
+  if [[ "$all_tabs" == "1" && -n "$profile" ]]; then
+    die "cannot combine profile '$profile' with --all-tabs"
+  fi
+
   load_config "$cli_browser" "$cli_user_data_dir"
   local close_popups=$CHROME_CLOSE_POPUPS
   [[ -n "$close_popups_override" ]] && close_popups=$close_popups_override
+  local scope=$CHROME_SESSION_SCOPE
+  [[ "$shared_session" == "1" ]] && scope="profile"
 
   if [[ -z "$session" ]]; then
-    [[ -n "$profile" ]] || die "usage: pw-chrome detach <profile> [options] (or pass --session NAME)"
-    local scope=$CHROME_SESSION_SCOPE
-    [[ "$shared_session" == "1" ]] && scope="profile"
-    local resolved dir name alias_name
-    resolved=$(resolve_profile "$profile")
-    IFS=$'\t' read -r dir name alias_name <<<"$resolved"
-    session=$(default_session_name "$dir" "$name" "$scope")
+    if [[ "$all_tabs" == "1" ]]; then
+      session=$(default_all_tabs_session_name "$scope")
+    else
+      [[ -n "$profile" ]] || die "usage: pw-chrome detach <profile|@all> [options] (or pass --session NAME)"
+      local resolved dir name alias_name
+      resolved=$(resolve_profile "$profile")
+      IFS=$'\t' read -r dir name alias_name <<<"$resolved"
+      session=$(default_session_name "$dir" "$name" "$scope")
+    fi
+  fi
+
+  local recorded_mode
+  recorded_mode=$(session_recorded_mode "$session" "$PWD")
+  if [[ "$all_tabs" == "1" || "$recorded_mode" == "all-tabs" ]]; then
+    if [[ "$close_tabs" == "1" ]]; then
+      die "refusing --close-tabs on all-tabs CDP session '$session' (would risk closing user tabs); detach without --close-tabs or close specific tabs via 'tab-close <index>'"
+    fi
+    close_popups=0
   fi
 
   local rc=0
@@ -1713,11 +2150,12 @@ cleanup_conversation_dir() {
   local conv_dir=$1 close_override=${2:-} quiet=${3:-0}
   [[ -d "$conv_dir" ]] || return 0
 
-  local rec_file rec_conv rec_session rec_cwd rec_keep_open rec_retention effective_close
+  local rec_file rec_conv rec_session rec_mode rec_cwd rec_keep_open rec_retention effective_close effective_popups
   for rec_file in "$conv_dir"/*.json; do
     [[ -f "$rec_file" ]] || continue
     rec_conv=$(jq -r '.conversation_id // empty' "$rec_file" 2>/dev/null || true)
     rec_session=$(jq -r '.session // empty' "$rec_file" 2>/dev/null || true)
+    rec_mode=$(jq -r '.mode // "session"' "$rec_file" 2>/dev/null || echo "session")
     rec_cwd=$(jq -r '.cwd // empty' "$rec_file" 2>/dev/null || true)
     rec_keep_open=$(jq -r 'if .keep_open == true then "1" else "0" end' "$rec_file" 2>/dev/null || echo "0")
     rec_retention=$(jq -r '.retention // (if .keep_open == true then "deliverable" else "temp" end)' "$rec_file" 2>/dev/null || echo "temp")
@@ -1725,29 +2163,38 @@ cleanup_conversation_dir() {
     if [[ -n "$rec_session" && -n "$rec_cwd" ]]; then
       clear_session_warm "$rec_session" "$rec_cwd"
     fi
-    if [[ -n "$close_override" ]]; then
-      effective_close=$close_override
-    elif [[ "$rec_keep_open" == "1" ]]; then
+    if [[ "$rec_mode" == "all-tabs" ]]; then
+      # Safety invariant: all-tabs CDP sessions must NEVER auto-close browser tabs.
       effective_close=0
+      effective_popups=0
     else
-      effective_close=1
+      effective_popups=$CHROME_CLOSE_POPUPS
+      if [[ -n "$close_override" ]]; then
+        effective_close=$close_override
+      elif [[ "$rec_keep_open" == "1" ]]; then
+        effective_close=0
+      else
+        effective_close=1
+      fi
     fi
     if [[ -n "$rec_session" && -n "$rec_cwd" && -d "$rec_cwd" ]] && command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
       if ( cd "$rec_cwd" && session_is_open "$rec_session" ); then
         if [[ "$quiet" == "1" ]]; then
-          detach_session_in_cwd "$rec_session" "$effective_close" "$CHROME_CLOSE_POPUPS" "$rec_cwd" >/dev/null 2>&1 || true
+          detach_session_in_cwd "$rec_session" "$effective_close" "$effective_popups" "$rec_cwd" >/dev/null 2>&1 || true
         else
           if [[ "$effective_close" == "1" ]]; then
             echo "pw-chrome: closing tabs and detaching '$rec_session' (cwd: $rec_cwd)" >&2
           else
             echo "pw-chrome: detaching '$rec_session' (keeping tabs open; cwd: $rec_cwd)" >&2
           fi
-          detach_session_in_cwd "$rec_session" "$effective_close" "$CHROME_CLOSE_POPUPS" "$rec_cwd" || true
+          detach_session_in_cwd "$rec_session" "$effective_close" "$effective_popups" "$rec_cwd" || true
         fi
       fi
     fi
     if [[ -n "$rec_conv" && -n "$rec_session" && -n "$rec_cwd" ]]; then
-      if [[ "$effective_close" == "1" || "$rec_retention" != "deliverable" ]]; then
+      if [[ "$rec_mode" == "all-tabs" ]]; then
+        clear_session_deliverable "$rec_conv" "$rec_session" "$rec_cwd"
+      elif [[ "$effective_close" == "1" || "$rec_retention" != "deliverable" ]]; then
         clear_session_deliverable "$rec_conv" "$rec_session" "$rec_cwd"
       else
         mark_session_deliverable "$rec_conv" "$rec_session" "$rec_cwd"
@@ -1784,12 +2231,20 @@ cmd_cleanup() {
     fi
     # Also detach any remaining open sessions in the current workspace.
     if command -v "$PW_CHROME_BIN" >/dev/null 2>&1; then
-      local cur_list sess eff_close="${close_override:-1}"
+      local cur_list sess sess_mode eff_close eff_popups
       cur_list=$("$PW_CHROME_BIN" list --json 2>/dev/null || echo '{"browsers":[]}')
       while IFS= read -r sess; do
         [[ -n "$sess" ]] || continue
+        sess_mode=$(session_recorded_mode "$sess" "$PWD")
+        if [[ "$sess_mode" == "all-tabs" ]]; then
+          eff_close=0
+          eff_popups=0
+        else
+          eff_close="${close_override:-1}"
+          eff_popups=$CHROME_CLOSE_POPUPS
+        fi
         echo "pw-chrome: detaching current-workspace session '$sess'" >&2
-        detach_session_in_cwd "$sess" "$eff_close" "$CHROME_CLOSE_POPUPS" "" || true
+        detach_session_in_cwd "$sess" "$eff_close" "$eff_popups" "" || true
       done < <(jq -r '(.browsers // [])[] | select(.status == "open") | .name' <<<"$cur_list")
 
       local all_list other_count
@@ -1930,6 +2385,12 @@ main() {
       shift
       cmd_run "$@"
       ;;
+    tabs)
+      require_cmd jq
+      require_playwright_cli
+      shift
+      cmd_tabs "$@"
+      ;;
     endpoint)
       require_cmd jq
       require_playwright_cli
@@ -1956,7 +2417,7 @@ main() {
       [[ -n "$sub" ]]
       ;;
     *)
-      die "unknown subcommand: $sub (try: profiles, init, config, attach, run, endpoint, detach, cleanup, stop-hook)"
+      die "unknown subcommand: $sub (try: profiles, init, config, attach, run, tabs, endpoint, detach, cleanup, stop-hook)"
       ;;
   esac
 }

@@ -1,15 +1,19 @@
 # pw-chrome
 
-Multi-profile Chrome / Edge automation skill and CLI wrapper powered by `@playwright/cli` and the official Playwright Extension.
+Multi-profile Chrome / Edge automation skill and CLI wrapper powered by `@playwright/cli`, supporting two complementary control modes:
 
-Designed for coding agents (Antigravity, Claude Code, Codex) and developers who need to drive authenticated local browser profiles safely:
+1. **Session Tab Group mode (default)** — Playwright Extension per-profile isolation (`pw-chrome run <profile> --session=<slug> ...`), with `--resume` grey-group reattachment and `--interactive` tab picking.
+2. **All-Tabs CDP mode (`@all` / `--all-tabs`)** — browser-wide Chrome remote debugging (`remote-debugging://chrome`) to inspect, switch, control, or organize **every open tab** in Chrome (`pw-chrome tabs`, `pw-chrome run @all ...`, `node pw-helper.mjs tabs`), with strict guardrails that never auto-close user tabs.
 
-- **Strong profile isolation**: injects both `--profile-directory` and each profile's dedicated `PLAYWRIGHT_MCP_EXTENSION_TOKEN`.
-- **Concurrent multi-session support**: run multiple isolated tab groups on the same profile with custom `--session=<slug>` titles and colors.
+Designed for coding agents (Antigravity, Claude Code, Codex) and developers who need to drive authenticated local browser sessions safely:
+
+- **Strong profile isolation (Session mode)**: injects both `--profile-directory` and each profile's dedicated `PLAYWRIGHT_MCP_EXTENSION_TOKEN`.
+- **Browser-wide tab management (All-Tabs mode)**: directly list, search, select, probe, or close specific existing Chrome tabs across windows via `chrome://inspect/#remote-debugging` (`DevToolsActivePort`) or `--cdp-url`, without auto-closing tabs on detach/stop.
+- **Concurrent multi-session support**: run multiple isolated tab groups on the same profile with custom `--session=<slug>` titles and colors, or resume an existing grey group with `--resume`.
 - **Background-first & popup-safe**: defaults to silent background attach, suppresses `beforeunload` dialogs on controlled tabs, and reclaims child popups on detach.
-- **Protected profile guardrails**: blocks personal profiles (e.g. `Default`) unless explicitly overridden with `--allow-personal`.
-- **Multi-runtime Stop hook**: cleans up temporary tabs and debug banners at turn end (`--runtime auto|antigravity|claude|codex|generic`) while preserving `--handoff` and `--foreground`/`--keep-open` sessions.
-- **Fast direct Playwright pipe**: zero-dependency `pw-helper.mjs` connects directly via `pw-chrome endpoint` (~1ms/op) with background-safe click/scroll, popup capture, DOM probing, and checkpointed step runners.
+- **Protected profile guardrails**: blocks personal profiles (e.g. `Default`) in Session mode unless `--allow-personal` is passed, and blocks All-Tabs CDP mode while `protected_profiles` are configured unless `--allow-all-profiles` (or `allow_all_tabs: true`) is explicitly set.
+- **Multi-runtime Stop hook**: cleans up temporary Session tabs at turn end (`--runtime auto|antigravity|claude|codex|generic`) while preserving `--handoff`, `--foreground`/`--keep-open`, and All-Tabs CDP sessions.
+- **Fast direct Playwright pipe**: zero-dependency `pw-helper.mjs` connects directly via `pw-chrome endpoint` (~1ms/op) with `listTabs()`/`findTabs()`, background-safe click/scroll, popup capture, DOM probing, and checkpointed step runners.
 
 ## Installation
 

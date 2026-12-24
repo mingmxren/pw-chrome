@@ -20,20 +20,29 @@
 
 `$S/pw-helper.mjs` 是零外部依赖的 Node ESM 模块：底层调用 `pw-chrome endpoint <profile> --session=<slug> --json` 拿到 `endpoint` 与 `playwright_lib`，直连 Playwright 管道（约 `~1ms`/操作，避免每次 `playwright-cli` 冷启 Node 的 `~1.2s` 开销）。未装 `~/.local/bin/pw-chrome` 时会自动回退到 `bash "$S/pw-chrome"`。
 
-### 10 秒页面探针 CLI
+### 10 秒页面探针与全浏览器 Tab 列表 CLI
 
 写复杂脚本前先跑一行探针（输出标题、可见按钮、表单元数据、链接、弹窗及子 frame；**不输出输入框值，默认剥离 URL query**）：
 
 ```bash
-node "$S/pw-helper.mjs" probe <profile> --session=<task-slug> [--url='https://...'] [--scope='.arco-modal'] [--no-frames] [--max=40]
+# Session 模式探针
+node "$S/pw-helper.mjs" probe <profile> --session=<task-slug> [--url='https://...'] [--scope='.modal'] [--no-frames] [--max=40]
+
+# All-Tabs 模式列出所有已打开 Tab（支持关键词筛选，默认剥离 query）
+node "$S/pw-helper.mjs" tabs @all --allow-all-profiles [--match='github'] [--keep-query]
+
+# All-Tabs 模式直接探查匹配到的已有 Tab（按 --tab=<idx> 或 --tab-match=<substr> 选中）
+node "$S/pw-helper.mjs" probe @all --allow-all-profiles --tab-match='github' [--scope='main']
 ```
 
 ### 导出 API 与脚本模板
 
-- `connectSession({ profile, session, url, foreground, keepOpen, handoff, allowPersonal, ... })`
-  返回 `{ browser, context, page, info, networkErrors, getEventCursor, drainEvents, disconnect, detach }`。
+- `connectSession({ profile, allTabs, allowAllProfiles, cdpUrl, session, tabMatch, pageIndex, url, foreground, keepOpen, handoff, resume, allowPersonal, ... })`
+  返回 `{ browser, context, page, pages, info, listTabs, findTabs, networkErrors, getEventCursor, drainEvents, disconnect, detach }`。
+  - `allTabs: true`（或 `profile: "@all"`）走全浏览器 CDP 模式；传 `tabMatch`（字符串或 `RegExp`）可直接绑定到已有匹配页签；
   - `await disconnect()` 只关闭脚本侧管道，不关标签页；
-  - `await detach({ closeTabs: true })` 先断管道再执行 `pw-chrome detach --close-tabs`。
+  - `await detach({ closeTabs })`：Session 模式默认 `closeTabs: true`（关闭临时页签并断开）；All-Tabs 模式默认 `closeTabs: false` 且显式传 `closeTabs: true` 会直接抛错保护用户页签。
+- `listTabs(browserOrContext, { keepQuery })` / `findTabs(browserOrContext, { match, url, title, keepQuery })`：枚举或筛选当前连接下全部已打开页签（`{ index, contextIndex, title, url, isClosed }`，`findTabs` 额外附带 `page` 句柄）。
 - `safeClick(locator, { timeout, scroll, mode })` / `safeScroll(locator)`：自动检测 `document.hidden`，后台态直接 DOM `.click()`，前台可见态走 `click({ force: true })` + DOM 兜底。
 - `openPopupAsPage(page, triggerFn, { timeout, waitUntil })`：跨 frame 拦截 `window.open` / `<a target="_blank">` 捕获目标 URL，再通过 `context.newPage()` 打开为 100% Playwright 受控页签。
 - `probePage(page, { scope, maxItems, includeFrames })` / `diffProbe(prev, curr)` / `createProbeTracker(page)`：局部子树探查与增量差分（无变化直接返回 `{ changed: false }`）。
@@ -95,7 +104,9 @@ try {
 
 ## 隔离机制与已知行为
 
-- **双重 Profile 强隔离**：attach 时同时注入 `PLAYWRIGHT_MCP_PROFILE_DIR_NAME=<dir>`（传给 Chrome `--profile-directory=<dir>`）和该 Profile 专属的 `PLAYWRIGHT_MCP_EXTENSION_TOKEN`。各 Profile 的扩展各自校验 Token，不会静默连错 Profile。
+- **双模式隔离边界**：
+  - **Session Tab Group 模式（默认）**：attach 时同时注入 `PLAYWRIGHT_MCP_PROFILE_DIR_NAME=<dir>`（传给 Chrome `--profile-directory=<dir>`）和该 Profile 专属的 `PLAYWRIGHT_MCP_EXTENSION_TOKEN`，各 Profile 物理隔离；支持 `--resume`（`PLAYWRIGHT_MCP_RESUME_SESSION=1`）静默续接同名唯一灰色标签组，以及 `--interactive`（跳过 Token 并前台弹窗）手动勾选该 Profile 内已有页签/标签组。
+  - **All-Tabs CDP 模式（`@all` / `--all-tabs`）**：通过 `remote-debugging://<browser>`（读取 `DevToolsActivePort`）或 `--cdp-url` 直连整个浏览器进程，**直接可见并操控所有已打开 Profile 的全部标签页**；不注入 `beforeunload`/弹窗脚本，`detach`/`cleanup`/`stop-hook` 仅断开连接、永不自动关闭任何标签页。
 - **同 Profile 多会话隔离**：同一 Profile 支持同时开多个独立 Tab Group（共享登录态、不串标签页）。即使省略 `--session`，默认 `session_scope: "auto"` 也会按当前会话 ID（`ANTIGRAVITY_CONVERSATION_ID` / `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID`）追加 6 位短后缀隔离；需跨会话共享时传 `--shared-session`。
 - **弹窗回收与 `beforeunload` 屏蔽**：默认通过 `PLAYWRIGHT_MCP_INIT_SCRIPT`（`~/.cache/pw-chrome/init-session.js`）仅对 Playwright 受控标签页注入脚本，屏蔽离开确认弹窗并追踪 `window.open` / `<a target="_blank">` 窗口句柄，在 `detach --close-tabs` 与 `stop-hook` 时跨 frame 一起关闭子弹窗，避免 Chrome 残留灰色孤儿 Tab Group（如需测试离开弹窗传 `--allow-beforeunload`；禁用弹窗回收传 `--no-close-popups`）。
 - **热路径免重复探活**：已连接过的 `(session, cwd)` 会记录 warm 标记，后续 `pw-chrome run` 单次直调 `playwright-cli`；若守护进程意外退出会自动检测 `is not open` 并无感重连。
@@ -113,3 +124,5 @@ try {
 | `waitForEvent('page')` 30 秒超时 | 扩展不向 Playwright 派发弹窗 `Target.attachedToTarget` | 改用 `openPopupAsPage(page, triggerFn)` 或捕获 URL 后 `context.newPage()` |
 | Chrome 残留灰色空 Tab Group | 会话异常中断或超时仅断 WebSocket 未关页签 | 运行 `pw-chrome cleanup`（或 `--all --close-tabs`）；平时显式 `detach --close-tabs` 并配置 `Stop` Hook |
 | `cannot infer @default profile` | 未配置 `default_profile` 且存在 0 个或多个就绪 Profile | 运行 `pw-chrome-setup.py configure --default-profile <name>` 或显式传 `<profile>` |
+| `remote debugging is not enabled ... DevToolsActivePort` | 使用 `@all` / `--all-tabs` 时浏览器未开启远程调试 | 在浏览器打开 `chrome://inspect/#remote-debugging`（Edge 为 `edge://inspect/#remote-debugging`）勾选开启，或传 `--cdp-url <url>` |
+| `refusing all-tabs CDP attach while protected_profiles are configured` | 配置了受保护 Profile，全浏览器 CDP 会暴露全部窗口 | 经用户明确同意后传 `--allow-all-profiles`，或改用单 Profile 的 Session 模式（配合 `--interactive` / `--resume`） |

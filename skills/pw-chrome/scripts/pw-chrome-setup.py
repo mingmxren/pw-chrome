@@ -353,6 +353,18 @@ def _command_doctor(args: argparse.Namespace) -> int:
     ]
     protected_profiles = [p for p in profiles if p.get("protected")]
 
+    rd_info = (effective_config or {}).get("remote_debugging") or {}
+    rd_available = bool(rd_info.get("available"))
+    allow_all_tabs = bool((effective_config or {}).get("allow_all_tabs"))
+    all_tabs_ready = bool(
+        deps["bash"]
+        and deps["jq"]
+        and deps["playwright_cli"]
+        and bundled["pw_chrome_exists"]
+        and config_error is None
+        and rd_available
+    )
+
     ready = bool(
         deps["bash"]
         and deps["jq"]
@@ -421,12 +433,14 @@ def _command_doctor(args: argparse.Namespace) -> int:
 
     report = {
         "ready": ready,
+        "all_tabs_ready": all_tabs_ready,
         "extension_id": EXTENSION_ID,
         "extension_store_url": EXTENSION_STORE_URL,
         "dependencies": deps,
         "bundled_scripts": bundled,
         "launcher": launcher_info,
         "config": effective_config,
+        "remote_debugging": rd_info,
         "config_error": config_error,
         "tokens_mode": tokens_mode,
         "profiles_error": profiles_error,
@@ -481,6 +495,17 @@ def _command_doctor(args: argparse.Namespace) -> int:
                 f"config.local.json: {'present' if paths.get('local_config_file_exists') else 'missing'} "
                 f"({paths.get('local_config_file')})"
             )
+            browser_name = str(effective_config.get("browser") or "chrome")
+            inspect_url = (
+                "edge://inspect/#remote-debugging"
+                if browser_name.startswith("msedge")
+                else "chrome://inspect/#remote-debugging"
+            )
+            if rd_available:
+                rd_desc = f"available ({rd_info.get('cdp_url')}, allow_all_tabs={str(allow_all_tabs).lower()})"
+            else:
+                rd_desc = f"disabled (enable at {inspect_url} to use @all / --all-tabs mode)"
+            print(f"all-tabs (CDP): {rd_desc}")
         elif config_error:
             print(f"config error: {config_error}")
 
@@ -648,6 +673,10 @@ def _command_configure(args: argparse.Namespace) -> int:
         updated["idle_timeout_ms"] = args.idle_timeout
         changed_any_flag = True
 
+    if args.allow_all_tabs is not None:
+        updated["allow_all_tabs"] = _parse_bool(args.allow_all_tabs)
+        changed_any_flag = True
+
     if not changed_any_flag:
         raise SetupError(
             "configure requires at least one setting option (e.g. --default-profile, --protect, --browser, --alias, --color)"
@@ -779,6 +808,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--background", help="default background mode (true/false)")
     p_cfg.add_argument("--session-scope", help="session scope (auto/conversation/profile)")
     p_cfg.add_argument("--idle-timeout", type=int, help="idle timeout in ms (0 disables)")
+    p_cfg.add_argument(
+        "--allow-all-tabs",
+        help="allow @all / --all-tabs CDP mode even when protected_profiles are set (true/false)",
+    )
     p_cfg.add_argument("--dry-run", action="store_true")
     p_cfg.set_defaults(func=_command_configure)
 
