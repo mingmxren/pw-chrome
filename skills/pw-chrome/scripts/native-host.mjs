@@ -33,8 +33,8 @@ import {
 
 export const BRIDGE_HOST_NAME = "io.mingmxren.pw_chrome";
 export const BRIDGE_EXT_ID = "fenjhgogkgnknjekldebkpnfigceebkf";
-// Set after uploading the initial draft to Chrome Web Store so both CWS and unpacked dev IDs are accepted.
-export const BRIDGE_CWS_EXT_ID = "";
+// Official Chrome Web Store Extension ID for PW Browser Bridge (authorized alongside unpacked dev ID).
+export const BRIDGE_CWS_EXT_ID = "pnodennfpmfbcaehhnahdhaclfbpngpi";
 const NATIVE_LAUNCHER_MARKER = "# pw-chrome-native-host-v1";
 
 export function knownBridgeExtIds(extraIds = [], env = process.env) {

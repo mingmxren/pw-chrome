@@ -51,8 +51,8 @@ This extension is the companion Chrome bridge for the open-source local CLI `pw-
 
 2. Testing live Native Messaging + single-tab DevTools attachment (macOS / Linux / Windows with Node.js >= 20):
    - Clone https://github.com/mingmxren/pw-chrome
-   - Register the local Native Messaging host allowing this extension's ID:
-       node skills/pw-chrome/scripts/pw-chrome.mjs bridge install --extra-extension-id=<THIS_CWS_EXTENSION_ID>
+   - Register the local Native Messaging host (already whitelists CWS ID `pnodennfpmfbcaehhnahdhaclfbpngpi`):
+       node skills/pw-chrome/scripts/pw-chrome.mjs bridge install
    - Click the "PW Browser Bridge" toolbar icon -> click "Reconnect".
    - Status changes to "Connected" and shows the current profile's open tab count.
    - List tabs from terminal (0 tabs attached):
