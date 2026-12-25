@@ -872,7 +872,11 @@ function parseSessionArgs(argv, { stopAtCommand = false } = {}) {
         break;
       case "--color": {
         const r = takeValue(argv, i, name);
-        opts.color = r.val.toLowerCase();
+        const color = r.val.trim().toLowerCase();
+        if (!SUPPORTED_COLORS.has(color)) {
+          die(`invalid --color value: ${r.val} (supported: ${[...SUPPORTED_COLORS].join(", ")})`);
+        }
+        opts.color = color;
         i = r.next;
         break;
       }
@@ -1432,9 +1436,11 @@ async function cmdEndpoint(argv) {
     mode = closeOnDisconnect ? "temp-group" : "keep-open";
     const ttlMs = resolveSessionTtlMs(cfg, opts, mode);
     session = session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+    let reusedExisting = true;
     if (!sessionIsOpen(cfg, session)) {
       await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
         if (!sessionIsOpen(cfg, session)) {
+          reusedExisting = false;
           const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
             create: true,
             url: "about:blank",
@@ -1455,6 +1461,17 @@ async function cmdEndpoint(argv) {
           }
         }
       });
+    }
+    if (reusedExisting && opts.json) {
+      const liveRes = await bridgeRpc(bridge, "GET", "/sessions").catch(() => null);
+      const liveRec = Array.isArray(liveRes?.sessions)
+        ? liveRes.sessions.find((s) => s.session === session)
+        : null;
+      if (liveRec?.mode) {
+        mode = liveRec.mode;
+      } else if (session.startsWith("bridge-tab-")) {
+        mode = "existing-tab";
+      }
     }
   }
 
@@ -2219,6 +2236,7 @@ Common Options:
   --profile/-p NAME     Target Chrome profile (display name, dir name, or @default)
   --session/-s NAME     Tab Group / Playwright session name (auto-scoped per agent conversation)
   --shared-session      Reuse profile-level session name across conversations
+  --color COLOR         Tab Group color (blue|green|orange|purple|cyan|pink|yellow|red|grey)
   --label TEXT          Short task description displayed in the PW Browser Bridge popup
   --tab ID|IDX          Attach silently to a single existing tab (never auto-closed)
   --tab-match STR       Attach silently to the first existing tab matching title/URL substring

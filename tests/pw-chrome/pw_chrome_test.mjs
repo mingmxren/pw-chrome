@@ -507,6 +507,12 @@ process.exit(0);
   assert.equal(epTab.mode, "existing-tab");
   assert.equal(epTab.target.tabId, 701);
 
+  // Querying the same live existing-tab session by --session alone must still report mode="existing-tab".
+  const epTabBySession = JSON.parse((await runCli(["endpoint", "Work", `--session=${epTab.session}`, "--json"], {
+    env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },
+  })).stdout);
+  assert.equal(epTabBySession.mode, "existing-tab");
+
   r = await runCli(["detach", "Work", `--session=${epTab.session}`, "--close-tabs"], {
     env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },
   });
@@ -569,8 +575,16 @@ process.exit(0);
   assert.equal(keepSess.mode, "keep-open");
   assert.equal(keepSess.ttlMs, 1800000);
 
+  // `pw-chrome endpoint --json` on an existing keep-open session (without repeating --keep-open) must report live mode="keep-open"!
+  r = await runCli(["endpoint", "Work", "--session=keep-me", "--json"], {
+    env: { ANTIGRAVITY_CONVERSATION_ID: "convA111" },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  const epKeep = JSON.parse(r.stdout);
+  assert.equal(epKeep.mode, "keep-open", "endpoint --json must report live keep-open mode when reusing an existing session");
+
   // Third session attached as temp-group, then flipped to Keep Open in Popup (simulated via harness):
-  // `pw-chrome detach` without --close-tabs MUST respect Popup's Keep decision and preserve the tab!
+  // `pw-chrome endpoint --json` and `pw-chrome detach` without --close-tabs MUST respect Popup's Keep decision!
   r = await runCli(["run", "Work", "--session=popup-kept", "goto", "https://kept.test"], {
     env: { CODEX_THREAD_ID: "codex-thr-1" },
   });
@@ -578,6 +592,9 @@ process.exit(0);
   assert.doesNotMatch(r.stderr, /Stop hook not configured/i);
   workHarness.sessions.get("popup-kept").closeOnDisconnect = false;
   workHarness.sessions.get("popup-kept").mode = "keep-open";
+  r = await runCli(["endpoint", "Work", "--session=popup-kept", "--json"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).mode, "keep-open", "endpoint --json must reflect Popup Keep flip");
   workHarness.events.length = 0;
   r = await runCli(["detach", "Work", "--session=popup-kept"]);
   assert.equal(r.code, 0, r.stderr);
@@ -660,6 +677,14 @@ process.exit(0);
   const launchedArgs = JSON.parse(fs.readFileSync(launchLogFile, "utf8").trim());
   assert.ok(launchedArgs.includes("--profile-directory=Profile 2"));
   ok("on-demand profile auto-launch connects installed closed profile & respects --no-launch");
+
+  // Verify --help documents --color and invalid --color fails fast
+  r = await runCli(["--help"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /--color COLOR/);
+  r = await runCli(["run", "Work", "--color=neon", "snapshot"]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /invalid --color/i);
 
   console.log(`\nPASS: pw_chrome_test.mjs (${passed} test groups passed)`);
 } finally {
