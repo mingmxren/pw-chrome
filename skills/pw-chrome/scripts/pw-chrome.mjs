@@ -2147,13 +2147,27 @@ async function cmdDetach(argv) {
   }
 
   requirePlaywrightCli(cfg);
+  const shouldCloseBridge =
+    mode === "bridge-session"
+      ? opts.closeTabs
+        ? true
+        : opts.keepOpen === true
+          ? false
+          : !rec?.keep_open
+      : false;
+  if (mode === "bridge-session" && rec?.bridge_socket) {
+    await bridgeRpc({ socketPath: rec.bridge_socket }, "POST", "/session-policy", {
+      session,
+      closeOnDisconnect: shouldCloseBridge,
+    }).catch(() => {});
+  }
   const args = [`-s=${session}`, "detach"];
   if (opts.closeTabs && mode === "session") args.push("--close-tabs");
   const res = runPwCli(cfg, args, { inherit: true });
-  if (mode === "bridge-session" && opts.closeTabs && rec?.bridge_socket) {
+  if (mode === "bridge-session" && rec?.bridge_socket) {
     await bridgeRpc({ socketPath: rec.bridge_socket }, "POST", "/session-close", {
       session,
-      closeTabs: true,
+      closeTabs: shouldCloseBridge,
     }).catch(() => {});
   }
   removeConversationSession(cfg, session);
@@ -2195,14 +2209,20 @@ async function cleanupConversationDir(cfg, convDir, { closeOverride = null, quie
               : `pw-chrome: detaching '${rec.session}' (keeping tabs open; cwd: ${rec.cwd})`
           );
         }
+        if (rec.mode === "bridge-session" && rec.bridge_socket) {
+          await bridgeRpc({ socketPath: rec.bridge_socket }, "POST", "/session-policy", {
+            session: rec.session,
+            closeOnDisconnect: shouldClose,
+          }).catch(() => {});
+        }
         const args = [`-s=${rec.session}`, "detach"];
         if (shouldClose && rec.mode === "session") args.push("--close-tabs");
         runPwCli(cfg, args, { cwd: rec.cwd });
       }
-      if (rec.mode === "bridge-session" && shouldClose && rec.bridge_socket) {
+      if (rec.mode === "bridge-session" && rec.bridge_socket) {
         await bridgeRpc({ socketPath: rec.bridge_socket }, "POST", "/session-close", {
           session: rec.session,
-          closeTabs: true,
+          closeTabs: shouldClose,
         }).catch(() => {});
       }
     }

@@ -435,6 +435,28 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     assert.equal(harness.tabs.size, 200, "both session-created tabs must auto-close on disconnect");
     assert.ok(!harness.tabs.has(createdTabId));
     assert.ok(harness.tabs.has(1077), "pre-existing tabs remain untouched");
+
+    // Verify /session-policy override: attach with closeOnDisconnect=true, flip to false -> preserves tab as grey
+    const sessProxy3 = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      create: true,
+      url: "https://example.test/keep",
+      session: "temp-flip-keep",
+      color: "blue",
+      tabGroup: true,
+      background: true,
+      closeOnDisconnect: true,
+    });
+    const ws3 = await brokerMod.wsConnect(sessProxy3.wsUrl);
+    await wsRpc(ws3, { id: 20, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    const pol = await hostMod.bridgeRpc(live[0], "POST", "/session-policy", {
+      session: "temp-flip-keep",
+      closeOnDisconnect: false,
+    });
+    assert.equal(pol.updated, 1);
+    ws3.close(1000, "keep open override");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(harness.tabs.has(sessProxy3.target.tabId), "flipped session-policy must preserve tab");
+    assert.equal(harness.tabs.get(sessProxy3.target.tabId).groupColor, "grey");
   } finally {
     await server.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

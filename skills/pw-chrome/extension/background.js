@@ -57,6 +57,14 @@ function isDebuggableUrl(url) {
   return !NON_DEBUGGABLE_SCHEMES.some((scheme) => String(url).startsWith(scheme));
 }
 
+function findSessionByGroupId(groupId) {
+  if (groupId === undefined || groupId === null || groupId < 0) return "";
+  for (const [session, entry] of sessionGroups.entries()) {
+    if (entry.groupId === groupId) return session;
+  }
+  return "";
+}
+
 function enqueueGroupOp(fn) {
   const next = groupQueue.then(() => retryOnTabDrag(fn));
   groupQueue = next.catch(() => {});
@@ -439,42 +447,51 @@ async function dispatchRequest(method, params) {
     case "session.closeTabs": {
       const session = String(params.session || "");
       if (!session) return { closed: [] };
-      const toClose = [];
-      for (const [tabId, owner] of ownedTabSession.entries()) {
-        if (owner === session) toClose.push(tabId);
-      }
-      const closed = [];
-      for (const tabId of toClose) {
-        if (attachedTabs.has(tabId)) {
-          await chrome.debugger.detach({ tabId }).catch(() => {});
-          attachedTabs.delete(tabId);
-          setTabBadge(tabId, false);
+      return await enqueueGroupOp(async () => {
+        const toClose = new Set();
+        for (const [tabId, owner] of ownedTabSession.entries()) {
+          if (owner === session) toClose.add(tabId);
         }
-        try {
-          await chrome.tabs.remove(tabId);
-          closed.push(tabId);
-        } catch {}
-        ownedTabSession.delete(tabId);
-      }
-      sessionGroups.delete(session);
-      await persistOwnedState();
-      return { closed };
+        const grp = sessionGroups.get(session);
+        if (grp?.groupId !== undefined) {
+          const grpTabs = await chrome.tabs.query({ groupId: grp.groupId }).catch(() => []);
+          for (const t of grpTabs) {
+            if (t.id !== undefined) toClose.add(t.id);
+          }
+        }
+        const closed = [];
+        for (const tabId of toClose) {
+          if (attachedTabs.has(tabId)) {
+            await chrome.debugger.detach({ tabId }).catch(() => {});
+            attachedTabs.delete(tabId);
+            setTabBadge(tabId, false);
+          }
+          try {
+            await retryOnTabDrag(() => chrome.tabs.remove(tabId));
+            closed.push(tabId);
+          } catch {}
+          ownedTabSession.delete(tabId);
+        }
+        sessionGroups.delete(session);
+        await persistOwnedState();
+        return { closed };
+      });
     }
 
     case "session.orphanGroup": {
       const session = String(params.session || "");
-      const grp = sessionGroups.get(session);
-      if (grp?.groupId !== undefined) {
-        await enqueueGroupOp(() =>
-          chrome.tabGroups.update(grp.groupId, { color: "grey" })
-        ).catch(() => {});
-      }
-      sessionGroups.delete(session);
-      for (const [tabId, owner] of ownedTabSession.entries()) {
-        if (owner === session) ownedTabSession.delete(tabId);
-      }
-      await persistOwnedState();
-      return { ok: true };
+      return await enqueueGroupOp(async () => {
+        const grp = sessionGroups.get(session);
+        if (grp?.groupId !== undefined) {
+          await chrome.tabGroups.update(grp.groupId, { color: "grey" }).catch(() => {});
+        }
+        sessionGroups.delete(session);
+        for (const [tabId, owner] of ownedTabSession.entries()) {
+          if (owner === session) ownedTabSession.delete(tabId);
+        }
+        await persistOwnedState();
+        return { ok: true };
+      });
     }
 
     case "cdp.attach": {
@@ -536,15 +553,21 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   });
 });
 
-// Inherit session Tab Group ownership for popup/window.open child tabs so no grey orphans leak.
+// Inherit session Tab Group ownership for popup/window.open child tabs (including cross-origin
+// or noopener popups that inherit groupId without openerTabId) so no grey orphans leak.
 chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.openerTabId === undefined) return;
-  const owner = ownedTabSession.get(tab.openerTabId);
+  let owner = "";
+  if (tab.openerTabId !== undefined) {
+    owner = ownedTabSession.get(tab.openerTabId) || "";
+  }
+  if (!owner && tab.groupId !== undefined && tab.groupId >= 0) {
+    owner = findSessionByGroupId(tab.groupId);
+  }
   if (!owner) return;
   ownedTabSession.set(tab.id, owner);
   void persistOwnedState();
   const grp = sessionGroups.get(owner);
-  if (grp) {
+  if (grp && tab.groupId !== grp.groupId) {
     void moveTabIntoSessionGroup(tab.id, owner, grp.color).catch(() => {});
   }
 });

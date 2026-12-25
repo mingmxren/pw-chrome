@@ -993,6 +993,23 @@ export class BridgeServer extends EventEmitter {
         return;
       }
 
+      if (req.method === "POST" && parsed.pathname === "/session-policy") {
+        const session = String(jsonBody.session || "");
+        if (!session) {
+          reply(400, { ok: false, error: "session name required" });
+          return;
+        }
+        let updated = 0;
+        for (const proxy of this._proxyClients) {
+          if (proxy.sessionName === session && typeof jsonBody.closeOnDisconnect === "boolean") {
+            proxy.closeOnDisconnect = jsonBody.closeOnDisconnect;
+            updated++;
+          }
+        }
+        reply(200, { ok: true, updated });
+        return;
+      }
+
       if (req.method === "POST" && parsed.pathname === "/session-close") {
         const session = String(jsonBody.session || "");
         if (!session) {
