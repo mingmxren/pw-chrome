@@ -661,6 +661,68 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     );
     harness.tabs.delete(1999);
 
+    // DownloadStager safety: must NEVER claim an unrelated user file when expectedBytes === 0
+    const dlSafetyDir = path.join(tmpRoot, "dl-safety");
+    fs.mkdirSync(dlSafetyDir, { recursive: true });
+    fs.writeFileSync(path.join(dlSafetyDir, "personal-photo.jpg"), "USER_DATA");
+    assert.equal(
+      hostMod.findCompletedDownloadFile(dlSafetyDir, {
+        preExisting: new Set(),
+        suggestedFilename: "report.csv",
+        expectedBytes: 0,
+      }),
+      null,
+      "must never blindly move an unrelated file when filename doesn't match and expectedBytes === 0"
+    );
+
+    // Base64 UTF-8 chunking: 400k CJK chars (~1.2 MiB UTF-8) splits into < 1 MiB ASCII chunks cleanly
+    const chunksBefore = harness.hostMessages.length;
+    const bigCjk = "汉".repeat(400_000);
+    server._sendToExtension({ type: "req", id: 999999, method: "ping", params: { bigCjk } });
+    const emittedChunks = harness.hostMessages.slice(chunksBefore).filter((m) => m.type === "chunk");
+    assert.ok(emittedChunks.length >= 2, "large CJK payload must be chunked");
+    for (const c of emittedChunks) {
+      assert.equal(c.encoding, "base64");
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(c), "utf8") < 1048576,
+        "every Native Messaging chunk must stay strictly under Chrome 1 MiB limit"
+      );
+    }
+    const reassembled = JSON.parse(Buffer.from(emittedChunks.map((c) => c.data).join(""), "base64").toString("utf8"));
+    assert.equal(reassembled.params.bigCjk, bigCjk);
+
+    // TabAttachmentRegistry P0 leak regression: external cdp.detached must clear prior proxy so next proxy detaches cleanly!
+    const leakP1 = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", { tab: 1077, background: true });
+    const wsLeak1 = await brokerMod.wsConnect(leakP1.wsUrl);
+    await wsRpc(wsLeak1, { id: 301, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    assert.ok(harness.attached.has(1077));
+    // Simulate user clicking Cancel on Chrome debugger infobar -> cdp.detached
+    harness.attached.delete(1077);
+    await server.handleExtensionMessage({ type: "cdp.detached", tabId: 1077, reason: "canceled_by_user" });
+    wsLeak1.close(1000, "p1 gone");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Second proxy attaches to tab 1077 and disconnects -> MUST cleanly detach debugger (not blocked by dead wsLeak1)!
+    const leakP2 = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", { tab: 1077, background: true });
+    const wsLeak2 = await brokerMod.wsConnect(leakP2.wsUrl);
+    await wsRpc(wsLeak2, { id: 302, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    assert.ok(harness.attached.has(1077));
+    wsLeak2.close(1000, "p2 done");
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(harness.attached.has(1077), false, "second proxy disconnect must detach debugger cleanly after prior external detach");
+
+    // Malformed percent-encoding in proxy HTTP URL must return HTTP 400 (never throw uncaught URIError)
+    const httpMod = await import("node:http");
+    const badUrlStatus = await new Promise((resolve, reject) => {
+      const req = httpMod.request(
+        { hostname: "127.0.0.1", port: live[0].proxyPort, path: `/cdp/${server.proxyToken}/%E0%A4%A/json/version`, method: "GET" },
+        (res) => { res.resume(); resolve(res.statusCode); }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(badUrlStatus, 400, "malformed percent-encoding must return HTTP 400 without crashing daemon");
+
     // Disconnect WS -> detaches debugger, NEVER closes existing user tab 1077!
     ws.close(1000, "done");
     await new Promise((r) => setTimeout(r, 80));

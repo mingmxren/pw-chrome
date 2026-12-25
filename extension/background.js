@@ -1846,7 +1846,7 @@ async function handleHostMessage(rawMsg) {
     try {
       const text =
         entry.encoding === "base64"
-          ? entry.parts.map((p) => decodeBase64Utf8(p)).join("")
+          ? decodeBase64Utf8(entry.parts.join(""))
           : entry.parts.join("");
       msg = JSON.parse(text);
     } catch {
