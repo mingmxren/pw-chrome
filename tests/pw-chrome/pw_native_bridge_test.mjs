@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
-const brokerMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/cdp-broker.mjs")).href);
+const brokerMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/ipc.mjs")).href);
 const hostMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/native-host.mjs")).href);
 const cwsMod = await import(pathToFileURL(path.join(repoRoot, "scripts/pack-cws.mjs")).href);
 const cliScript = path.join(repoRoot, "skills/pw-chrome/scripts/pw-chrome.mjs");
@@ -234,9 +234,10 @@ await test("stripUrlQuery preserves chrome:// and about: URLs without null/", as
   assert.equal(brokerMod.stripUrlQuery("about:blank"), "about:blank");
 });
 
-// 3. Bundled extension manifest key matches BRIDGE_EXT_ID & has minimal permissions
-await test("bundled MV3 manifest has deterministic BRIDGE_EXT_ID and no <all_urls>", async () => {
-  const manifestPath = path.join(repoRoot, "skills/pw-chrome/extension/manifest.json");
+// 3. Extension lives at repo root `extension/` (NOT bundled inside `skills/pw-chrome/`) & matches BRIDGE_EXT_ID
+await test("extension lives at repo root (not inside skill), has deterministic BRIDGE_EXT_ID and no <all_urls>", async () => {
+  assert.equal(fs.existsSync(path.join(repoRoot, "skills/pw-chrome/extension")), false, "extension must not be bundled inside skills/pw-chrome/");
+  const manifestPath = path.join(repoRoot, "extension/manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
   assert.ok(!manifest.host_permissions, "should not request host_permissions / <all_urls>");
@@ -250,7 +251,7 @@ await test("bundled MV3 manifest has deterministic BRIDGE_EXT_ID and no <all_url
   const derivedId = [...hex].map((c) => String.fromCharCode("a".charCodeAt(0) + parseInt(c, 16))).join("");
   assert.equal(derivedId, hostMod.BRIDGE_EXT_ID);
   for (const sz of ["16", "32", "48", "128"]) {
-    const iconFile = path.join(repoRoot, "skills/pw-chrome/extension", manifest.icons[sz]);
+    const iconFile = path.join(repoRoot, "extension", manifest.icons[sz]);
     assert.ok(fs.existsSync(iconFile), `missing icon ${sz}`);
   }
 });
@@ -539,7 +540,14 @@ await test("CLI bridge install/status/uninstall and per-profile tabs routing wor
     assert.equal(meta.extensionId, hostMod.BRIDGE_EXT_ID);
     assert.ok(fs.existsSync(meta.manifestPath));
     assert.ok(fs.existsSync(meta.launcherPath));
-    assert.ok(fs.existsSync(path.join(meta.extensionDir, "manifest.json")));
+
+    // Also verify bridgeInstallStatus reports installed=true even without a local unpacked extension/ dir (CWS users!)
+    if (meta.extensionDir && fs.existsSync(meta.extensionDir)) {
+      fs.rmSync(meta.extensionDir, { recursive: true, force: true });
+    }
+    const stNoUnpacked = await runCli(["bridge", "status", "--json"]);
+    assert.equal(stNoUnpacked.status, 0, stNoUnpacked.stderr);
+    assert.equal(JSON.parse(stNoUnpacked.stdout).installed, true);
 
     // 2. Spin up a live bridge bound to Test and query via `pw-chrome tabs Test --json`
     let harness = null;
@@ -600,7 +608,6 @@ await test("CLI bridge install/status/uninstall and per-profile tabs routing wor
     assert.equal(un.status, 0, un.stderr);
     assert.equal(fs.existsSync(meta.manifestPath), false);
     assert.equal(fs.existsSync(meta.launcherPath), false);
-    assert.equal(fs.existsSync(meta.extensionDir), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

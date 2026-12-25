@@ -1,6 +1,6 @@
 # Chrome Web Store Submission Guide (`PW Browser Bridge`)
 
-This document contains the build steps and ready-to-paste Developer Dashboard metadata for publishing `skills/pw-chrome/extension/` to the Chrome Web Store while keeping the CLI & skill named `pw-chrome`.
+This document contains the build steps and ready-to-paste Developer Dashboard metadata for publishing `extension/` to the Chrome Web Store while keeping the CLI & skill named `pw-chrome`.
 
 ## 1. Build the CWS Upload Package
 

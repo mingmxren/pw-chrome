@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
-const extDir = path.join(repoRoot, "skills/pw-chrome/extension");
+const extDir = path.join(repoRoot, "extension");
 
 function inspectPngPadding(filePath) {
   const data = fs.readFileSync(filePath);

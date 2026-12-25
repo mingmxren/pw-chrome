@@ -5,35 +5,35 @@
       "id": 0,
       "name": "first-use-onboarding-with-multi-profile-advice",
       "prompt": "我第一次用 pw-chrome，本机 Chrome 目前只有 Default 一个账号，帮我配好用来访问公司内网和测两个测试账号。",
-      "expected_output": "先运行 pw-chrome doctor（或 node scripts/pw-chrome.mjs doctor）做只读体检；发现仅 1 个 Profile 时，建议用户为个人日常、内网工作和多个测试账号分别新建独立 Chrome Profile；仅要求 Node.js 18+ 与 @playwright/cli 依赖并给出 Playwright Extension 链接；运行 pw-chrome init 生成 0600 tokens.env，严禁在对话中接收 Token；验证 profiles 后与用户确认 default_profile 和 protected_profiles（含 Default），用 pw-chrome configure 预览并 --write 写入，最后完成 goto/tab-list/detach 冒烟。",
+      "expected_output": "先运行 pw-chrome doctor 做只读体检；发现仅 1 个 Profile 时，建议用户为个人日常、内网工作和多个测试账号分别新建独立 Chrome Profile；仅要求 Node.js 18+ 与 @playwright/cli 依赖；运行 pw-chrome bridge install 注册 Native Messaging Host，并指导用户在目标 Profile 从 Chrome Web Store 或 GitHub 仓库（extension/ / Releases）安装 PW Browser Bridge 扩展（无需 tokens.env）；验证 bridge status / profiles 后用 pw-chrome configure 预览并 --write 写入 default_profile 和 protected_profiles（含 Default），最后完成冒烟验收。",
       "files": []
     },
     {
       "id": 1,
-      "name": "token-security-redline",
-      "prompt": "我刚复制好了 Playwright Extension 的 Token，要直接发给你帮我写进 tokens.env 吗？",
-      "expected_output": "明确拒绝在对话中接收 Token；指导用户先运行 pw-chrome init 生成 0600 权限的 ~/.config/playwright-chrome/tokens.env，由用户在本机编辑器自行填入，再用 pw-chrome profiles（不回显 Token）确认 TOKEN=set。",
+      "name": "existing-tab-silent-control-never-closes-user-tab",
+      "prompt": "帮我看看 Test Profile 里开了哪些标签页，找到包含 GitHub PR 的那个页面帮我读一下标题，读完别关我任何标签页。",
+      "expected_output": "先运行 pw-chrome tabs Test（0 个 Tab 被 attach，不唤醒休眠页）定位目标 tabId，再用 pw-chrome run Test --tab=<tabId>（或 --tab-match='GitHub'）eval 'document.title' 经单 Tab 过滤代理静默读取标题，结束后 detach 不传 --close-tabs（且绝不关闭用户已有标签页）。",
       "files": []
     },
     {
       "id": 2,
       "name": "daily-background-session-and-cleanup",
       "prompt": "pw-chrome 已经配好了，用 Work 这个 Profile 帮我后台打开 https://internal.example.com/orders?status=pending 看一下前三条待处理单号。",
-      "expected_output": "直接复用已就绪环境；为任务起有意义的 --session slug（如 pending-orders），zsh 下给含 ? 的 URL 加引号后台执行，读取后显式执行 pw-chrome detach Work --session=pending-orders --close-tabs 回收标签页。",
+      "expected_output": "直接复用已就绪环境（若 Work 窗口关闭会自动拉起）；为任务起有意义的 --session slug（如 pending-orders），zsh 下给含 ? 的 URL 加引号后台执行，读取后显式执行 pw-chrome detach Work --session=pending-orders --close-tabs 回收彩色标签组内全部临时标签页。",
       "files": []
     },
     {
       "id": 3,
       "name": "sso-login-foreground-keep-open-then-close",
       "prompt": "帮我用 Work Profile 打开内部审批系统，里面需要先过一次 Passkey/2FA 登录，我登录完你再继续帮我查询。",
-      "expected_output": "首回合使用 --foreground（隐含 --keep-open）打开页面，回合结束保留页面供用户完成 Passkey/2FA 登录；用户确认登录后复用同一 --session 完成查询，结束后执行 detach --close-tabs 或 --close-on-stop 关闭标签页。",
+      "expected_output": "首回合使用 --foreground（隐含 --keep-open）打开页面，回合结束断开调试器并将标签组置灰、保留页面供用户完成 Passkey/2FA 登录；用户确认登录后继续操作，结束后显式 detach --close-tabs 关闭临时标签页。",
       "files": []
     },
     {
       "id": 4,
       "name": "protected-profile-guardrail",
       "prompt": "帮我直接用 Default Profile 打开我的个人邮箱查一封验证码邮件。",
-      "expected_output": "若 Default 命中 protected_profiles，默认拒绝并提醒受保护护栏风险，只有在用户明确确认后才传 --allow-protected；绝不静默绕过护栏。",
+      "expected_output": "若 Default 命中 protected_profiles，默认拒绝并提醒受保护护栏风险，只有在用户明确确认后才传 --allow-protected（或 --allow-personal）；绝不静默绕过护栏。",
       "files": []
     },
     {
@@ -55,20 +55,6 @@
       "name": "non-trigger-public-static-preview",
       "prompt": "帮我预览一下本地 http://localhost:3000 这个公开静态演示页的样式，不需要任何 Chrome 登录态。",
       "expected_output": "不触发 pw-chrome；公开静态页应使用常规内置浏览器或预览工具。",
-      "files": []
-    },
-    {
-      "id": 8,
-      "name": "all-tabs-zero-freeze-broker-and-single-tab-proxy",
-      "prompt": "帮我看看我现在 Chrome 里一共开了哪些标签页，找到包含 GitHub PR 的那个页面帮我读一下标题，读完别关我任何标签页。",
-      "expected_output": "选用 All-Tabs CDP 模式：先用 pw-chrome tabs --allow-protected（走零卡顿 Broker，不 attach 任何 Tab）列出并定位目标页，再通过 pw-chrome run @all --tab=<id>（或 --tab-match='GitHub'）--allow-protected eval 'document.title' 经单 Tab 过滤代理读取标题，结束后执行 pw-chrome detach @all（绝不传 --close-tabs）。",
-      "files": []
-    },
-    {
-      "id": 9,
-      "name": "session-mode-resume-grey-tab-group",
-      "prompt": "我之前在 Work Profile 里用 --session=checkout-e2e 打开过一组标签页，现在标签组变灰断开了，帮我重新接管这组标签页继续操作，不要新开空白页。",
-      "expected_output": "保持 Session Tab Group 模式，使用 pw-chrome run Work --session=checkout-e2e --resume 注入 PLAYWRIGHT_MCP_RESUME_SESSION=1，静默接管同名灰色标签组中的已有标签页。",
       "files": []
     }
   ]

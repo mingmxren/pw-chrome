@@ -29,12 +29,15 @@ import {
   stripUrlQuery,
   unixRequest,
   wsAcceptUpgrade,
-} from "./cdp-broker.mjs";
+} from "./lib/ipc.mjs";
 
 export const BRIDGE_HOST_NAME = "io.mingmxren.pw_chrome";
 export const BRIDGE_EXT_ID = "fenjhgogkgnknjekldebkpnfigceebkf";
 // Official Chrome Web Store Extension ID for PW Browser Bridge (authorized alongside unpacked dev ID).
 export const BRIDGE_CWS_EXT_ID = "pnodennfpmfbcaehhnahdhaclfbpngpi";
+export const BRIDGE_CWS_STORE_URL = `https://chromewebstore.google.com/detail/${BRIDGE_CWS_EXT_ID}`;
+export const BRIDGE_GITHUB_URL = "https://github.com/mingmxren/pw-chrome";
+export const BRIDGE_RELEASES_URL = "https://github.com/mingmxren/pw-chrome/releases";
 const NATIVE_LAUNCHER_MARKER = "# pw-chrome-native-host-v1";
 
 export function knownBridgeExtIds(extraIds = [], env = process.env) {
@@ -56,7 +59,8 @@ const HOST_CHUNK_THRESHOLD = 850_000; // Chrome host->extension limit is 1 MiB
 const HOST_CHUNK_SIZE = 700_000;
 
 const SCRIPT_PATH = fs.realpathSync(fileURLToPath(import.meta.url));
-const EXTENSION_SRC_DIR = path.resolve(path.dirname(SCRIPT_PATH), "..", "extension");
+// Only exists inside a full git clone of mingmxren/pw-chrome (not bundled inside skills/pw-chrome/).
+const EXTENSION_REPO_DIR = path.resolve(path.dirname(SCRIPT_PATH), "..", "..", "..", "extension");
 
 // ---------------------------------------------------------------------------
 // Chrome Native Messaging Binary Framing (4-byte LE uint32 + UTF-8 JSON)
@@ -1573,15 +1577,18 @@ export function installBridge({
   stateDir = defaultStateDir(),
   dataDir = defaultDataDir(),
   extraExtensionIds = [],
-  extensionSourceDir = EXTENSION_SRC_DIR,
+  extensionSourceDir = "",
 } = {}) {
-  if (!fs.existsSync(path.join(extensionSourceDir, "manifest.json"))) {
-    throw new Error(`bundled extension not found at ${extensionSourceDir}`);
-  }
-
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const extensionDir = path.join(dataDir, "extension");
-  copyDirClean(extensionSourceDir, extensionDir);
+  let extensionCopied = false;
+  const candidateExtSrc = extensionSourceDir || EXTENSION_REPO_DIR;
+  if (candidateExtSrc && fs.existsSync(path.join(candidateExtSrc, "manifest.json"))) {
+    copyDirClean(candidateExtSrc, extensionDir);
+    extensionCopied = true;
+  } else if (extensionSourceDir) {
+    throw new Error(`extension not found at ${extensionSourceDir}`);
+  }
 
   const launcherPath = path.join(
     dataDir,
@@ -1631,11 +1638,14 @@ export function installBridge({
   const meta = {
     hostName: BRIDGE_HOST_NAME,
     extensionId: BRIDGE_EXT_ID,
+    cwsExtensionId: BRIDGE_CWS_EXT_ID,
+    storeUrl: BRIDGE_CWS_STORE_URL,
+    githubUrl: BRIDGE_GITHUB_URL,
     browser,
     userDataDir,
     stateDir,
     dataDir,
-    extensionDir,
+    extensionDir: extensionCopied || fs.existsSync(path.join(extensionDir, "manifest.json")) ? extensionDir : "",
     launcherPath,
     manifestPath,
     allowedOrigins,
@@ -1660,9 +1670,12 @@ export function bridgeInstallStatus({ browser = "chrome", dataDir = defaultDataD
     installedMeta = JSON.parse(fs.readFileSync(path.join(dataDir, "bridge-install.json"), "utf8"));
   } catch {}
   return {
-    installed: manifestExists && launcherExists && extensionExists,
+    installed: manifestExists && launcherExists,
     hostName: BRIDGE_HOST_NAME,
     extensionId: BRIDGE_EXT_ID,
+    cwsExtensionId: BRIDGE_CWS_EXT_ID,
+    storeUrl: BRIDGE_CWS_STORE_URL,
+    githubUrl: BRIDGE_GITHUB_URL,
     manifestPath,
     manifestExists,
     launcherPath,

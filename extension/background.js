@@ -445,7 +445,18 @@ async function dispatchRequest(method, params) {
         url: params.url || "about:blank",
         active: Boolean(params.active),
       };
-      const tab = await chrome.tabs.create(createOpts);
+      let tab;
+      try {
+        tab = await chrome.tabs.create(createOpts);
+      } catch (err) {
+        if (!/no current window/i.test(String(err?.message || ""))) throw err;
+        const win = await chrome.windows.create({
+          url: createOpts.url,
+          focused: createOpts.active,
+        });
+        tab = win?.tabs?.[0];
+        if (!tab) throw err;
+      }
       const session = params.session ? String(params.session) : "";
       let groupId = null;
       if (session) {
