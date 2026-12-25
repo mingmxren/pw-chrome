@@ -1,8 +1,10 @@
-# 首次安装、多 Profile 规划与 Stop Hook 指南
+# 首次安装与多 Profile 规划指南
 
-在 `pw-chrome doctor` 返回 `NOT_READY`，或需要首次安装 **PW Browser Bridge**、规划多 Chrome Profile、安装 `~/.local/bin/pw-chrome` 或配置 `Stop` 自动清理 Hook 时阅读本页。下文 `$S` 表示本 Skill 的 `scripts/` 目录绝对路径，未安装 launcher 时均可用 `node "$S/pw-chrome.mjs"` 替代 `pw-chrome`。
+在 `pw-chrome doctor` 返回 `NOT_READY`，或需要首次安装 **PW Browser Bridge**、规划多 Chrome Profile、安装 `~/.local/bin/pw-chrome` 时阅读本页。下文 `$S` 表示本 Skill 的 `scripts/` 目录绝对路径，未安装 launcher 时均可用 `node "$S/pw-chrome.mjs"` 替代 `pw-chrome`。
 
 配置文件路径：`~/.config/playwright-chrome/config.json`（若该文件已存在，例如由 dotfiles 托管，`pw-chrome configure` 默认将本地覆盖写入同目录 `config.local.json`，不改动托管文件）。
+
+> **无需配置任何 Agent Hook**：临时标签页的到期自动清理、来源归属展示以及 `Keep` / `+15m` / `Close Group` 交互控制已全部内置在 **PW Browser Bridge** 扩展（v0.2.0+）中，跨 Antigravity、Claude Code、Codex 与纯终端开箱即用，零配置侵入。
 
 ## Step 1：体检与安装基础依赖
 
@@ -59,7 +61,7 @@ node "$S/pw-chrome.mjs" profiles
 
 确认目标 Profile 显示 `BRIDGE=online`（或窗口关闭时显示 `BRIDGE=installed`，后续调用 `pw-chrome` 会自动拉起该 Profile）。
 
-## Step 4：配置默认 Profile 与保护护栏
+## Step 4：配置默认 Profile、保护护栏与默认 TTL
 
 先预览，确认后加 `--write` 原子写入：
 
@@ -68,11 +70,9 @@ node "$S/pw-chrome.mjs" configure --default-profile Work --protect Default
 node "$S/pw-chrome.mjs" configure --default-profile Work --protect Default --write
 ```
 
-常用参数：`--browser msedge`、`--user-data-dir <dir>`、`--unprotect <name>`、`--idle-timeout <ms>`。
+常用参数：`--browser msedge`、`--user-data-dir <dir>`、`--unprotect <name>`、`--temp-ttl 15m`、`--keep-ttl 30m`（设为 `0` 可禁用对应自动超时）。
 
-## Step 5：可选——安装命令与配置 `Stop` 自动清理 Hook
-
-### 5.1 安装 `~/.local/bin/pw-chrome` launcher
+## Step 5：可选——安装 `~/.local/bin/pw-chrome` launcher
 
 ```bash
 node "$S/pw-chrome.mjs" install
@@ -80,32 +80,12 @@ node "$S/pw-chrome.mjs" install
 
 写入带 `# pw-chrome-launcher-v1` 标记的 `0755` shim（目标已存在非本 Skill 文件时 fail-closed 拒绝覆盖）；卸载用 `node "$S/pw-chrome.mjs" uninstall`。
 
-### 5.2 按当前活跃 Agent 按需配置 `Stop` 自动清理 Hook
-
-`pw-chrome` 仅针对**当前活跃 Agent**（Antigravity / Claude Code / Codex）检测 `Stop` Hook 状态。仅在用户确认后修改**当前活跃 runtime** 的配置（绝不改动其他 Agent），用 `PW_CHROME_HOOK_ID=pw-chrome-stop-v1` 做幂等标识（修改前先备份），**始终通过 `node` 调用**：
-
-- **Antigravity**（`~/.gemini/config/hooks.json`，输出 `{"decision":"allow"}`）：
-  ```bash
-  PW_CHROME_HOOK_ID=pw-chrome-stop-v1 node '<abs-scripts-dir>/pw-chrome.mjs' stop-hook --runtime antigravity
-  ```
-- **Claude Code**（`~/.claude/settings.json` 的 `hooks.Stop`，输出 `{}`）：
-  ```bash
-  PW_CHROME_HOOK_ID=pw-chrome-stop-v1 node '<abs-scripts-dir>/pw-chrome.mjs' stop-hook --runtime claude
-  ```
-- **Codex**（`~/.codex/hooks.json` 的 `hooks.Stop` 或 `~/.codex/config.toml` 的 `[[hooks.Stop]]`，输出 `{}`）：
-  ```bash
-  PW_CHROME_HOOK_ID=pw-chrome-stop-v1 node '<abs-scripts-dir>/pw-chrome.mjs' stop-hook --runtime codex
-  ```
-- 冒烟验证：
-  ```bash
-  printf '{"conversationId":"smoke-none","fullyIdle":true}\n' | node "$S/pw-chrome.mjs" stop-hook --runtime antigravity
-  ```
-
 ## Step 6：冒烟验收
 
 ```bash
 pw-chrome tabs <profile>
-pw-chrome run <profile> --session=setup-smoke goto 'https://example.com/'
+pw-chrome run <profile> --session=setup-smoke --label='安装验收' goto 'https://example.com/'
+pw-chrome sessions
 pw-chrome detach <profile> --session=setup-smoke --close-tabs
 pw-chrome doctor
 ```

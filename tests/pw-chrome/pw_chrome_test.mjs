@@ -81,6 +81,7 @@ process.exit(0);
 function createFakeBridgeHarness(server, initialTabs) {
   const tabs = new Map(initialTabs.map((t) => [t.tabId, { ...t }]));
   const ownedBySession = new Map();
+  const sessions = new Map();
   const events = [];
   let nextTabId = 9000;
 
@@ -92,6 +93,41 @@ function createFakeBridgeHarness(server, initialTabs) {
     try {
       events.push({ method, params });
       switch (method) {
+        case "session.upsert": {
+          const now = Date.now();
+          const prev = sessions.get(params.session) || {};
+          const ttlMs = Number.isFinite(Number(params.ttlMs)) ? Number(params.ttlMs) : 900000;
+          const tabIds = new Set(prev.tabIds || []);
+          if (Number.isFinite(Number(params.tabId))) tabIds.add(Number(params.tabId));
+          const rec = {
+            ...prev,
+            ...params,
+            ttlMs,
+            expiresAt: ttlMs > 0 ? now + ttlMs : null,
+            tabIds: [...tabIds],
+          };
+          sessions.set(params.session, rec);
+          ok({ ok: true, session: rec });
+          return;
+        }
+        case "session.setPolicy": {
+          const rec = sessions.get(params.session);
+          if (rec && rec.mode !== "existing-tab" && typeof params.closeOnDisconnect === "boolean") {
+            rec.closeOnDisconnect = params.closeOnDisconnect;
+            rec.mode = params.closeOnDisconnect ? "temp-group" : "keep-open";
+          }
+          ok({ ok: true, updated: Boolean(rec) });
+          return;
+        }
+        case "session.clearMeta": {
+          sessions.delete(params.session);
+          ok({ ok: true });
+          return;
+        }
+        case "session.list": {
+          ok({ sessions: [...sessions.values()] });
+          return;
+        }
         case "tabs.list":
           ok({
             tabs: [...tabs.values()].map((t) => ({
@@ -144,6 +180,7 @@ function createFakeBridgeHarness(server, initialTabs) {
               closed.push(tid);
             }
           }
+          sessions.delete(params.session);
           ok({ closed });
           return;
         }
@@ -155,6 +192,7 @@ function createFakeBridgeHarness(server, initialTabs) {
               if (t) t.groupColor = "grey";
             }
           }
+          sessions.delete(params.session);
           ok({ ok: true });
           return;
         }
@@ -169,7 +207,7 @@ function createFakeBridgeHarness(server, initialTabs) {
     }
   }
 
-  return { tabs, ownedBySession, events, handleFromHost };
+  return { tabs, ownedBySession, sessions, events, handleFromHost };
 }
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-chrome-v3-test-"));
@@ -248,6 +286,7 @@ process.exit(0);
     PW_CHROME_USER_DATA_DIR: userDataDir,
     PW_CHROME_LAUNCH_TIMEOUT_MS: "2500",
     ANTIGRAVITY_CONVERSATION_ID: "",
+    ANTIGRAVITY_ROOT_CONVERSATION_ID: "",
     ANTIGRAVITY_AGENT: "",
     CODEX_THREAD_ID: "",
     CODEX_CI: "",
@@ -255,7 +294,9 @@ process.exit(0);
     CODEX_HOME: "",
     CLAUDE_SESSION_ID: "",
     CLAUDECODE: "",
-    PW_CHROME_NO_HOOK_HINT: "",
+    PW_CHROME_LABEL: "",
+    PW_CHROME_TTL: "",
+    PW_CHROME_IDLE_TIMEOUT_MS: "",
   };
 
   function runCli(args, { env = {}, stdin = null } = {}) {
@@ -403,7 +444,10 @@ process.exit(0);
   assert.equal(doc.readiness, "READY");
   assert.equal(doc.launcher.state, "owned");
   assert.equal(doc.native_bridge.online_count, 1);
-  ok("profiles & doctor report v3 bridge readiness cleanly (dev + CWS IDs + non-ASCII names)");
+  assert.equal(doc.ttl_defaults_ms.temp_group, 900000);
+  assert.equal(doc.ttl_defaults_ms.keep_open, 1800000);
+  assert.equal("active_agent_hook" in doc, false, "doctor must no longer report Stop hooks");
+  ok("profiles & doctor report v3 bridge readiness and extension TTL defaults (no Stop hook)");
 
   // 5. Protected guardrail, tabs default-profile ergonomics, tab ops, existing-tab single-tab proxy & --close-tabs refusal
   r = await runCli(["tabs", "Default"]);
@@ -438,12 +482,13 @@ process.exit(0);
   const tabAttach = readCliLogs().find((l) => l.args.includes("attach"));
   assert.ok(tabAttach);
   const cdpArg = tabAttach.args.find((a) => a.startsWith("--cdp="));
-  assert.match(cdpArg, /\/701\?background=1$/);
+  assert.match(cdpArg, /\/701\?.*mode=existing-tab/);
+  assert.ok(tabAttach.args.includes("--idle-timeout=1800000"), "existing-tab defaults to 30m idle detach");
 
   const epTab = JSON.parse((await runCli(["endpoint", "Work", "--tab=701", "--json"], {
     env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },
   })).stdout);
-  assert.equal(epTab.mode, "bridge-tab");
+  assert.equal(epTab.mode, "existing-tab");
   assert.equal(epTab.target.tabId, 701);
 
   r = await runCli(["detach", "Work", `--session=${epTab.session}`, "--close-tabs"], {
@@ -459,15 +504,35 @@ process.exit(0);
   assert.ok(workHarness.tabs.has(701), "existing user tab must never be closed on detach");
   ok("protected guardrail, default-profile tabs, single-tab existing attach, endpoint, and --close-tabs refusal work");
 
-  // 6. Temporary Session Tab Group, optimistic fast-path, and 2-state Stop Hook (close temp vs orphan --foreground)
+  // 6. Temporary Session Tab Group provenance, --label/--ttl, optimistic fast-path, sessions list, and live-bridge detach/cleanup (zero disk conversations/, zero Stop hook nag)
   clearCliLogs();
-  r = await runCli(["run", "@default", "--session=work-task", "goto", "https://a.test"], {
-    env: { ANTIGRAVITY_CONVERSATION_ID: "convA111" },
-  });
+  r = await runCli(
+    ["run", "@default", "--session=work-task", "--label=Check PR", "--ttl=20m", "goto", "https://a.test"],
+    {
+      env: {
+        ANTIGRAVITY_CONVERSATION_ID: "convA111",
+        ANTIGRAVITY_ROOT_CONVERSATION_ID: "convRoot000",
+      },
+    }
+  );
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /RAN:work-task:goto https:\/\/a\.test/);
+  assert.doesNotMatch(r.stderr, /Stop hook not configured/i, "must never nag about Stop hooks");
+  assert.equal(fs.existsSync(path.join(stateDir, "conversations")), false, "must not write legacy disk conversations/");
   const sessAttach = readCliLogs().find((l) => l.args.includes("attach"));
   assert.match(sessAttach.args.find((a) => a.startsWith("--cdp=")), /closeOnDisconnect=1/);
+  assert.ok(sessAttach.args.includes("--idle-timeout=1200000"), "--ttl=20m must map to 1200000ms");
+
+  // Verify provenance reached extension via session.upsert & is visible via `pw-chrome sessions --json`
+  const sessOut = JSON.parse((await runCli(["sessions", "--json"])).stdout);
+  const workSess = sessOut.sessions.find((s) => s.session === "work-task");
+  assert.ok(workSess, "sessions must list live temp-group session");
+  assert.equal(workSess.agent, "antigravity");
+  assert.equal(workSess.subagent, true);
+  assert.equal(workSess.conversationId, "convA111");
+  assert.equal(workSess.label, "Check PR");
+  assert.equal(workSess.mode, "temp-group");
+  assert.equal(workSess.ttlMs, 1200000);
 
   // Warm optimistic hit: 1 playwright-cli call, zero extra bridge RPC!
   clearCliLogs();
@@ -479,101 +544,71 @@ process.exit(0);
   assert.equal(readCliLogs().length, 1, "warm optimistic run must invoke playwright-cli once");
   assert.equal(workHarness.events.length, evBefore, "warm optimistic run must skip bridge RPC");
 
-  // Second session with --foreground (keep-open)
+  // Second session with --foreground (keep-open, 30m default TTL)
   r = await runCli(["run", "Work", "--session=keep-me", "--foreground", "goto", "https://b.test"], {
     env: { ANTIGRAVITY_CONVERSATION_ID: "convA111" },
   });
   assert.equal(r.code, 0, r.stderr);
+  const keepSess = workHarness.sessions.get("keep-me");
+  assert.equal(keepSess.mode, "keep-open");
+  assert.equal(keepSess.ttlMs, 1800000);
 
-  // fullyIdle: false defers cleanup
-  clearCliLogs();
-  r = await runCli(["stop-hook"], {
-    stdin: JSON.stringify({ conversationId: "convA111", fullyIdle: false }),
+  // Third session attached as temp-group, then flipped to Keep Open in Popup (simulated via harness):
+  // `pw-chrome detach` without --close-tabs MUST respect Popup's Keep decision and preserve the tab!
+  r = await runCli(["run", "Work", "--session=popup-kept", "goto", "https://kept.test"], {
+    env: { CODEX_THREAD_ID: "codex-thr-1" },
   });
-  assert.equal(r.code, 0);
-  assert.equal(r.stdout.trim(), '{"decision":"allow"}');
-  assert.equal(readCliLogs().length, 0);
-
-  // fullyIdle: true closes work-task tabs AND turns keep-me group grey (preserves keep-me tab!)
+  assert.equal(r.code, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /Stop hook not configured/i);
+  workHarness.sessions.get("popup-kept").closeOnDisconnect = false;
+  workHarness.sessions.get("popup-kept").mode = "keep-open";
   workHarness.events.length = 0;
-  r = await runCli(["stop-hook"], {
-    stdin: JSON.stringify({ conversationId: "convA111", fullyIdle: true }),
-  });
-  assert.equal(r.code, 0);
-  assert.equal(r.stdout.trim(), '{"decision":"allow"}');
+  r = await runCli(["detach", "Work", "--session=popup-kept"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(
+    workHarness.events.some((e) => e.method === "session.orphanGroup" && e.params.session === "popup-kept"),
+    "detach must honor Popup Keep (closeOnDisconnect=false) and orphan group instead of closing"
+  );
+
+  // Conversation-scoped cleanup queries live bridges directly: closes work-task, orphans keep-me!
+  workHarness.events.length = 0;
+  r = await runCli(["cleanup", "--conversation=convA111"]);
+  assert.equal(r.code, 0, r.stderr);
   assert.ok(
     workHarness.events.some((e) => e.method === "session.closeTabs" && e.params.session === "work-task"),
-    "temp session must close tabs on stop-hook"
+    "cleanup must close temp-group session"
   );
   assert.ok(
     workHarness.events.some((e) => e.method === "session.orphanGroup" && e.params.session === "keep-me"),
-    "--foreground session must orphan group (keep tabs) on stop-hook"
+    "cleanup must orphan keep-open session (preserving tabs)"
   );
+  ok("provenance (--label/--ttl/subagent), sessions listing, Popup Keep precedence, and live-bridge cleanup work cleanly");
 
-  // Claude Code payload auto-detects and outputs {}
-  r = await runCli(["stop-hook"], {
-    stdin: JSON.stringify({ session_id: "claude-none", hook_event_name: "Stop" }),
-  });
-  assert.equal(r.code, 0);
-  assert.equal(r.stdout.trim(), "{}");
-  ok("temp session Tab Group, warm optimistic fast-path, and 2-state stop-hook work cleanly");
-
-  // 7. Active-agent-only Stop hook detection & one-time reminder (Codex / Claude / Antigravity)
+  // 7. Hidden backwards-compatible stop-hook no-op (never errors on older configs, never closes tabs)
   {
-    const docPlain = JSON.parse((await runCli(["doctor", "--json"])).stdout);
-    assert.equal(docPlain.active_agent_hook, null);
+    r = await runCli(["run", "Work", "--session=untouched-by-hook", "goto", "https://stay.test"], {
+      env: { ANTIGRAVITY_CONVERSATION_ID: "convHookLegacy" },
+    });
+    assert.equal(r.code, 0, r.stderr);
+    workHarness.events.length = 0;
 
-    const docCodexMissing = JSON.parse(
-      (await runCli(["doctor", "--json"], { env: { CODEX_THREAD_ID: "codex-thr-1" } })).stdout
-    );
-    assert.equal(docCodexMissing.active_agent_hook.runtime, "codex");
-    assert.equal(docCodexMissing.active_agent_hook.installed, false);
-
-    r = await runCli(["run", "Work", "--session=codex-s1", "goto", "https://c1.test"], {
-      env: { CODEX_THREAD_ID: "codex-thr-1" },
+    r = await runCli(["stop-hook"], {
+      stdin: JSON.stringify({ conversationId: "convHookLegacy", fullyIdle: true }),
     });
     assert.equal(r.code, 0);
-    assert.match(r.stderr, /Stop hook not configured for codex/i);
+    assert.equal(r.stdout.trim(), '{"decision":"allow"}');
+    assert.equal(workHarness.events.length, 0, "legacy stop-hook no-op must not touch sessions");
 
-    // Second cold attach in same thread stays silent
-    r = await runCli(["run", "Work", "--session=codex-s2", "goto", "https://c2.test"], {
-      env: { CODEX_THREAD_ID: "codex-thr-1" },
+    r = await runCli(["stop-hook"], {
+      stdin: JSON.stringify({ session_id: "claude-none", hook_event_name: "Stop" }),
     });
     assert.equal(r.code, 0);
-    assert.doesNotMatch(r.stderr, /Stop hook not configured/i);
+    assert.equal(r.stdout.trim(), "{}");
 
-    // Install Codex hook -> installed=true
-    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
-    fs.writeFileSync(
-      path.join(homeDir, ".codex", "hooks.json"),
-      JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "pw-chrome stop-hook --runtime codex" }] }] } })
-    );
-    const docCodexOk = JSON.parse(
-      (await runCli(["doctor", "--json"], { env: { CODEX_THREAD_ID: "codex-thr-2" } })).stdout
-    );
-    assert.equal(docCodexOk.active_agent_hook.installed, true);
-
-    // Antigravity enabled=false vs enabled=true
-    fs.mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true });
-    fs.writeFileSync(
-      path.join(homeDir, ".gemini", "config", "hooks.json"),
-      JSON.stringify({ "pw-chrome-cleanup": { enabled: false, Stop: [{ type: "command", command: "pw-chrome stop-hook" }] } })
-    );
-    assert.equal(
-      JSON.parse((await runCli(["doctor", "--json"], { env: { ANTIGRAVITY_CONVERSATION_ID: "agy-1" } })).stdout)
-        .active_agent_hook.installed,
-      false
-    );
-    fs.writeFileSync(
-      path.join(homeDir, ".gemini", "config", "hooks.json"),
-      JSON.stringify({ "pw-chrome-cleanup": { enabled: true, Stop: [{ type: "command", command: "pw-chrome stop-hook" }] } })
-    );
-    assert.equal(
-      JSON.parse((await runCli(["doctor", "--json"], { env: { ANTIGRAVITY_CONVERSATION_ID: "agy-1" } })).stdout)
-        .active_agent_hook.installed,
-      true
-    );
-    ok("active-agent-only Stop hook detection & one-time reminder work for Codex, Claude, and Antigravity");
+    // Clean up untouched-by-hook cleanly via explicit detach
+    r = await runCli(["detach", "Work", "--session=untouched-by-hook", "--close-tabs"]);
+    assert.equal(r.code, 0, r.stderr);
+    ok("hidden legacy stop-hook no-op stays compatible without closing tabs or nagging");
   }
 
   // 8. On-demand auto-launch for installed-but-closed Profile 2 (测试账号) + --no-launch refusal

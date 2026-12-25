@@ -1,11 +1,11 @@
 ---
 name: pw-chrome
-description: 纯 Node.js 零外部依赖的本机 Chrome/Edge 自动化工具，通过 Chrome Native Messaging 配合 PW Browser Bridge 扩展（免 tokens.env、永久免弹窗、单 Profile 硬隔离），支持按需自动拉起已装扩展的 Profile、毫秒枚举/操控该 Profile 全部已有标签页（单 Tab 静默接管且永不误关）、以及彩色 Tab Group 临时会话自动回收。Use when 需要操作带本机 Chrome/Edge 登录态的网页、查看或操控指定 Profile 中已打开的任意标签页、多账号并行/切换、复杂 UI 回归，或首次安装配置 pw-chrome / PW Browser Bridge。不用于无需本机登录态的公开页面预览或无头浏览器。
+description: 纯 Node.js 零外部依赖的本机 Chrome/Edge 自动化工具，通过 Chrome Native Messaging 配合 PW Browser Bridge 扩展（免 tokens.env、永久免弹窗、单 Profile 硬隔离），支持按需自动拉起已装扩展的 Profile、毫秒枚举/操控该 Profile 全部已有标签页（单 Tab 静默接管且永不误关）、以及彩色 Tab Group 临时会话与扩展内置倒计时自动清理。Use when 需要操作带本机 Chrome/Edge 登录态的网页、查看或操控指定 Profile 中已打开的任意标签页、多账号并行/切换、复杂 UI 回归，或首次安装配置 pw-chrome / PW Browser Bridge。不用于无需本机登录态的公开页面预览或无头浏览器。
 ---
 
 # pw-chrome (v3)
 
-通过 Chrome Native Messaging（`stdin`/`stdout` 本地管道）配合配套 MV3 扩展 **PW Browser Bridge**（独立维护于 <https://github.com/mingmxren/pw-chrome> 与 Chrome Web Store，不打包在 Skill 内）驱动本机已有登录态的 Chrome / Edge。纯 Node.js 零外部依赖，仅需 Node.js 18+ 与 `@playwright/cli`。下文 `$S` 表示本 Skill 的 `scripts/` 目录绝对路径。
+通过 Chrome Native Messaging（`stdin`/`stdout` 本地管道）配合配套 MV3 扩展 **PW Browser Bridge**（独立维护于 <https://github.com/mingmxren/pw-chrome> 与 Chrome Web Store，不打包在 Skill 内）驱动本机已有登录态的 Chrome / Edge。纯 Node.js 零外部依赖，仅需 Node.js 18+ 与 `@playwright/cli`，**无需修改任何 Agent Hook 配置**。下文 `$S` 表示本 Skill 的 `scripts/` 目录绝对路径。
 
 优先调用 `PATH` 中的 `pw-chrome`；未安装 launcher 时直接运行 `node "$S/pw-chrome.mjs"`。
 
@@ -17,7 +17,7 @@ description: 纯 Node.js 零外部依赖的本机 Chrome/Edge 自动化工具，
 pw-chrome doctor   # 或 node "$S/pw-chrome.mjs" doctor
 ```
 
-- 返回 `READY` 直接使用；返回 `NOT_READY`、或需要首次安装扩展、规划多 Profile、安装 `~/.local/bin/pw-chrome`、配置 `Stop` Hook 时，阅读 [setup.md](references/setup.md)。
+- 返回 `READY` 直接使用；返回 `NOT_READY`、或需要首次安装扩展、规划多 Profile、安装 `~/.local/bin/pw-chrome` 时，阅读 [setup.md](references/setup.md)。
 
 ## 日常使用工作流
 
@@ -25,6 +25,7 @@ pw-chrome doctor   # 或 node "$S/pw-chrome.mjs" doctor
 
 ```bash
 pw-chrome profiles   # 查看 DIR / NAME / BRIDGE (online|installed|no) / GUARD / SESSION / STATUS
+pw-chrome sessions   # 查看所有在线 Profile 中当前被控制的会话、来源 Agent、模式与剩余倒计时
 ```
 
 - 目标 Profile 显示 `BRIDGE=online` 时直连；显示 `BRIDGE=installed`（窗口未打开）时，`pw-chrome` 会**按需自动拉起该 Chrome Profile 并等待 Bridge 上线**（传 `--no-launch` 可禁用自动拉起）。
@@ -43,21 +44,21 @@ pw-chrome tab-focus <tabId|idx> --profile <profile>
 pw-chrome tab-close <tabId|idx>... --profile <profile>
 pw-chrome tab-new 'https://example.com' --profile <profile>
 
-# 仅对某 1 个已有 Tab 静默启用完整 Playwright（单 Tab 过滤代理）
-pw-chrome run <profile> --tab=<tabId|idx> snapshot
+# 仅对某 1 个已有 Tab 静默启用完整 Playwright（单 Tab 过滤代理；可选 --label 便于在扩展弹窗识别任务）
+pw-chrome run <profile> --tab=<tabId|idx> --label='排查 MQ 积压' snapshot
 pw-chrome run <profile> --tab-match='rocketmq' eval 'document.title'
 
 # 结束时仅断开调试器（绝不关闭用户已有标签页；--close-tabs 会被硬拒绝）
 pw-chrome detach <profile> --session=<session-name>
 ```
 
-### 3. 临时自动化任务（彩色 Tab Group 沙箱，0 残留自动回收）
+### 3. 临时自动化任务（彩色 Tab Group 沙箱 + 扩展内置到期回收）
 
-为任务起简短英文短横线 slug（如 `order-check`），全程复用同一个 `--session=<slug>`（直接作为 Chrome 标签组标题）：
+为任务起简短英文短横线 slug（如 `order-check`），全程复用同一个 `--session=<slug>`（直接作为 Chrome 标签组标题）；建议顺手附带简短 `--label` 方便用户在扩展弹窗一眼识别该会话用途：
 
 ```bash
 # 后台静默创建彩色 Tab Group 并执行（zsh 下含 ?/& 的 URL 必须加引号）
-pw-chrome run <profile> --session=order-check goto 'https://example.com/?a=1&b=2'
+pw-chrome run <profile> --session=order-check --label='订单回归检查' goto 'https://example.com/?a=1&b=2'
 pw-chrome run <profile> --session=order-check snapshot
 pw-chrome run <profile> --session=order-check click e12
 
@@ -67,15 +68,18 @@ pw-chrome run <profile> --session=order-check run-code --filename=/path/to/task.
 # 外部脚本直连浏览器管道
 pw-chrome endpoint <profile> --session=order-check --json
 
-# 结束立即关闭整组临时标签页（含 tab-new 与 window.open 子页）
+# 明确完成时主动关闭整组临时标签页（含 tab-new 与 window.open 子页）
 pw-chrome detach <profile> --session=order-check --close-tabs
 ```
 
-### 4. 两态收尾与按需 Stop Hook
+### 4. 扩展内置生命周期、来源可视化与用户接管
 
-- **默认（临时任务）**：断开、`detach`、`Stop` Hook 或空闲超时时自动清空该 Session 彩色标签组内的全部临时页（含 `window.open` 子页），0 灰色孤儿残留。
-- **移交用户查看或人工登录 / 2FA**：传 `--foreground`（隐含 `--keep-open`）或 `--keep-open`；断开时只拆调试条并将标签组置灰、保留页面。不再需要时显式执行 `pw-chrome detach <profile> --session=<slug> --close-tabs`。
-- **按当前 Agent 按需配置 `Stop` Hook**：`pw-chrome` 只检测**当前活跃 Agent**（Antigravity / Claude Code / Codex）。若 `doctor` 或首次冷启动提示当前 Agent 缺失 Hook，提醒用户一次并仅在确认后按 [setup.md](references/setup.md) 配置当前 Agent（绝不改动其他 Agent）。
+不再依赖侵入式 Agent Stop Hook；生命周期统一由 **PW Browser Bridge** 扩展（`chrome.alarms` + 弹窗）可视化接管：
+
+- **默认（`Temp Group` 临时任务）**：空闲 **15 分钟**（可用 `--ttl 30m` / `--ttl 0` 覆盖）自动解绑并清空该组全部临时页（含 `window.open` 子页），0 灰色孤儿残留；任务结束时也建议主动 `detach --close-tabs`。
+- **移交用户查看或人工登录 / 2FA（`Keep Open`）**：传 `--foreground`（隐含 `--keep-open`）或 `--keep-open`；空闲 **30 分钟**或断开时只解绑调试器并将标签组置灰、保留页面。
+- **接管已有页（`Existing Tab`）**：空闲 **30 分钟**仅自动解绑调试器，**永不自动关闭**。
+- **用户在扩展弹窗直接干预**：弹窗按 Session 分组展示控制来源（Agent、工作区、可复制的会话 ID、`--label`）、模式、最近动作和实时倒计时，用户可随时点 **切过去**、**Keep**（升级为不自动关闭，优先级高于后续 CLI 断开）、**+15m**（延长倒计时）、**Detach** 或 **Close Group**。
 
 ## 关键注意点与安全红线
 

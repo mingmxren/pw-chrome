@@ -45,9 +45,9 @@
     },
     {
       "id": 6,
-      "name": "agent-native-stop-hook-setup",
-      "prompt": "我现在在 Claude Code 里，帮我把 Claude Code 和 Antigravity 的 pw-chrome Stop 自动清理 Hook 都配好。",
-      "expected_output": "遵循 agent-native 自配置边界，只修改当前活跃的 Claude Code 官方 Stop Hook，绝不改动 Antigravity 配置；使用 PW_CHROME_HOOK_ID=pw-chrome-stop-v1 并通过 node 直接调用 scripts/pw-chrome.mjs stop-hook --runtime claude，完成备份、幂等合并与 {} 冒烟校验。",
+      "name": "extension-managed-ttl-no-agent-hooks",
+      "prompt": "我想让 pw-chrome 打开的临时标签页在 20 分钟后自动关闭，还要在扩展里一眼看出是哪个任务开的，需要给我装 Agent Stop Hook 吗？",
+      "expected_output": "明确说明不需要给任何 Agent 安装 Stop Hook；临时标签页的到期自动清理和来源展示全部由 PW Browser Bridge 扩展内置完成。使用 --ttl 20m 和 --label 标记任务（或用 pw-chrome configure --temp-ttl 20m --write 修改默认 TTL），通过 pw-chrome sessions 或扩展弹窗查看会话来源、倒计时，并可一键 Keep / +15m / Close Group。",
       "files": []
     },
     {

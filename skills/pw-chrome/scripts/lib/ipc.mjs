@@ -7,7 +7,33 @@ import { EventEmitter } from "node:events";
 import http from "node:http";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-export const DEFAULT_IDLE_TIMEOUT_MS = 3600000;
+export const DEFAULT_TEMP_TTL_MS = 15 * 60 * 1000;
+export const DEFAULT_KEEP_TTL_MS = 30 * 60 * 1000;
+export const DEFAULT_IDLE_TIMEOUT_MS = DEFAULT_TEMP_TTL_MS;
+
+export function parseDurationMs(raw, label = "duration") {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) throw new Error(`invalid ${label} value: empty`);
+  if (/^\d+$/.test(s)) return Number.parseInt(s, 10);
+  const tokenRe = /(\d+(?:\.\d+)?)\s*(ms|s|m|h)/g;
+  let total = 0;
+  let consumed = 0;
+  for (const m of s.matchAll(tokenRe)) {
+    if (m.index !== consumed) {
+      const gap = s.slice(consumed, m.index).trim();
+      if (gap) throw new Error(`invalid ${label} value: ${raw}`);
+    }
+    const val = Number.parseFloat(m[1]);
+    const unit = m[2];
+    const mult = unit === "ms" ? 1 : unit === "s" ? 1000 : unit === "m" ? 60_000 : 3_600_000;
+    total += val * mult;
+    consumed = m.index + m[0].length;
+  }
+  if (consumed === 0 || s.slice(consumed).trim() !== "" || !Number.isFinite(total)) {
+    throw new Error(`invalid ${label} value: ${raw} (use ms or e.g. 15m, 30m, 1h, 90s, 0)`);
+  }
+  return Math.round(total);
+}
 
 // ---------------------------------------------------------------------------
 // Minimal Zero-Dependency RFC 6455 WebSocket Implementation (Client & Server)

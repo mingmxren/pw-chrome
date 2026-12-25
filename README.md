@@ -1,14 +1,14 @@
 # pw-chrome (v3)
 
-Zero-dependency pure Node.js CLI, Agent Skill, and built-in MV3 Chrome extension (**PW Browser Bridge**) for driving real logged-in Chrome / Edge profiles via Chrome Native Messaging and `@playwright/cli`.
+Zero-dependency pure Node.js CLI, Agent Skill, and companion MV3 Chrome extension (**PW Browser Bridge**) for driving real logged-in Chrome / Edge profiles via Chrome Native Messaging and `@playwright/cli`.
 
 ## Highlights
 
-- **Zero `tokens.env`, zero confirmation popups**: communicates strictly over Chrome Native Messaging (`stdin`/`stdout` local pipe, no listening auth ports, no `connect.html` flash, no remote servers).
+- **Zero `tokens.env`, zero confirmation popups, zero Agent Hooks**: communicates strictly over Chrome Native Messaging (`stdin`/`stdout` local pipe, no listening auth ports, no `connect.html` flash, no remote servers, and no intrusive edits to agent hook configs).
 - **Per-profile hard isolation + zero-config auto-binding**: install **PW Browser Bridge** only in the profiles you want to automate; storage WAL probing automatically identifies each profile even when multiple profiles run simultaneously.
 - **On-demand profile auto-launch**: if an installed profile's Chrome window is closed, `pw-chrome` launches it automatically and waits for its bridge to connect (`--no-launch` to disable).
 - **Instant existing-tab control (0 tabs woken)**: list, focus, close, or silently attach Playwright to a **single** existing tab (`--tab <id|idx>` / `--tab-match <substr>`) via a loopback token-authenticated single-tab CDP proxy. Existing user tabs are **never** auto-closed.
-- **Tab Group session sandboxing (0 grey orphans)**: temporary sessions (`--session <slug>`) run inside a colored Chrome Tab Group; `detach`, idle timeout, and agent `Stop` Hooks close all session tabs (including `tab-new` and `window.open` child tabs), while `--keep-open` / `--foreground` preserves them and turns the group grey.
+- **Extension-managed TTL lifecycle & provenance popup**: temporary sessions (`--session <slug>`) run inside a colored Chrome Tab Group with MV3 `chrome.alarms` auto-expiry (default **15m** idle auto-close for `Temp Group`, **30m** idle auto-detach for `Keep Open` / `Existing Tab`). The extension popup shows which Agent, workspace, conversation ID, and optional `--label` owns each session, alongside a live countdown and one-click **Focus**, **Keep**, **+15m**, **Detach**, and **Close Group** controls.
 
 > Only requires **Node.js 18+** and **`@playwright/cli`** (zero npm dependencies, no Python, no `jq`).  
 > Legacy v2 (Microsoft Playwright Extension + `@all` remote-debugging CDP broker) is preserved on git tag `v2.0.0`.
@@ -43,12 +43,13 @@ pw-chrome configure --default-profile Work --protect Default --write
 
 # 2. Inspect and control existing tabs in a profile (0 tabs attached until --tab)
 pw-chrome tabs Work
-pw-chrome run Work --tab-match='GitHub' eval 'document.title'
+pw-chrome run Work --tab-match='GitHub' --label='PR check' eval 'document.title'
 pw-chrome detach Work --session=bridge-tab-work-<tabId>
 
-# 3. Run an isolated temporary Tab Group session (auto-cleaned on detach / stop-hook)
-pw-chrome run Work --session=order-check goto 'https://example.com'
+# 3. Run an isolated temporary Tab Group session (auto-cleaned on detach or 15m idle TTL)
+pw-chrome run Work --session=order-check --label='Order regression' goto 'https://example.com'
 pw-chrome run Work --session=order-check snapshot
+pw-chrome sessions
 pw-chrome detach Work --session=order-check --close-tabs
 ```
 
@@ -57,8 +58,8 @@ pw-chrome detach Work --session=order-check --close-tabs
 ```text
 extension/              # Companion MV3 Chrome extension ("PW Browser Bridge", not bundled in skill)
   manifest.json         # Minimal MV3 manifest (no <all_urls>)
-  background.js         # Native Messaging client + tabs/tabGroups/debugger relay
-  popup.html            # Light/Dark status, setup guide, Pause & per-tab Detach controls
+  background.js         # Native Messaging client + tabs/tabGroups/debugger relay + chrome.alarms TTL sweep
+  popup.html            # Light/Dark session cards with provenance, live countdowns, Keep/+15m/Detach/Close
   popup.js
   icons/                # 16/32/48/128 PNG icons (icon-128 complies with CWS 96x96 + 16px pad)
 skills/pw-chrome/       # Lightweight Agent Skill installed via `npx skills add` (zero binaries)
@@ -66,10 +67,10 @@ skills/pw-chrome/       # Lightweight Agent Skill installed via `npx skills add`
   references/
     setup.md
   scripts/
-    pw-chrome.mjs       # Unified v3 Bridge-only CLI (auto-launch, tabs, run, endpoint, detach, stop-hook)
+    pw-chrome.mjs       # Unified v3 Bridge-only CLI (auto-launch, tabs, sessions, run, endpoint, detach, cleanup)
     native-host.mjs     # Chrome Native Messaging stdio host & per-profile single-tab CDP proxy
     lib/
-      ipc.mjs           # Zero-dependency RFC 6455 WebSocket, Unix socket HTTP RPC, tab filtering
+      ipc.mjs           # Zero-dependency RFC 6455 WebSocket, Unix socket HTTP RPC, duration parsing, tab filtering
 scripts/
   pack-cws.mjs          # Automated Chrome Web Store preflight validator & key-stripped ZIP packager
 tests/pw-chrome/

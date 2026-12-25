@@ -43,6 +43,7 @@ function createFakeExtensionHarness(server, initialTabs) {
   const tabs = new Map(initialTabs.map((t) => [t.tabId, { ...t }]));
   const attached = new Set();
   const ownedBySession = new Map();
+  const sessions = new Map();
   const cdpCalls = [];
   const hostMessages = [];
   let nextTabId = 5000;
@@ -59,6 +60,37 @@ function createFakeExtensionHarness(server, initialTabs) {
 
     try {
       switch (method) {
+        case "session.upsert": {
+          const prev = sessions.get(params.session) || {};
+          const next = { ...prev, ...params };
+          sessions.set(params.session, next);
+          replyOk({ ok: true, session: next });
+          return;
+        }
+        case "session.setPolicy": {
+          const rec = sessions.get(params.session);
+          if (rec && rec.mode !== "existing-tab" && typeof params.closeOnDisconnect === "boolean") {
+            rec.closeOnDisconnect = params.closeOnDisconnect;
+            rec.mode = params.closeOnDisconnect ? "temp-group" : "keep-open";
+          }
+          replyOk({ ok: true, updated: Boolean(rec) });
+          return;
+        }
+        case "session.markDetached": {
+          const rec = sessions.get(params.session);
+          if (rec) rec.deferredClose = true;
+          replyOk({ ok: true });
+          return;
+        }
+        case "session.clearMeta": {
+          sessions.delete(params.session);
+          replyOk({ ok: true });
+          return;
+        }
+        case "session.list": {
+          replyOk({ sessions: [...sessions.values()] });
+          return;
+        }
         case "tabs.list":
           replyOk({
             tabs: [...tabs.values()].map((t) => ({
@@ -123,6 +155,7 @@ function createFakeExtensionHarness(server, initialTabs) {
               closed.push(tid);
             }
           }
+          sessions.delete(params.session);
           replyOk({ closed });
           return;
         }
@@ -134,6 +167,7 @@ function createFakeExtensionHarness(server, initialTabs) {
               if (t) t.groupColor = "grey";
             }
           }
+          sessions.delete(params.session);
           replyOk({ ok: true });
           return;
         }
@@ -182,7 +216,7 @@ function createFakeExtensionHarness(server, initialTabs) {
     }
   }
 
-  return { tabs, attached, ownedBySession, cdpCalls, hostMessages, handleFromHost };
+  return { tabs, attached, ownedBySession, sessions, cdpCalls, hostMessages, handleFromHost };
 }
 
 async function wsRpc(ws, payload) {
@@ -226,25 +260,36 @@ await test("Native Messaging binary framing handles split chunks and UTF-8", asy
   assert.deepEqual(received, [m1, m2]);
 });
 
-// 2. stripUrlQuery handles chrome:// and about: URLs cleanly
-await test("stripUrlQuery preserves chrome:// and about: URLs without null/", async () => {
+// 2. stripUrlQuery & parseDurationMs
+await test("stripUrlQuery and parseDurationMs handle edge cases cleanly", async () => {
   assert.equal(brokerMod.stripUrlQuery("https://example.com/a/b?token=secret#frag"), "https://example.com/a/b");
   assert.equal(brokerMod.stripUrlQuery("chrome://newtab/"), "chrome://newtab/");
   assert.equal(brokerMod.stripUrlQuery("chrome://inspect/#remote-debugging"), "chrome://inspect/");
   assert.equal(brokerMod.stripUrlQuery("about:blank"), "about:blank");
+
+  assert.equal(brokerMod.parseDurationMs("0"), 0);
+  assert.equal(brokerMod.parseDurationMs("900000"), 900000);
+  assert.equal(brokerMod.parseDurationMs("15m"), 900000);
+  assert.equal(brokerMod.parseDurationMs("30m"), 1800000);
+  assert.equal(brokerMod.parseDurationMs("1h30m"), 5400000);
+  assert.equal(brokerMod.parseDurationMs("90s"), 90000);
+  assert.throws(() => brokerMod.parseDurationMs("abc"), /invalid duration/i);
 });
 
 // 3. Extension lives at repo root `extension/` (NOT bundled inside `skills/pw-chrome/`) & matches BRIDGE_EXT_ID
-await test("extension lives at repo root (not inside skill), has deterministic BRIDGE_EXT_ID and no <all_urls>", async () => {
+await test("extension lives at repo root (not inside skill), has v0.2.0 alarms + deterministic BRIDGE_EXT_ID and no <all_urls>", async () => {
   assert.equal(fs.existsSync(path.join(repoRoot, "skills/pw-chrome/extension")), false, "extension must not be bundled inside skills/pw-chrome/");
   const manifestPath = path.join(repoRoot, "extension/manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.version, "0.2.0");
   assert.ok(!manifest.host_permissions, "should not request host_permissions / <all_urls>");
   assert.ok(manifest.permissions.includes("debugger"));
   assert.ok(manifest.permissions.includes("nativeMessaging"));
   assert.ok(manifest.permissions.includes("tabs"));
   assert.ok(manifest.permissions.includes("tabGroups"));
+  assert.ok(manifest.permissions.includes("storage"));
+  assert.ok(manifest.permissions.includes("alarms"));
 
   const der = Buffer.from(manifest.key, "base64");
   const hex = crypto.createHash("sha256").update(der).digest("hex").slice(0, 32);
@@ -476,22 +521,342 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
       tabGroup: true,
       background: true,
       closeOnDisconnect: true,
+      meta: { agent: "antigravity", conversationId: "conv-flip-1", workspace: "pw-chrome", label: "Keep sync", ttlMs: 900000 },
     });
+    assert.ok(!sessProxy3.wsUrl.includes("conv-flip-1"), "provenance must never leak into WS URL query string");
     const ws3 = await brokerMod.wsConnect(sessProxy3.wsUrl);
     await wsRpc(ws3, { id: 20, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
-    const pol = await hostMod.bridgeRpc(live[0], "POST", "/session-policy", {
+
+    // Simulate user clicking "Keep" in Extension Popup -> session.updated syncs proxy.closeOnDisconnect=false!
+    await server.handleExtensionMessage({
+      type: "session.updated",
       session: "temp-flip-keep",
+      mode: "keep-open",
       closeOnDisconnect: false,
+      closeOnExpire: false,
     });
-    assert.equal(pol.updated, 1);
-    ws3.close(1000, "keep open override");
+    ws3.close(1000, "keep open via popup");
     await new Promise((r) => setTimeout(r, 80));
-    assert.ok(harness.tabs.has(sessProxy3.target.tabId), "flipped session-policy must preserve tab");
+    assert.ok(harness.tabs.has(sessProxy3.target.tabId), "Popup Keep (session.updated) must preserve tab on disconnect");
     assert.equal(harness.tabs.get(sessProxy3.target.tabId).groupColor, "grey");
+
+    // Simulate user clicking "+15m" in Extension Popup -> WS idle disconnect calls session.markDetached instead of closing!
+    const sessProxy4 = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      create: true,
+      url: "https://example.test/extend",
+      session: "temp-extended",
+      color: "green",
+      tabGroup: true,
+      background: true,
+      closeOnDisconnect: true,
+      meta: { agent: "claude", conversationId: "conv-ext-1", workspace: "repo", ttlMs: 900000 },
+    });
+    const ws4 = await brokerMod.wsConnect(sessProxy4.wsUrl);
+    await wsRpc(ws4, { id: 21, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    await server.handleExtensionMessage({
+      type: "session.updated",
+      session: "temp-extended",
+      mode: "temp-group",
+      closeOnDisconnect: true,
+      closeOnExpire: true,
+      expiresAt: Date.now() + 900000,
+      userExtendedUntil: Date.now() + 900000,
+    });
+    ws4.close(1000, "playwright idle");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(harness.tabs.has(sessProxy4.target.tabId), "+15m extension must defer tab close on WS idle disconnect");
+    assert.equal(harness.sessions.get("temp-extended")?.deferredClose, true);
+
+    // Explicit /session-close still closes the deferred session cleanly
+    await hostMod.bridgeRpc(live[0], "POST", "/session-close", { session: "temp-extended", closeTabs: true });
+    assert.ok(!harness.tabs.has(sessProxy4.target.tabId));
+
+    // Existing-tab protection at /session-policy and /session-close
+    const existProxy = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      tab: 1077,
+      session: "bridge-tab-test-1077",
+      background: true,
+      meta: { agent: "codex", conversationId: "conv-ex-1", workspace: "myconfig", ttlMs: 1800000 },
+    });
+    assert.equal(existProxy.mode, "existing-tab");
+    const sessSnap = await hostMod.bridgeRpc(live[0], "GET", "/sessions");
+    assert.ok(sessSnap.sessions.some((s) => s.session === "bridge-tab-test-1077" && s.agent === "codex"));
+    await assert.rejects(
+      hostMod.bridgeRpc(live[0], "POST", "/session-policy", { session: "bridge-tab-test-1077", closeOnDisconnect: true }),
+      /refusing closeOnDisconnect=true/i
+    );
+    await assert.rejects(
+      hostMod.bridgeRpc(live[0], "POST", "/session-close", { session: "bridge-tab-test-1077", closeTabs: true }),
+      /refusing closeTabs/i
+    );
+    await hostMod.bridgeRpc(live[0], "POST", "/session-close", { session: "bridge-tab-test-1077", closeTabs: false });
+    assert.ok(harness.tabs.has(1077), "existing tab 1077 must remain untouched");
   } finally {
     await server.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+// 4b. Extension Service Worker (extension/background.js) direct lifecycle, provenance, Keep/+15m/Close, and chrome.alarms TTL sweep
+await test("extension/background.js tracks provenance, handles Keep/+15m/Close, refuses closing existing-tab, and sweeps expired TTLs via chrome.alarms", async () => {
+  const vm = await import("node:vm");
+  const bgSource = fs.readFileSync(path.join(repoRoot, "extension/background.js"), "utf8");
+
+  const localStore = {};
+  const sessionStore = {};
+  const tabs = new Map([
+    [101, { id: 101, windowId: 1, index: 0, active: true, title: "User Inbox", url: "https://mail.example.test/", groupId: -1 }],
+  ]);
+  const groups = new Map();
+  const alarms = new Map();
+  const attached = new Set();
+  const hostOutbox = [];
+  let nextTabId = 200;
+  let nextGroupId = 50;
+
+  let onMessageHandler = null;
+  let onAlarmHandler = null;
+  let portMessageHandler = null;
+
+  const mockChrome = {
+    runtime: {
+      id: hostMod.BRIDGE_EXT_ID,
+      lastError: null,
+      getManifest: () => ({ version: "0.2.0" }),
+      connectNative: () => ({
+        postMessage: (m) => hostOutbox.push(m),
+        disconnect: () => {},
+        onMessage: { addListener: (fn) => { portMessageHandler = fn; } },
+        onDisconnect: { addListener: () => {} },
+      }),
+      onMessage: { addListener: (fn) => { onMessageHandler = fn; } },
+      onStartup: { addListener: () => {} },
+      onInstalled: { addListener: () => {} },
+    },
+    storage: {
+      local: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) out[k] = localStore[k];
+          return out;
+        },
+        set: async (obj) => { Object.assign(localStore, obj); },
+      },
+      session: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) out[k] = sessionStore[k];
+          return out;
+        },
+        set: async (obj) => { Object.assign(sessionStore, obj); },
+      },
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setBadgeTextColor: async () => {},
+    },
+    alarms: {
+      create: (name, info) => { alarms.set(name, info); },
+      clear: async (name) => { alarms.delete(name); },
+      onAlarm: { addListener: (fn) => { onAlarmHandler = fn; } },
+    },
+    tabs: {
+      query: async (q = {}) => {
+        const list = [...tabs.values()];
+        if (q.groupId !== undefined) return list.filter((t) => t.groupId === q.groupId);
+        return list;
+      },
+      get: async (id) => {
+        const t = tabs.get(id);
+        if (!t) throw new Error(`no tab ${id}`);
+        return t;
+      },
+      create: async (opts) => {
+        const id = nextTabId++;
+        const t = { id, windowId: 1, index: tabs.size, active: Boolean(opts.active), title: "New Tab", url: opts.url || "about:blank", groupId: -1 };
+        tabs.set(id, t);
+        return t;
+      },
+      update: async (id, patch) => {
+        const t = tabs.get(id);
+        if (!t) throw new Error(`no tab ${id}`);
+        Object.assign(t, patch);
+        return t;
+      },
+      remove: async (id) => { tabs.delete(id); },
+      group: async ({ groupId, tabIds }) => {
+        const gid = groupId ?? nextGroupId++;
+        if (!groups.has(gid)) groups.set(gid, { id: gid, windowId: 1, title: "", color: "blue" });
+        for (const tid of tabIds) {
+          const t = tabs.get(tid);
+          if (t) t.groupId = gid;
+        }
+        return gid;
+      },
+      onCreated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
+    },
+    tabGroups: {
+      get: async (id) => groups.get(id),
+      query: async () => [...groups.values()],
+      update: async (id, patch) => {
+        const g = groups.get(id);
+        if (g) Object.assign(g, patch);
+        return g;
+      },
+      onRemoved: { addListener: () => {} },
+    },
+    windows: {
+      update: async () => ({}),
+    },
+    debugger: {
+      getTargets: async () => [],
+      attach: async ({ tabId }) => { attached.add(tabId); },
+      detach: async ({ tabId }) => { attached.delete(tabId); },
+      sendCommand: async ({ tabId }, method) => {
+        if (method === "Target.getTargetInfo") return { targetInfo: { targetId: `T-${tabId}`, type: "page" } };
+        return {};
+      },
+      onEvent: { addListener: () => {} },
+      onDetach: { addListener: () => {} },
+    },
+  };
+
+  const sandbox = {
+    chrome: mockChrome,
+    crypto,
+    navigator: { userAgent: "TestChrome/130" },
+    setTimeout,
+    clearTimeout,
+    console,
+    Date,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Error,
+  };
+  vm.runInNewContext(bgSource, sandbox, { filename: "extension/background.js" });
+  await new Promise((r) => setTimeout(r, 30));
+
+  let reqId = 1;
+  const hostReq = async (method, params) => {
+    const id = reqId++;
+    const before = hostOutbox.length;
+    portMessageHandler({ type: "req", id, method, params });
+    for (let i = 0; i < 40; i++) {
+      const hit = hostOutbox.slice(before).find((m) => m.type === "res" && m.id === id);
+      if (hit) {
+        if (!hit.ok) throw new Error(hit.error?.message || "err");
+        return hit.result;
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`timeout waiting for ${method}`);
+  };
+  const popupReq = (msg) =>
+    new Promise((resolve) => onMessageHandler(msg, { id: hostMod.BRIDGE_EXT_ID }, resolve));
+
+  // 1. Create temp-group session + upsert provenance + attach + send CDP command
+  const created = await hostReq("tabs.create", { url: "https://example.com", session: "temp-ui", color: "purple" });
+  await hostReq("session.upsert", {
+    session: "temp-ui",
+    mode: "temp-group",
+    color: "purple",
+    closeOnDisconnect: true,
+    agent: "antigravity",
+    subagent: true,
+    conversationId: "9deea060-1234",
+    workspace: "myconfig",
+    label: "Check popup",
+    ttlMs: 900000,
+    tabId: created.tabId,
+  });
+  await hostReq("cdp.attach", { tabId: created.tabId, session: "temp-ui" });
+  await hostReq("cdp.send", { tabId: created.tabId, method: "Page.navigate", params: { url: "https://example.com" } });
+
+  // 2. Register existing-tab session on tab 101
+  await hostReq("session.upsert", {
+    session: "bridge-tab-test-101",
+    mode: "existing-tab",
+    closeOnDisconnect: false,
+    agent: "claude",
+    conversationId: "claude-abc123",
+    workspace: "wallet",
+    ttlMs: 1800000,
+    tabId: 101,
+  });
+  await hostReq("cdp.attach", { tabId: 101, session: "bridge-tab-test-101" });
+
+  // 3. Popup state contains both sessions with full provenance & lastMethod & scheduled alarms
+  let state = await popupReq({ type: "popup.getState" });
+  assert.equal(state.ok, true);
+  assert.equal(state.sessions.length, 2);
+  const sTemp = state.sessions.find((s) => s.session === "temp-ui");
+  const sExist = state.sessions.find((s) => s.session === "bridge-tab-test-101");
+  assert.equal(sTemp.agent, "antigravity");
+  assert.equal(sTemp.subagent, true);
+  assert.equal(sTemp.conversationId, "9deea060-1234");
+  assert.equal(sTemp.label, "Check popup");
+  assert.equal(sTemp.lastMethod, "Page.navigate");
+  assert.equal(sTemp.mode, "temp-group");
+  assert.ok(alarms.has("pw-chrome-ttl-sweep"), "chrome.alarms must schedule TTL sweep");
+  assert.equal(sExist.mode, "existing-tab");
+
+  // 4. Popup refuses Close Session on existing-tab!
+  const closeExistRes = await popupReq({ type: "popup.closeSession", session: "bridge-tab-test-101" });
+  assert.equal(closeExistRes.ok, false);
+  assert.ok(tabs.has(101), "existing user tab must NEVER be closed");
+
+  // 5. Popup +15m extends expiresAt and notifies host via session.updated
+  const beforeExp = sTemp.expiresAt;
+  const extRes = await popupReq({ type: "popup.extendSession", session: "temp-ui", deltaMs: 900000 });
+  assert.equal(extRes.ok, true);
+  assert.ok(extRes.expiresAt >= beforeExp + 899000);
+  assert.ok(hostOutbox.some((m) => m.type === "session.updated" && m.session === "temp-ui" && m.userExtendedUntil >= extRes.expiresAt));
+
+  // 6. Popup Keep flips temp-ui -> keep-open and notifies host closeOnDisconnect=false
+  const keepRes = await popupReq({ type: "popup.keepSession", session: "temp-ui" });
+  assert.equal(keepRes.ok, true);
+  assert.ok(hostOutbox.some((m) => m.type === "session.updated" && m.session === "temp-ui" && m.mode === "keep-open" && m.closeOnDisconnect === false));
+
+  // 7. Create a short-TTL temp session and verify chrome.alarms sweeps & closes ONLY it (preserving tab 101 & kept temp-ui!)
+  const expTab = await hostReq("tabs.create", { url: "https://expire.test", session: "temp-expiring", color: "red" });
+  await hostReq("session.upsert", {
+    session: "temp-expiring",
+    mode: "temp-group",
+    closeOnDisconnect: true,
+    agent: "codex",
+    ttlMs: 10,
+    tabId: expTab.tabId,
+  });
+  await hostReq("cdp.attach", { tabId: expTab.tabId, session: "temp-expiring" });
+  await new Promise((r) => setTimeout(r, 30));
+  onAlarmHandler({ name: "pw-chrome-ttl-sweep" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(!tabs.has(expTab.tabId), "expired temp-group tab must be closed automatically by alarm sweep");
+  assert.ok(tabs.has(created.tabId), "kept session tab must NOT be closed");
+  assert.ok(tabs.has(101), "existing user tab must NOT be closed");
+
+  // 8. Existing-tab expiry detaches debugger ONLY, never closes tab 101!
+  await hostReq("session.setPolicy", { session: "bridge-tab-test-101", ttlMs: 10 });
+  await new Promise((r) => setTimeout(r, 30));
+  onAlarmHandler({ name: "pw-chrome-ttl-sweep" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(!attached.has(101), "expired existing-tab must detach debugger");
+  assert.ok(tabs.has(101), "expired existing-tab must NEVER close user tab");
+
+  // Clean up remaining timer
+  await popupReq({ type: "popup.closeSession", session: "temp-ui" });
+  assert.ok(!tabs.has(created.tabId));
+  assert.equal(alarms.size, 0, "alarms must be cleared when no active sessions remain");
 });
 
 // 5. CLI integration: bridge install/status/uninstall + pw-chrome tabs Test + guardrails

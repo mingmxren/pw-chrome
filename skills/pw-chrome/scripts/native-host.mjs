@@ -452,6 +452,8 @@ export class BridgeServer extends EventEmitter {
     this._proxiesByTab = new Map();
     // tabId -> { targetInfo }
     this._attachedTabs = new Map();
+    // sessionName -> SessionRecord mirror (kept in sync with extension)
+    this._sessionMeta = new Map();
     this._autoBindTimers = [];
   }
 
@@ -592,6 +594,47 @@ export class BridgeServer extends EventEmitter {
           p.handleExtensionDetached(tabId, "target_closed");
         }
       }
+      return;
+    }
+
+    if (msg.type === "session.updated") {
+      const sname = String(msg.session || "");
+      if (!sname) return;
+      const prev = this._sessionMeta.get(sname) || { session: sname };
+      const next = {
+        ...prev,
+        ...(msg.mode ? { mode: String(msg.mode) } : {}),
+        ...(typeof msg.closeOnDisconnect === "boolean" ? { closeOnDisconnect: msg.closeOnDisconnect } : {}),
+        ...(typeof msg.closeOnExpire === "boolean" ? { closeOnExpire: msg.closeOnExpire } : {}),
+        ...(msg.expiresAt !== undefined ? { expiresAt: msg.expiresAt } : {}),
+        ...(Number.isFinite(Number(msg.userExtendedUntil))
+          ? { userExtendedUntil: Number(msg.userExtendedUntil) }
+          : {}),
+      };
+      this._sessionMeta.set(sname, next);
+      for (const p of this._proxyClients) {
+        if (p.sessionName === sname) {
+          if (msg.mode) p.mode = String(msg.mode);
+          if (typeof msg.closeOnDisconnect === "boolean") p.closeOnDisconnect = msg.closeOnDisconnect;
+          if (Number.isFinite(Number(msg.userExtendedUntil))) {
+            p.userExtendedUntil = Number(msg.userExtendedUntil);
+          }
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "session.closed") {
+      const sname = String(msg.session || "");
+      if (!sname) return;
+      this._sessionMeta.delete(sname);
+      for (const p of [...this._proxyClients]) {
+        if (p.sessionName === sname) {
+          p.closedByExtension = true;
+          if (!p.ws.closed) p.ws.close(1000, String(msg.reason || "closed by extension"));
+        }
+      }
+      return;
     }
   }
 
@@ -736,6 +779,7 @@ export class BridgeServer extends EventEmitter {
   proxyWsUrlForTab(tabId, opts = {}) {
     const qs = new URLSearchParams();
     if (opts.session) qs.set("session", String(opts.session));
+    if (opts.mode) qs.set("mode", String(opts.mode));
     if (opts.closeOnDisconnect) qs.set("closeOnDisconnect", "1");
     if (opts.background) qs.set("background", "1");
     if (opts.color) qs.set("color", String(opts.color));
@@ -756,7 +800,10 @@ export class BridgeServer extends EventEmitter {
     const existing = this._attachedTabs.get(id);
     if (existing) return existing;
 
-    const res = await this.requestExtension("cdp.attach", { tabId: id });
+    const res = await this.requestExtension("cdp.attach", {
+      tabId: id,
+      session: proxy?.sessionName || "",
+    });
     const entry = {
       tabId: id,
       targetInfo: res.targetInfo || {
@@ -834,9 +881,22 @@ export class BridgeServer extends EventEmitter {
     }
     const ws = wsAcceptUpgrade(req, socket, head);
     if (!ws) return;
+    const sessionName = parsed.searchParams.get("session") || "";
+    const qsClose = parsed.searchParams.get("closeOnDisconnect") === "1";
+    const qsMode = parsed.searchParams.get("mode") || (qsClose ? "temp-group" : sessionName ? "keep-open" : "existing-tab");
+    const knownMeta = sessionName ? this._sessionMeta.get(sessionName) : null;
+    const mode = knownMeta?.mode || qsMode;
+    const closeOnDisconnect =
+      mode === "existing-tab"
+        ? false
+        : typeof knownMeta?.closeOnDisconnect === "boolean"
+          ? knownMeta.closeOnDisconnect
+          : qsClose;
     const proxy = new BridgeSingleTabProxy(this, ws, tabId, {
-      sessionName: parsed.searchParams.get("session") || "",
-      closeOnDisconnect: parsed.searchParams.get("closeOnDisconnect") === "1",
+      sessionName,
+      mode,
+      closeOnDisconnect,
+      userExtendedUntil: Number(knownMeta?.userExtendedUntil || 0),
       background: parsed.searchParams.get("background") === "1",
       color: parsed.searchParams.get("color") || "",
       tabGroup: parsed.searchParams.get("tabGroup") !== "0",
@@ -872,6 +932,23 @@ export class BridgeServer extends EventEmitter {
 
       if (req.method === "GET" && parsed.pathname === "/status") {
         reply(200, this.statusSummary());
+        return;
+      }
+
+      if (req.method === "GET" && parsed.pathname === "/sessions") {
+        let sessions = [];
+        try {
+          const res = await this.requestExtension("session.list", {});
+          if (Array.isArray(res?.sessions)) sessions = res.sessions;
+        } catch {
+          sessions = [...this._sessionMeta.values()];
+        }
+        reply(200, {
+          ok: true,
+          profileDir: this.binding?.profileDir || "",
+          profileName: this.binding?.profileName || "",
+          sessions,
+        });
         return;
       }
 
@@ -968,14 +1045,37 @@ export class BridgeServer extends EventEmitter {
       }
 
       if (req.method === "POST" && parsed.pathname === "/proxy-url") {
+        const callerMeta = jsonBody.meta && typeof jsonBody.meta === "object" ? jsonBody.meta : {};
         if (jsonBody.create) {
+          const session = String(jsonBody.session || "");
+          const closeOnDisconnect = Boolean(jsonBody.closeOnDisconnect);
+          const mode = closeOnDisconnect ? "temp-group" : "keep-open";
           const created = await this.requestExtension("tabs.create", {
             url: jsonBody.url || "about:blank",
             active: jsonBody.background === false,
-            session: jsonBody.session || "",
+            session,
             color: jsonBody.color || "",
             tabGroup: jsonBody.tabGroup !== false,
           });
+          if (session) {
+            const now = Date.now();
+            const ttlMs = Number.isFinite(Number(callerMeta.ttlMs)) ? Math.max(0, Number(callerMeta.ttlMs)) : 0;
+            const metaPayload = {
+              ...callerMeta,
+              session,
+              mode,
+              color: jsonBody.color || "",
+              tabGroup: jsonBody.tabGroup !== false,
+              closeOnDisconnect,
+              tabId: created.tabId,
+              tabIds: [created.tabId],
+              createdAt: now,
+              lastActivityAt: now,
+              expiresAt: ttlMs > 0 ? now + ttlMs : null,
+            };
+            this._sessionMeta.set(session, metaPayload);
+            await this.requestExtension("session.upsert", metaPayload).catch(() => {});
+          }
           const target = {
             index: -1,
             tabId: created.tabId,
@@ -988,10 +1088,13 @@ export class BridgeServer extends EventEmitter {
           reply(200, {
             ok: true,
             created: true,
+            session,
+            mode,
             target,
             wsUrl: this.proxyWsUrlForTab(created.tabId, {
-              session: jsonBody.session || "",
-              closeOnDisconnect: Boolean(jsonBody.closeOnDisconnect),
+              session,
+              mode,
+              closeOnDisconnect,
               background: jsonBody.background !== false,
               color: jsonBody.color || "",
               tabGroup: jsonBody.tabGroup !== false,
@@ -1002,12 +1105,40 @@ export class BridgeServer extends EventEmitter {
         const allTabs = await this.listNormalizedTabs({ keepQuery: false });
         const target = resolveBridgeTarget(allTabs, jsonBody);
         const { rawUrl: _r, ...clean } = target;
+        let session = String(jsonBody.session || "");
+        if (!session && jsonBody.sessionBase) {
+          const scope = String(jsonBody.conversationScope || "");
+          const prefix = `bridge-tab-${jsonBody.sessionBase}-${target.tabId}`;
+          session = scope ? `${prefix}-${scope}` : prefix;
+        }
+        if (session) {
+          const now = Date.now();
+          const ttlMs = Number.isFinite(Number(callerMeta.ttlMs)) ? Math.max(0, Number(callerMeta.ttlMs)) : 0;
+          const metaPayload = {
+            ...callerMeta,
+            session,
+            mode: "existing-tab",
+            color: "",
+            tabGroup: false,
+            closeOnDisconnect: false,
+            tabId: target.tabId,
+            tabIds: [target.tabId],
+            createdAt: now,
+            lastActivityAt: now,
+            expiresAt: ttlMs > 0 ? now + ttlMs : null,
+          };
+          this._sessionMeta.set(session, metaPayload);
+          await this.requestExtension("session.upsert", metaPayload).catch(() => {});
+        }
         reply(200, {
           ok: true,
           created: false,
+          session,
+          mode: "existing-tab",
           target: clean,
           wsUrl: this.proxyWsUrlForTab(target.tabId, {
-            session: "",
+            session,
+            mode: "existing-tab",
             closeOnDisconnect: false,
             background: jsonBody.background !== false,
           }),
@@ -1021,13 +1152,32 @@ export class BridgeServer extends EventEmitter {
           reply(400, { ok: false, error: "session name required" });
           return;
         }
+        const known = this._sessionMeta.get(session);
+        if (known?.mode === "existing-tab" && jsonBody.closeOnDisconnect === true) {
+          reply(400, { ok: false, error: `refusing closeOnDisconnect=true on existing-tab session '${session}'` });
+          return;
+        }
         let updated = 0;
         for (const proxy of this._proxyClients) {
-          if (proxy.sessionName === session && typeof jsonBody.closeOnDisconnect === "boolean") {
-            proxy.closeOnDisconnect = jsonBody.closeOnDisconnect;
+          if (proxy.sessionName === session) {
+            if (proxy.mode === "existing-tab" && jsonBody.closeOnDisconnect === true) continue;
+            if (typeof jsonBody.closeOnDisconnect === "boolean") {
+              proxy.closeOnDisconnect = jsonBody.closeOnDisconnect;
+              proxy.mode = jsonBody.closeOnDisconnect ? "temp-group" : "keep-open";
+            }
+            if (jsonBody.forceClose) proxy.userExtendedUntil = 0;
             updated++;
           }
         }
+        if (known && known.mode !== "existing-tab" && typeof jsonBody.closeOnDisconnect === "boolean") {
+          known.closeOnDisconnect = jsonBody.closeOnDisconnect;
+          known.mode = jsonBody.closeOnDisconnect ? "temp-group" : "keep-open";
+        }
+        await this.requestExtension("session.setPolicy", {
+          session,
+          closeOnDisconnect: jsonBody.closeOnDisconnect,
+          ttlMs: jsonBody.ttlMs,
+        }).catch(() => {});
         reply(200, { ok: true, updated });
         return;
       }
@@ -1038,6 +1188,22 @@ export class BridgeServer extends EventEmitter {
           reply(400, { ok: false, error: "session name required" });
           return;
         }
+        const known = this._sessionMeta.get(session);
+        const isExisting = jsonBody.mode === "existing-tab" || known?.mode === "existing-tab";
+        if (isExisting) {
+          if (jsonBody.closeTabs === true) {
+            reply(400, { ok: false, error: `refusing closeTabs on existing-tab session '${session}'` });
+            return;
+          }
+          this._sessionMeta.delete(session);
+          await this.requestExtension("session.clearMeta", { session }).catch(() => {});
+          reply(200, { ok: true, closed: [] });
+          return;
+        }
+        for (const proxy of this._proxyClients) {
+          if (proxy.sessionName === session) proxy.userExtendedUntil = 0;
+        }
+        this._sessionMeta.delete(session);
         if (jsonBody.closeTabs !== false) {
           const out = await this.requestExtension("session.closeTabs", { session });
           reply(200, { ok: true, closed: out.closed || [] });
@@ -1146,14 +1312,30 @@ export function resolveBridgeTarget(tabs, { tab, match, url, title }) {
 }
 
 class BridgeSingleTabProxy {
-  constructor(server, ws, initialTabId, { sessionName = "", closeOnDisconnect = false, background = true, color = "", tabGroup = true } = {}) {
+  constructor(
+    server,
+    ws,
+    initialTabId,
+    {
+      sessionName = "",
+      mode = "",
+      closeOnDisconnect = false,
+      userExtendedUntil = 0,
+      background = true,
+      color = "",
+      tabGroup = true,
+    } = {}
+  ) {
     this.server = server;
     this.ws = ws;
     this.sessionName = sessionName;
-    this.closeOnDisconnect = closeOnDisconnect;
+    this.mode = mode || (closeOnDisconnect ? "temp-group" : sessionName ? "keep-open" : "existing-tab");
+    this.closeOnDisconnect = this.mode === "existing-tab" ? false : closeOnDisconnect;
+    this.userExtendedUntil = Number(userExtendedUntil || 0);
     this.background = background;
     this.color = color;
     this.tabGroup = tabGroup;
+    this.closedByExtension = false;
 
     this.allowedTabIds = new Set([Number(initialTabId)]);
     // rootSessionId -> tabId
@@ -1449,10 +1631,21 @@ class BridgeSingleTabProxy {
       await this.server.releaseTabAttach(tid, this).catch(() => {});
     }
 
-    if (this.sessionName) {
-      if (this.closeOnDisconnect) {
-        await this.server.requestExtension("session.closeTabs", { session: this.sessionName }).catch(() => {});
+    if (!this.closedByExtension && this.sessionName) {
+      if (this.mode === "existing-tab") {
+        // Existing user tabs are NEVER auto-closed; clear transient session metadata only.
+        this.server._sessionMeta.delete(this.sessionName);
+        await this.server.requestExtension("session.clearMeta", { session: this.sessionName }).catch(() => {});
+      } else if (this.closeOnDisconnect) {
+        if (this.userExtendedUntil > Date.now()) {
+          // User extended TTL (+15m) in Popup: detach debugger now and let Extension's alarm close at expiresAt.
+          await this.server.requestExtension("session.markDetached", { session: this.sessionName }).catch(() => {});
+        } else {
+          this.server._sessionMeta.delete(this.sessionName);
+          await this.server.requestExtension("session.closeTabs", { session: this.sessionName }).catch(() => {});
+        }
       } else {
+        this.server._sessionMeta.delete(this.sessionName);
         await this.server.requestExtension("session.orphanGroup", { session: this.sessionName }).catch(() => {});
       }
     }

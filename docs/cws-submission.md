@@ -33,7 +33,8 @@ make pack-cws
   - **`debugger`**: Required to attach Chrome DevTools Protocol (CDP) on demand to a single user-selected or session-created tab so local Playwright automation can inspect and interact with that tab, while leaving all other tabs unattached.
   - **`tabs`**: Required to list open tabs in the active profile, focus/open/close tabs requested by the local CLI, and inherit ownership of popup child tabs spawned inside temporary automation sessions.
   - **`tabGroups`**: Required to organize temporary automation tabs into a dedicated colored Tab Group (and turn kept-open groups grey upon detach) so automated tabs stay visually separated from the user's own tabs.
-  - **`storage`**: Required to persist a random local instance UUID, profile-identification probe nonce, and user Pause preference in `chrome.storage.local`, plus transient session tab ownership in `chrome.storage.session`.
+  - **`storage`**: Required to persist a random local instance UUID, profile-identification probe nonce, and user Pause preference in `chrome.storage.local`, plus transient session tab ownership, local caller metadata, and expiry timestamps in in-memory `chrome.storage.session`.
+  - **`alarms`**: Required to wake the MV3 Service Worker when a session's idle expiry timer elapses so temporary automation tabs are automatically detached and closed (and kept-open/existing tabs are automatically detached without closing) even after the Service Worker suspends or if the local CLI disconnects unexpectedly.
 
 - **Remote code certification:** `No, I am not using Remote code`
 - **Data usage disclosures:** Check **Does not collect or use user data** (zero remote transmission, zero analytics, strictly local stdio bridge on the user's own machine) and certify Limited Use compliance.
@@ -58,9 +59,10 @@ This extension is the companion Chrome bridge for the open-source local CLI `pw-
    - List tabs from terminal (0 tabs attached):
        node skills/pw-chrome/scripts/pw-chrome.mjs tabs <ProfileName>
    - Open a temporary controlled tab (requires `@playwright/cli` installed via `npm i -g @playwright/cli`):
-       node skills/pw-chrome/scripts/pw-chrome.mjs run <ProfileName> --session=review-test goto https://example.com
+       node skills/pw-chrome/scripts/pw-chrome.mjs run <ProfileName> --session=review-test --label="Review smoke" goto https://example.com
    - Verify Chrome displays its native debugging banner, the extension icon shows a blue dot on that tab,
-     and clicking the popup lists the attached tab with a working "Detach" / "Detach All" control.
+     and clicking the popup displays the session card with mode badge, caller provenance, live expiry countdown,
+     and working "Keep", "+15m", "Detach", "Close Group", and "Detach All" controls.
 ```
 
 > **Tip:** Attach a 60–90 second unlisted screen recording demonstrating Steps 1 & 2 to accelerate manual review of `debugger` + `nativeMessaging`.

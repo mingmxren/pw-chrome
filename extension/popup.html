@@ -9,17 +9,19 @@
       --bg: #f6f7f9;
       --surface: #ffffff;
       --surface-subtle: #f1f5f9;
+      --surface-hover: #e2e8f0;
       --border: rgba(15, 23, 42, 0.08);
       --border-strong: rgba(15, 23, 42, 0.14);
       --text: #0f172a;
       --text-secondary: #475569;
-      --text-muted: #94a3b8;
+      --text-muted: #64748b;
       --accent: #2563eb;
       --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.11);
       --ok-bg: rgba(16, 185, 129, 0.12);
       --ok-fg: #059669;
       --ok-dot: #10b981;
-      --warn-bg: rgba(245, 158, 11, 0.13);
+      --warn-bg: rgba(245, 158, 11, 0.14);
       --warn-fg: #b45309;
       --warn-dot: #f59e0b;
       --off-bg: rgba(100, 116, 139, 0.12);
@@ -36,17 +38,19 @@
         --bg: #0f1117;
         --surface: #171a23;
         --surface-subtle: #1e2330;
+        --surface-hover: #282f40;
         --border: rgba(255, 255, 255, 0.08);
         --border-strong: rgba(255, 255, 255, 0.14);
         --text: #f1f5f9;
         --text-secondary: #94a3b8;
-        --text-muted: #64748b;
+        --text-muted: #7c8ca3;
         --accent: #3b82f6;
         --accent-hover: #2563eb;
+        --accent-soft: rgba(59, 130, 246, 0.18);
         --ok-bg: rgba(16, 185, 129, 0.16);
         --ok-fg: #34d399;
         --ok-dot: #34d399;
-        --warn-bg: rgba(245, 158, 11, 0.16);
+        --warn-bg: rgba(245, 158, 11, 0.18);
         --warn-fg: #fbbf24;
         --warn-dot: #fbbf24;
         --off-bg: rgba(148, 163, 184, 0.14);
@@ -63,7 +67,7 @@
 
     body {
       margin: 0;
-      width: 312px;
+      width: 368px;
       padding: 14px;
       background: var(--bg);
       color: var(--text);
@@ -158,7 +162,7 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 12px;
+      padding: 9px 12px;
       box-shadow: var(--shadow-sm);
     }
 
@@ -168,7 +172,7 @@
       text-transform: uppercase;
       letter-spacing: 0.04em;
       color: var(--text-muted);
-      margin-bottom: 4px;
+      margin-bottom: 3px;
     }
 
     .stat-value-row {
@@ -178,7 +182,7 @@
     }
 
     .stat-value {
-      font-size: 20px;
+      font-size: 19px;
       font-weight: 700;
       letter-spacing: -0.03em;
       font-variant-numeric: tabular-nums;
@@ -201,7 +205,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 7px;
+      margin-bottom: 8px;
     }
 
     .card-label {
@@ -221,37 +225,217 @@
       border-radius: 5px;
     }
 
-    .attached-list {
+    .sessions-list {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 9px;
+      max-height: 380px;
+      overflow-y: auto;
     }
 
-    .attached-item {
+    .session-card {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+    }
+
+    .session-top {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 6px 8px;
-      background: var(--surface-subtle);
-      border-radius: 7px;
+      gap: 6px;
+      margin-bottom: 5px;
     }
 
-    .attached-info { min-width: 0; flex: 1; }
+    .session-id-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
 
-    .attached-title {
-      font-size: 12px;
-      font-weight: 500;
+    .group-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--accent);
+    }
+
+    .group-dot.existing {
+      background: transparent;
+      border: 2px solid var(--ok-dot);
+    }
+
+    .session-name {
+      font-size: 12.5px;
+      font-weight: 650;
       color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .mode-badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .mode-badge.temp-group { background: var(--accent-soft); color: var(--accent); }
+    .mode-badge.keep-open { background: var(--off-bg); color: var(--off-fg); }
+    .mode-badge.existing-tab { background: var(--ok-bg); color: var(--ok-fg); }
+
+    .ttl-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .ttl-chip.soon {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+      border-color: transparent;
+    }
+
+    .provenance-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      margin-bottom: 4px;
+    }
+
+    .meta-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      max-width: 150px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
-    .attached-sub {
+    .meta-pill.agent {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .meta-pill.conv-btn {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .meta-pill.conv-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .session-label-note {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .activity-line {
       font-size: 10.5px;
       color: var(--text-muted);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin-bottom: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tab-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 7px;
+    }
+
+    .session-tab {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 7px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+    }
+
+    .tab-focus-btn {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 1;
+      min-width: 0;
+      border: none;
+      background: transparent;
+      padding: 0;
+      text-align: left;
+      cursor: pointer;
+      color: inherit;
+      font-family: inherit;
+    }
+
+    .tab-focus-btn:hover .tab-title { color: var(--accent); }
+
+    .tab-state-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--accent);
+    }
+
+    .tab-state-dot.idle {
+      background: var(--off-dot);
+    }
+
+    .tab-text { min-width: 0; flex: 1; }
+
+    .tab-title {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: color 0.15s ease;
+    }
+
+    .tab-url {
+      font-size: 10px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .icon-btn {
@@ -270,6 +454,32 @@
     }
 
     .icon-btn:hover { background: var(--err-bg); color: var(--err-fg); }
+
+    .session-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .mini-btn {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .mini-btn:hover { background: var(--surface-hover); color: var(--text); }
+    .mini-btn.keep:hover { background: var(--ok-bg); color: var(--ok-fg); border-color: transparent; }
+    .mini-btn.danger:hover { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border); }
+    .mini-btn.spacer-right { margin-left: auto; }
 
     .setup-text {
       font-size: 11.5px;
@@ -372,7 +582,7 @@
       border: none;
       background: transparent;
       color: var(--text-muted);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 10.5px;
       padding: 2px 5px;
       border-radius: 5px;
@@ -408,20 +618,20 @@
       </div>
     </div>
     <div class="stat-card">
-      <div class="stat-label">Attached</div>
+      <div class="stat-label">Managed</div>
       <div class="stat-value-row">
         <span id="attachedCount" class="stat-value">0</span>
-        <span class="stat-sub">active</span>
+        <span id="managedSub" class="stat-sub">active</span>
       </div>
     </div>
   </section>
 
-  <section id="attachedCard" class="card hidden">
+  <section id="sessionsCard" class="card hidden">
     <div class="card-header">
-      <span class="card-label">Active Sessions</span>
+      <span class="card-label">Controlled Sessions</span>
       <span id="sessionCountChip" class="count-chip">0</span>
     </div>
-    <div id="attachedList" class="attached-list"></div>
+    <div id="sessionsList" class="sessions-list"></div>
   </section>
 
   <section id="setupCard" class="card hidden">
@@ -465,7 +675,7 @@
   </section>
 
   <footer class="footer">
-    <span id="footerMeta">Native Messaging · v0.1.0</span>
+    <span id="footerMeta">Native Messaging · v0.2.0</span>
     <button id="copyIdBtn" class="copy-id" type="button" title="Copy Extension ID">
       <span id="extIdShort">-</span>
     </button>

@@ -1,9 +1,10 @@
 /**
- * pw-chrome Bridge - Minimal auditable MV3 Service Worker.
+ * PW Browser Bridge (v0.2.0) - Auditable MV3 Service Worker.
  *
  * Connects to the local pw-chrome Native Messaging host (stdin/stdout pipe, no listening ports)
- * to expose per-profile tab inspection/control, Tab Group session sandboxing, and on-demand
- * single-tab chrome.debugger CDP relay without remote-debugging confirmation dialogs.
+ * to expose per-profile tab inspection/control, Tab Group session sandboxing, session provenance
+ * visibility, alarm-backed TTL expiry cleanup, and on-demand single-tab chrome.debugger CDP relay
+ * without remote-debugging confirmation dialogs.
  */
 
 const HOST_NAME = "io.mingmxren.pw_chrome";
@@ -11,6 +12,13 @@ const STORAGE_KEY_INSTANCE = "pwChromeInstanceId";
 const STORAGE_KEY_PROBE = "pwChromeProbe";
 const STORAGE_KEY_PAUSED = "pwChromePaused";
 const SESSION_KEY_OWNED = "pwChromeOwnedSessions";
+const SESSION_KEY_STATE = "pwChromeSessionState";
+
+const ALARM_SWEEP = "pw-chrome-ttl-sweep";
+const ALARM_NEXT = "pw-chrome-next-expire";
+const DEFAULT_TEMP_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_KEEP_TTL_MS = 30 * 60 * 1000;
+const EXTEND_STEP_MS = 15 * 60 * 1000;
 
 const NON_DEBUGGABLE_SCHEMES = [
   "chrome:",
@@ -33,6 +41,7 @@ const GROUP_COLORS = new Set([
   "cyan",
   "orange",
 ]);
+const VALID_MODES = new Set(["temp-group", "keep-open", "existing-tab"]);
 
 let port = null;
 let connected = false;
@@ -47,26 +56,53 @@ let probeNonce = "";
 let binding = null; // auto-detected by native-host: { profileDir, profileName }
 let paused = false;
 
-// tabId -> { targetInfo, attachedAt }
+// tabId -> { targetInfo, attachedAt, session }
 const attachedTabs = new Map();
 // tabId -> sessionName (ONLY tabs created by pw-chrome sessions, never pre-existing user tabs)
 const ownedTabSession = new Map();
 // sessionName -> { groupId, color }
 const sessionGroups = new Map();
+// sessionName -> SessionRecord (single source of truth for provenance, mode & TTL)
+const sessionMeta = new Map();
 // chunkId -> { total, received, parts }
 const incomingChunks = new Map();
 
 let groupQueue = Promise.resolve();
+let persistTimer = null;
+let expiryTimer = null;
 
 function isDebuggableUrl(url) {
   if (!url) return true;
   return !NON_DEBUGGABLE_SCHEMES.some((scheme) => String(url).startsWith(scheme));
 }
 
+function normalizeMode(raw, fallback = "temp-group") {
+  const s = String(raw || "").trim().toLowerCase();
+  if (VALID_MODES.has(s)) return s;
+  if (s === "bridge-tab") return "existing-tab";
+  if (s === "bridge-session") return fallback;
+  return fallback;
+}
+
+function defaultTtlForMode(mode) {
+  return mode === "temp-group" ? DEFAULT_TEMP_TTL_MS : DEFAULT_KEEP_TTL_MS;
+}
+
 function findSessionByGroupId(groupId) {
   if (groupId === undefined || groupId === null || groupId < 0) return "";
   for (const [session, entry] of sessionGroups.entries()) {
     if (entry.groupId === groupId) return session;
+  }
+  return "";
+}
+
+function findSessionForTab(tabId) {
+  const att = attachedTabs.get(tabId);
+  if (att?.session) return att.session;
+  const owned = ownedTabSession.get(tabId);
+  if (owned) return owned;
+  for (const [name, meta] of sessionMeta.entries()) {
+    if (Array.isArray(meta.tabIds) && meta.tabIds.includes(tabId)) return name;
   }
   return "";
 }
@@ -119,14 +155,420 @@ function setGlobalBadge() {
   }
 }
 
-async function persistOwnedState() {
+async function persistSessionState() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   try {
     const ownedTabs = [...ownedTabSession.entries()];
     const groups = [...sessionGroups.entries()];
+    const sessions = [...sessionMeta.entries()];
     await chrome.storage.session.set({
-      [SESSION_KEY_OWNED]: { ownedTabs, groups },
+      [SESSION_KEY_STATE]: { ownedTabs, groups, sessions },
     });
   } catch {}
+}
+
+function scheduleThrottledPersist() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void persistSessionState();
+  }, 4000);
+}
+
+function syncExpirySchedule() {
+  if (expiryTimer) {
+    clearTimeout(expiryTimer);
+    expiryTimer = null;
+  }
+
+  let earliest = Infinity;
+  for (const meta of sessionMeta.values()) {
+    if (Number.isFinite(meta.expiresAt) && meta.expiresAt > 0 && meta.expiresAt < earliest) {
+      earliest = meta.expiresAt;
+    }
+  }
+
+  if (!Number.isFinite(earliest)) {
+    chrome.alarms?.clear(ALARM_SWEEP).catch?.(() => {});
+    chrome.alarms?.clear(ALARM_NEXT).catch?.(() => {});
+    return;
+  }
+
+  const now = Date.now();
+  const delayMs = Math.max(250, earliest - now);
+
+  // In-memory timer gives exact expiry while the Service Worker is awake.
+  if (delayMs <= 60 * 60 * 1000) {
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null;
+      void sweepExpiredSessions();
+    }, delayMs);
+  }
+
+  // chrome.alarms guarantees sweep durability even if the Service Worker sleeps.
+  try {
+    chrome.alarms?.create(ALARM_NEXT, { when: Math.max(now + 1000, earliest) });
+    chrome.alarms?.create(ALARM_SWEEP, { periodInMinutes: 1 });
+  } catch {}
+}
+
+function upsertSessionMeta(params = {}) {
+  const session = String(params.session || "").trim();
+  if (!session) return null;
+
+  const now = Date.now();
+  const prev = sessionMeta.get(session) || null;
+  const fallbackMode = prev?.mode || (params.closeOnDisconnect === false ? "keep-open" : "temp-group");
+  // Existing-tab protection is immutable once established.
+  const mode =
+    prev?.mode === "existing-tab"
+      ? "existing-tab"
+      : normalizeMode(params.mode, fallbackMode);
+
+  const isExisting = mode === "existing-tab";
+  const closeOnDisconnect = isExisting
+    ? false
+    : typeof params.closeOnDisconnect === "boolean"
+      ? params.closeOnDisconnect
+      : prev
+        ? Boolean(prev.closeOnDisconnect)
+        : mode === "temp-group";
+  const effectiveMode = isExisting ? "existing-tab" : closeOnDisconnect ? "temp-group" : "keep-open";
+  const closeOnExpire = effectiveMode === "temp-group";
+
+  const ttlMs =
+    params.ttlMs !== undefined && params.ttlMs !== null && Number.isFinite(Number(params.ttlMs))
+      ? Math.max(0, Number(params.ttlMs))
+      : prev && Number.isFinite(prev.ttlMs)
+        ? prev.ttlMs
+        : defaultTtlForMode(effectiveMode);
+
+  const tabIdSet = new Set(Array.isArray(prev?.tabIds) ? prev.tabIds.map(Number).filter(Number.isFinite) : []);
+  if (params.tabId !== undefined && Number.isFinite(Number(params.tabId))) {
+    tabIdSet.add(Number(params.tabId));
+  }
+  if (Array.isArray(params.tabIds)) {
+    for (const t of params.tabIds) {
+      if (Number.isFinite(Number(t))) tabIdSet.add(Number(t));
+    }
+  }
+
+  let expiresAt = ttlMs > 0 ? now + ttlMs : null;
+  const userExtendedUntil = Number(params.userExtendedUntil ?? prev?.userExtendedUntil ?? 0) || 0;
+  if (expiresAt !== null && userExtendedUntil > expiresAt) {
+    expiresAt = userExtendedUntil;
+  }
+
+  const colorRaw = String(params.color || prev?.color || (isExisting ? "" : "blue")).toLowerCase();
+  const color = isExisting ? "" : GROUP_COLORS.has(colorRaw) ? colorRaw : "blue";
+
+  const record = {
+    session,
+    mode: effectiveMode,
+    color,
+    tabGroup: isExisting ? false : params.tabGroup !== undefined ? Boolean(params.tabGroup) : prev?.tabGroup !== false,
+    closeOnExpire,
+    closeOnDisconnect,
+    agent: String(params.agent || prev?.agent || "cli"),
+    subagent: params.subagent !== undefined ? Boolean(params.subagent) : Boolean(prev?.subagent),
+    conversationId: String(params.conversationId ?? prev?.conversationId ?? ""),
+    rootConversationId: String(params.rootConversationId ?? prev?.rootConversationId ?? ""),
+    workspace: String(params.workspace ?? prev?.workspace ?? ""),
+    cwd: String(params.cwd ?? prev?.cwd ?? ""),
+    label: String(params.label ?? prev?.label ?? ""),
+    ttlMs,
+    createdAt: prev?.createdAt || now,
+    lastActivityAt: now,
+    lastMethod: String(params.lastMethod ?? prev?.lastMethod ?? ""),
+    expiresAt,
+    deferredClose: params.deferredClose !== undefined ? Boolean(params.deferredClose) : false,
+    userExtendedUntil,
+    tabIds: [...tabIdSet],
+  };
+
+  sessionMeta.set(session, record);
+  syncExpirySchedule();
+  return record;
+}
+
+function touchSessionActivity(tabId, methodName = "") {
+  const session = findSessionForTab(tabId);
+  if (!session) return;
+  const meta = sessionMeta.get(session);
+  if (!meta) return;
+
+  const now = Date.now();
+  meta.lastActivityAt = now;
+  if (methodName) meta.lastMethod = String(methodName);
+  meta.deferredClose = false;
+  if (meta.ttlMs > 0) {
+    const nextExpiry = now + meta.ttlMs;
+    meta.expiresAt = Math.max(meta.expiresAt || 0, nextExpiry);
+  }
+  scheduleThrottledPersist();
+  syncExpirySchedule();
+}
+
+function sendSessionUpdated(meta) {
+  if (!meta) return;
+  sendToHost({
+    type: "session.updated",
+    session: meta.session,
+    mode: meta.mode,
+    closeOnDisconnect: meta.closeOnDisconnect,
+    closeOnExpire: meta.closeOnExpire,
+    expiresAt: meta.expiresAt,
+    userExtendedUntil: meta.userExtendedUntil,
+  });
+}
+
+async function closeSessionTabs(session, reason = "closed") {
+  if (!session) return { closed: [] };
+  return await enqueueGroupOp(async () => {
+    const meta = sessionMeta.get(session);
+    if (meta?.mode === "existing-tab") {
+      throw new Error(`refusing to close existing-tab session '${session}'`);
+    }
+
+    const toClose = new Set();
+    for (const [tabId, owner] of ownedTabSession.entries()) {
+      if (owner === session) toClose.add(tabId);
+    }
+    const grp = sessionGroups.get(session);
+    if (grp?.groupId !== undefined) {
+      const grpTabs = await chrome.tabs.query({ groupId: grp.groupId }).catch(() => []);
+      for (const t of grpTabs) {
+        if (t.id !== undefined) toClose.add(t.id);
+      }
+    }
+    if (meta && Array.isArray(meta.tabIds)) {
+      for (const tid of meta.tabIds) {
+        if (ownedTabSession.get(tid) === session) toClose.add(tid);
+      }
+    }
+
+    const closed = [];
+    for (const tabId of toClose) {
+      if (attachedTabs.has(tabId)) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        attachedTabs.delete(tabId);
+        setTabBadge(tabId, false);
+      }
+      try {
+        await retryOnTabDrag(() => chrome.tabs.remove(tabId));
+        closed.push(tabId);
+      } catch {}
+      ownedTabSession.delete(tabId);
+    }
+    sessionGroups.delete(session);
+    sessionMeta.delete(session);
+    await persistSessionState();
+    syncExpirySchedule();
+    sendToHost({ type: "session.closed", session, reason, closedTabs: closed });
+    return { closed };
+  });
+}
+
+async function orphanSessionGroup(session, reason = "orphaned") {
+  if (!session) return { ok: true };
+  return await enqueueGroupOp(async () => {
+    const meta = sessionMeta.get(session);
+    const grp = sessionGroups.get(session);
+    if (grp?.groupId !== undefined) {
+      await chrome.tabGroups.update(grp.groupId, { color: "grey" }).catch(() => {});
+    }
+    const tabIdsToDetach = new Set();
+    for (const [tabId, owner] of ownedTabSession.entries()) {
+      if (owner === session) {
+        ownedTabSession.delete(tabId);
+        if (attachedTabs.has(tabId)) tabIdsToDetach.add(tabId);
+      }
+    }
+    if (meta && Array.isArray(meta.tabIds)) {
+      for (const tid of meta.tabIds) {
+        if (attachedTabs.has(tid)) tabIdsToDetach.add(tid);
+      }
+    }
+    for (const tabId of tabIdsToDetach) {
+      attachedTabs.delete(tabId);
+      await chrome.debugger.detach({ tabId }).catch(() => {});
+      setTabBadge(tabId, false);
+    }
+    sessionGroups.delete(session);
+    sessionMeta.delete(session);
+    await persistSessionState();
+    syncExpirySchedule();
+    sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
+    return { ok: true };
+  });
+}
+
+async function detachSessionOnly(session, reason = "detached") {
+  if (!session) return { ok: true };
+  const meta = sessionMeta.get(session);
+  const tabIds = new Set();
+  for (const [tid, att] of attachedTabs.entries()) {
+    if (att.session === session) tabIds.add(tid);
+  }
+  if (meta && Array.isArray(meta.tabIds)) {
+    for (const tid of meta.tabIds) tabIds.add(tid);
+  }
+  for (const tid of tabIds) {
+    if (attachedTabs.has(tid)) {
+      attachedTabs.delete(tid);
+      await chrome.debugger.detach({ tabId: tid }).catch(() => {});
+      setTabBadge(tid, false);
+    }
+  }
+  if (meta?.mode === "keep-open") {
+    await orphanSessionGroup(session, reason);
+  } else {
+    sessionMeta.delete(session);
+    await persistSessionState();
+    syncExpirySchedule();
+    sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
+  }
+  return { ok: true };
+}
+
+async function sweepExpiredSessions() {
+  if (bootPromise) await bootPromise;
+  const now = Date.now();
+  const expired = [];
+  for (const [name, meta] of sessionMeta.entries()) {
+    if (Number.isFinite(meta.expiresAt) && meta.expiresAt > 0 && now >= meta.expiresAt) {
+      expired.push({ name, meta });
+    }
+  }
+  for (const { name, meta } of expired) {
+    if (meta.mode === "temp-group" && meta.closeOnExpire) {
+      await closeSessionTabs(name, "expired").catch(() => {});
+    } else if (meta.mode === "keep-open") {
+      await orphanSessionGroup(name, "expired").catch(() => {});
+    } else {
+      // existing-tab: ONLY detach debugger, NEVER close user's tab.
+      await detachSessionOnly(name, "expired").catch(() => {});
+    }
+  }
+  syncExpirySchedule();
+}
+
+async function buildSessionsSnapshot(allTabsInput = null) {
+  const allTabs = allTabsInput || (await chrome.tabs.query({}).catch(() => []));
+  const tabById = new Map(allTabs.map((t) => [t.id, t]));
+  const result = [];
+  const seenSessions = new Set();
+
+  for (const [name, meta] of sessionMeta.entries()) {
+    seenSessions.add(name);
+    const idSet = new Set(Array.isArray(meta.tabIds) ? meta.tabIds : []);
+    for (const [tid, owner] of ownedTabSession.entries()) {
+      if (owner === name) idSet.add(tid);
+    }
+    for (const [tid, att] of attachedTabs.entries()) {
+      if (att.session === name) idSet.add(tid);
+    }
+    const grp = sessionGroups.get(name);
+    if (grp?.groupId !== undefined) {
+      for (const t of allTabs) {
+        if (t.groupId === grp.groupId && t.id !== undefined) idSet.add(t.id);
+      }
+    }
+
+    const tabs = [];
+    for (const tid of idSet) {
+      const t = tabById.get(tid);
+      if (!t) continue;
+      tabs.push({
+        tabId: tid,
+        title: String(t.title || `Tab ${tid}`),
+        url: String(t.url || t.pendingUrl || ""),
+        active: Boolean(t.active),
+        attached: attachedTabs.has(tid),
+      });
+    }
+
+    if (tabs.length === 0) continue;
+
+    const attachedCount = tabs.filter((t) => t.attached).length;
+    result.push({
+      session: meta.session,
+      mode: meta.mode,
+      color: meta.color || grp?.color || "",
+      tabGroup: Boolean(meta.tabGroup),
+      closeOnExpire: Boolean(meta.closeOnExpire),
+      closeOnDisconnect: Boolean(meta.closeOnDisconnect),
+      agent: meta.agent || "cli",
+      subagent: Boolean(meta.subagent),
+      conversationId: meta.conversationId || "",
+      rootConversationId: meta.rootConversationId || "",
+      workspace: meta.workspace || "",
+      cwd: meta.cwd || "",
+      label: meta.label || "",
+      ttlMs: meta.ttlMs,
+      createdAt: meta.createdAt,
+      lastActivityAt: meta.lastActivityAt,
+      lastMethod: meta.lastMethod || "",
+      expiresAt: meta.expiresAt,
+      deferredClose: Boolean(meta.deferredClose),
+      userExtendedUntil: meta.userExtendedUntil || 0,
+      attachedCount,
+      tabIds: tabs.map((t) => t.tabId),
+      tabs,
+    });
+  }
+
+  // Fallback for any attached tab that has no explicit sessionMeta (e.g., raw cdp.attach)
+  for (const [tid, att] of attachedTabs.entries()) {
+    const sname = att.session || ownedTabSession.get(tid) || `tab-${tid}`;
+    if (seenSessions.has(sname)) continue;
+    const t = tabById.get(tid);
+    if (!t) continue;
+    const isOwned = ownedTabSession.has(tid);
+    result.push({
+      session: sname,
+      mode: isOwned ? "temp-group" : "existing-tab",
+      color: isOwned ? "blue" : "",
+      tabGroup: isOwned,
+      closeOnExpire: isOwned,
+      closeOnDisconnect: isOwned,
+      agent: "cli",
+      subagent: false,
+      conversationId: "",
+      rootConversationId: "",
+      workspace: "",
+      cwd: "",
+      label: "",
+      ttlMs: defaultTtlForMode(isOwned ? "temp-group" : "existing-tab"),
+      createdAt: att.attachedAt || Date.now(),
+      lastActivityAt: att.attachedAt || Date.now(),
+      lastMethod: "",
+      expiresAt: null,
+      deferredClose: false,
+      userExtendedUntil: 0,
+      attachedCount: 1,
+      tabIds: [tid],
+      tabs: [
+        {
+          tabId: tid,
+          title: String(t.title || `Tab ${tid}`),
+          url: String(t.url || t.pendingUrl || ""),
+          active: Boolean(t.active),
+          attached: true,
+        },
+      ],
+    });
+  }
+
+  // Sort: currently attached first, then soonest expiring / most recently active
+  result.sort((a, b) => {
+    if ((b.attachedCount > 0) !== (a.attachedCount > 0)) return b.attachedCount > 0 ? 1 : -1;
+    return (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+  });
+  return result;
 }
 
 async function restoreState() {
@@ -145,13 +587,18 @@ async function restoreState() {
   paused = Boolean(local[STORAGE_KEY_PAUSED]);
 
   try {
-    const sess = await chrome.storage.session.get(SESSION_KEY_OWNED);
-    const saved = sess[SESSION_KEY_OWNED];
+    const sess = await chrome.storage.session.get([SESSION_KEY_STATE, SESSION_KEY_OWNED]);
+    const saved = sess[SESSION_KEY_STATE] || sess[SESSION_KEY_OWNED];
     if (saved && Array.isArray(saved.ownedTabs)) {
-      for (const [tid, sname] of saved.ownedTabs) ownedTabSession.set(tid, sname);
+      for (const [tid, sname] of saved.ownedTabs) ownedTabSession.set(Number(tid), String(sname));
     }
     if (saved && Array.isArray(saved.groups)) {
-      for (const [sname, g] of saved.groups) sessionGroups.set(sname, g);
+      for (const [sname, g] of saved.groups) sessionGroups.set(String(sname), g);
+    }
+    if (saved && Array.isArray(saved.sessions)) {
+      for (const [sname, meta] of saved.sessions) {
+        if (meta && typeof meta === "object") sessionMeta.set(String(sname), meta);
+      }
     }
   } catch {}
 
@@ -167,6 +614,35 @@ async function restoreState() {
       })
     );
   } catch {}
+
+  // Reconcile persisted sessionMeta with currently open tabs and sweep any expired ones.
+  try {
+    const openTabs = await chrome.tabs.query({});
+    const openIds = new Set(openTabs.map((t) => t.id));
+    let dirty = false;
+    for (const [tid] of [...ownedTabSession.entries()]) {
+      if (!openIds.has(tid)) {
+        ownedTabSession.delete(tid);
+        dirty = true;
+      }
+    }
+    for (const [sname, meta] of [...sessionMeta.entries()]) {
+      const alive = (Array.isArray(meta.tabIds) ? meta.tabIds : []).filter((id) => openIds.has(id));
+      for (const [tid, owner] of ownedTabSession.entries()) {
+        if (owner === sname && !alive.includes(tid)) alive.push(tid);
+      }
+      if (alive.length === 0) {
+        sessionMeta.delete(sname);
+        dirty = true;
+      } else if (alive.length !== (meta.tabIds || []).length) {
+        meta.tabIds = alive;
+        dirty = true;
+      }
+    }
+    if (dirty) await persistSessionState();
+  } catch {}
+
+  syncExpirySchedule();
 }
 
 function sendToHost(msg) {
@@ -206,7 +682,7 @@ function disconnectHost() {
   setGlobalBadge();
 }
 
-async function detachAllDebuggers() {
+async function detachAllDebuggers(reason = "detached_all") {
   const tabIds = [...attachedTabs.keys()];
   attachedTabs.clear();
   await Promise.all(
@@ -215,6 +691,28 @@ async function detachAllDebuggers() {
       setTabBadge(tabId, false);
     })
   );
+  // Existing-tab & keep-open sessions finish cleanly on detach; temp-group keeps its expiry countdown.
+  let changed = false;
+  const keepOpenSessions = [];
+  for (const [name, meta] of [...sessionMeta.entries()]) {
+    if (meta.mode === "existing-tab") {
+      sessionMeta.delete(name);
+      sendToHost({ type: "session.closed", session: name, reason, closedTabs: [] });
+      changed = true;
+    } else if (meta.mode === "keep-open") {
+      keepOpenSessions.push(name);
+    } else if (meta.mode === "temp-group") {
+      meta.deferredClose = true;
+      changed = true;
+    }
+  }
+  for (const name of keepOpenSessions) {
+    await orphanSessionGroup(name, reason).catch(() => {});
+  }
+  if (changed) {
+    await persistSessionState();
+    syncExpirySchedule();
+  }
 }
 
 async function connectHost() {
@@ -363,7 +861,7 @@ async function moveTabIntoSessionGroup(tabId, sessionName, color) {
       await chrome.tabGroups.update(groupId, { title: sessionName, color: safeColor });
     }
     sessionGroups.set(sessionName, { groupId, color: safeColor });
-    await persistOwnedState();
+    await persistSessionState();
     return groupId;
   });
 }
@@ -379,6 +877,65 @@ async function dispatchRequest(method, params) {
         profileName: String(params.profileName || params.profileDir || ""),
       };
       return { binding };
+    }
+
+    case "session.upsert": {
+      const record = upsertSessionMeta(params);
+      await persistSessionState();
+      return { ok: true, session: record };
+    }
+
+    case "session.setPolicy": {
+      const session = String(params.session || "").trim();
+      if (!session) return { ok: false, error: "session required" };
+      const prev = sessionMeta.get(session);
+      if (!prev) return { ok: true, updated: false };
+      if (prev.mode === "existing-tab") {
+        // Existing-tab sessions can never be converted to auto-close.
+        if (params.ttlMs !== undefined && Number.isFinite(Number(params.ttlMs))) {
+          prev.ttlMs = Math.max(0, Number(params.ttlMs));
+          prev.expiresAt = prev.ttlMs > 0 ? Date.now() + prev.ttlMs : null;
+          await persistSessionState();
+          syncExpirySchedule();
+        }
+        return { ok: true, updated: true, session: prev };
+      }
+      if (typeof params.closeOnDisconnect === "boolean") {
+        prev.closeOnDisconnect = params.closeOnDisconnect;
+        prev.closeOnExpire = params.closeOnDisconnect;
+        prev.mode = params.closeOnDisconnect ? "temp-group" : "keep-open";
+      }
+      if (params.ttlMs !== undefined && Number.isFinite(Number(params.ttlMs))) {
+        prev.ttlMs = Math.max(0, Number(params.ttlMs));
+        prev.expiresAt = prev.ttlMs > 0 ? Date.now() + prev.ttlMs : null;
+      }
+      await persistSessionState();
+      syncExpirySchedule();
+      return { ok: true, updated: true, session: prev };
+    }
+
+    case "session.markDetached": {
+      const session = String(params.session || "").trim();
+      const meta = sessionMeta.get(session);
+      if (meta) {
+        meta.deferredClose = true;
+        await persistSessionState();
+        syncExpirySchedule();
+      }
+      return { ok: true };
+    }
+
+    case "session.clearMeta": {
+      const session = String(params.session || "").trim();
+      if (session) {
+        await detachSessionOnly(session, "cleared");
+      }
+      return { ok: true };
+    }
+
+    case "session.list": {
+      const sessions = await buildSessionsSnapshot();
+      return { sessions };
     }
 
     case "tabs.list": {
@@ -436,7 +993,7 @@ async function dispatchRequest(method, params) {
           closed.push({ tabId, success: false, error: err?.message || String(err) });
         }
       }
-      await persistOwnedState();
+      await persistSessionState();
       return { closed };
     }
 
@@ -461,7 +1018,12 @@ async function dispatchRequest(method, params) {
       let groupId = null;
       if (session) {
         ownedTabSession.set(tab.id, session);
-        await persistOwnedState();
+        const existing = sessionMeta.get(session);
+        if (existing) {
+          if (!existing.tabIds.includes(tab.id)) existing.tabIds.push(tab.id);
+          existing.lastActivityAt = Date.now();
+        }
+        await persistSessionState();
         if (params.tabGroup !== false) {
           groupId = await moveTabIntoSessionGroup(tab.id, session, params.color).catch(() => null);
         }
@@ -476,55 +1038,11 @@ async function dispatchRequest(method, params) {
       };
     }
 
-    case "session.closeTabs": {
-      const session = String(params.session || "");
-      if (!session) return { closed: [] };
-      return await enqueueGroupOp(async () => {
-        const toClose = new Set();
-        for (const [tabId, owner] of ownedTabSession.entries()) {
-          if (owner === session) toClose.add(tabId);
-        }
-        const grp = sessionGroups.get(session);
-        if (grp?.groupId !== undefined) {
-          const grpTabs = await chrome.tabs.query({ groupId: grp.groupId }).catch(() => []);
-          for (const t of grpTabs) {
-            if (t.id !== undefined) toClose.add(t.id);
-          }
-        }
-        const closed = [];
-        for (const tabId of toClose) {
-          if (attachedTabs.has(tabId)) {
-            await chrome.debugger.detach({ tabId }).catch(() => {});
-            attachedTabs.delete(tabId);
-            setTabBadge(tabId, false);
-          }
-          try {
-            await retryOnTabDrag(() => chrome.tabs.remove(tabId));
-            closed.push(tabId);
-          } catch {}
-          ownedTabSession.delete(tabId);
-        }
-        sessionGroups.delete(session);
-        await persistOwnedState();
-        return { closed };
-      });
-    }
+    case "session.closeTabs":
+      return await closeSessionTabs(String(params.session || ""), "cli_close");
 
-    case "session.orphanGroup": {
-      const session = String(params.session || "");
-      return await enqueueGroupOp(async () => {
-        const grp = sessionGroups.get(session);
-        if (grp?.groupId !== undefined) {
-          await chrome.tabGroups.update(grp.groupId, { color: "grey" }).catch(() => {});
-        }
-        sessionGroups.delete(session);
-        for (const [tabId, owner] of ownedTabSession.entries()) {
-          if (owner === session) ownedTabSession.delete(tabId);
-        }
-        await persistOwnedState();
-        return { ok: true };
-      });
-    }
+    case "session.orphanGroup":
+      return await orphanSessionGroup(String(params.session || ""), "cli_orphan");
 
     case "cdp.attach": {
       const tabId = Number(params.tabId);
@@ -536,7 +1054,21 @@ async function dispatchRequest(method, params) {
         await chrome.debugger.attach({ tabId }, "1.3");
       }
       const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo", {});
-      attachedTabs.set(tabId, { targetInfo, attachedAt: Date.now() });
+      const session = String(params.session || ownedTabSession.get(tabId) || "");
+      attachedTabs.set(tabId, { targetInfo, attachedAt: Date.now(), session });
+      if (session) {
+        const meta = sessionMeta.get(session);
+        if (meta) {
+          if (!meta.tabIds.includes(tabId)) meta.tabIds.push(tabId);
+          meta.deferredClose = false;
+          meta.lastActivityAt = Date.now();
+          if (meta.ttlMs > 0) {
+            meta.expiresAt = Math.max(meta.expiresAt || 0, Date.now() + meta.ttlMs);
+          }
+          await persistSessionState();
+          syncExpirySchedule();
+        }
+      }
       setTabBadge(tabId, true);
       return { tabId, targetInfo };
     }
@@ -553,6 +1085,7 @@ async function dispatchRequest(method, params) {
 
     case "cdp.send": {
       const tabId = Number(params.tabId);
+      touchSessionActivity(tabId, params.method || "");
       const target = params.cdpSessionId ? { tabId, sessionId: params.cdpSessionId } : { tabId };
       return await chrome.debugger.sendCommand(target, params.method, params.params || {});
     }
@@ -576,8 +1109,20 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
+  const prev = attachedTabs.get(source.tabId);
   attachedTabs.delete(source.tabId);
   setTabBadge(source.tabId, false);
+  if (prev?.session) {
+    const meta = sessionMeta.get(prev.session);
+    if (meta?.mode === "existing-tab") {
+      const anyStillAttached = meta.tabIds.some((tid) => attachedTabs.has(tid));
+      if (!anyStillAttached) {
+        sessionMeta.delete(prev.session);
+        void persistSessionState();
+        syncExpirySchedule();
+      }
+    }
+  }
   sendToHost({
     type: "cdp.detached",
     tabId: source.tabId,
@@ -599,7 +1144,12 @@ chrome.tabs.onCreated.addListener((tab) => {
     }
     if (!owner) return;
     ownedTabSession.set(tab.id, owner);
-    void persistOwnedState();
+    const meta = sessionMeta.get(owner);
+    if (meta && !meta.tabIds.includes(tab.id)) {
+      meta.tabIds.push(tab.id);
+      meta.lastActivityAt = Date.now();
+    }
+    void persistSessionState();
     const grp = sessionGroups.get(owner);
     if (grp && tab.groupId !== grp.groupId) {
       void moveTabIntoSessionGroup(tab.id, owner, grp.color).catch(() => {});
@@ -611,8 +1161,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     if (bootPromise) await bootPromise;
     attachedTabs.delete(tabId);
-    if (ownedTabSession.delete(tabId)) {
-      void persistOwnedState();
+    const owned = ownedTabSession.get(tabId);
+    let dirty = ownedTabSession.delete(tabId);
+    for (const [sname, meta] of [...sessionMeta.entries()]) {
+      if (Array.isArray(meta.tabIds) && meta.tabIds.includes(tabId)) {
+        meta.tabIds = meta.tabIds.filter((id) => id !== tabId);
+        dirty = true;
+        const hasOwned = [...ownedTabSession.values()].some((o) => o === sname);
+        if (meta.tabIds.length === 0 && !hasOwned) {
+          sessionMeta.delete(sname);
+          sessionGroups.delete(sname);
+        }
+      }
+    }
+    if (dirty || owned) {
+      void persistSessionState();
+      syncExpirySchedule();
     }
     sendToHost({ type: "tab.removed", tabId });
   })();
@@ -624,10 +1188,16 @@ chrome.tabGroups.onRemoved.addListener((group) => {
     for (const [session, entry] of sessionGroups.entries()) {
       if (entry.groupId === group.id) {
         sessionGroups.delete(session);
-        void persistOwnedState();
+        void persistSessionState();
       }
     }
   })();
+});
+
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm?.name === ALARM_SWEEP || alarm?.name === ALARM_NEXT) {
+    void sweepExpiredSessions();
+  }
 });
 
 // Popup UI message channel (restricted strictly to this extension).
@@ -638,18 +1208,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     switch (msg?.type) {
       case "popup.getState": {
         const allTabs = await chrome.tabs.query({}).catch(() => []);
+        const sessions = await buildSessionsSnapshot(allTabs);
         const attachedTabInfos = [];
-        for (const tabId of attachedTabs.keys()) {
+        for (const [tabId, att] of attachedTabs.entries()) {
           const t = allTabs.find((x) => x.id === tabId);
           attachedTabInfos.push({
             tabId,
             title: String(t?.title || `Tab ${tabId}`),
             url: String(t?.url || ""),
-            session: ownedTabSession.get(tabId) || "",
+            session: att.session || ownedTabSession.get(tabId) || "",
           });
+        }
+        const managedTabIds = new Set();
+        for (const s of sessions) {
+          for (const tid of s.tabIds) managedTabIds.add(tid);
         }
         return {
           ok: true,
+          now: Date.now(),
           version: chrome.runtime.getManifest().version,
           connected,
           hostMissing,
@@ -659,17 +1235,96 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           binding,
           openTabCount: allTabs.length,
           attachedCount: attachedTabs.size,
+          managedTabCount: managedTabIds.size,
+          sessions,
           attachedTabInfos,
           ownedSessions: [...new Set(ownedTabSession.values())],
           extensionId: chrome.runtime.id,
         };
       }
+      case "popup.focusTab": {
+        const tabId = Number(msg.tabId);
+        if (!Number.isFinite(tabId)) return { ok: false, error: "invalid tabId" };
+        const tab = await chrome.tabs.update(tabId, { active: true });
+        if (tab?.windowId !== undefined) {
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        }
+        return { ok: true };
+      }
+      case "popup.keepSession": {
+        const session = String(msg.session || "");
+        const meta = sessionMeta.get(session);
+        if (!meta) return { ok: false, error: "session not found" };
+        if (meta.mode === "existing-tab") return { ok: true };
+        const anyAttached = meta.tabIds.some((tid) => attachedTabs.has(tid));
+        if (!anyAttached || meta.deferredClose) {
+          // Debugger already detached (e.g. waiting in deferredClose): preserve tabs & turn group grey now.
+          await orphanSessionGroup(session, "user_keep");
+          return { ok: true, preserved: true };
+        }
+        const now = Date.now();
+        meta.mode = "keep-open";
+        meta.closeOnExpire = false;
+        meta.closeOnDisconnect = false;
+        meta.deferredClose = false;
+        if (meta.ttlMs > 0) {
+          meta.ttlMs = Math.max(meta.ttlMs, DEFAULT_KEEP_TTL_MS);
+          meta.expiresAt = Math.max(meta.expiresAt || 0, now + meta.ttlMs);
+        }
+        await persistSessionState();
+        syncExpirySchedule();
+        sendSessionUpdated(meta);
+        return { ok: true, session: meta };
+      }
+      case "popup.extendSession": {
+        const session = String(msg.session || "");
+        const deltaMs = Number.isFinite(Number(msg.deltaMs)) ? Number(msg.deltaMs) : EXTEND_STEP_MS;
+        const meta = sessionMeta.get(session);
+        if (!meta) return { ok: false, error: "session not found" };
+        const now = Date.now();
+        const base = Number.isFinite(meta.expiresAt) && meta.expiresAt > now ? meta.expiresAt : now;
+        meta.expiresAt = base + Math.max(60_000, deltaMs);
+        meta.userExtendedUntil = meta.expiresAt;
+        if (meta.ttlMs <= 0) meta.ttlMs = defaultTtlForMode(meta.mode);
+        await persistSessionState();
+        syncExpirySchedule();
+        sendSessionUpdated(meta);
+        return { ok: true, expiresAt: meta.expiresAt };
+      }
+      case "popup.detachSession": {
+        const session = String(msg.session || "");
+        if (!session) return { ok: false, error: "session required" };
+        await detachSessionOnly(session, "user_detach");
+        return { ok: true };
+      }
+      case "popup.closeSession": {
+        const session = String(msg.session || "");
+        if (!session) return { ok: false, error: "session required" };
+        const meta = sessionMeta.get(session);
+        if (meta?.mode === "existing-tab") {
+          return { ok: false, error: "existing user tabs cannot be closed via Close Session" };
+        }
+        await closeSessionTabs(session, "user_close");
+        return { ok: true };
+      }
       case "popup.detachTab": {
         const tabId = Number(msg.tabId);
         if (Number.isFinite(tabId) && attachedTabs.has(tabId)) {
+          const prev = attachedTabs.get(tabId);
           attachedTabs.delete(tabId);
           await chrome.debugger.detach({ tabId }).catch(() => {});
           setTabBadge(tabId, false);
+          if (prev?.session) {
+            const meta = sessionMeta.get(prev.session);
+            if (meta?.mode === "existing-tab") {
+              const anyStill = meta.tabIds.some((tid) => attachedTabs.has(tid));
+              if (!anyStill) {
+                sessionMeta.delete(prev.session);
+                await persistSessionState();
+                syncExpirySchedule();
+              }
+            }
+          }
         }
         return { ok: true };
       }
@@ -720,6 +1375,7 @@ async function boot() {
     bootPromise = restoreState();
   }
   await bootPromise;
+  await sweepExpiredSessions();
   if (!paused) await connectHost();
   setGlobalBadge();
 }
