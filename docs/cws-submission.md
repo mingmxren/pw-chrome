@@ -1,0 +1,73 @@
+# Chrome Web Store Submission Guide (`PW Browser Bridge`)
+
+This document contains the build steps and ready-to-paste Developer Dashboard metadata for publishing `skills/pw-chrome/extension/` to the Chrome Web Store while keeping the CLI & skill named `pw-chrome`.
+
+## 1. Build the CWS Upload Package
+
+```bash
+make pack-cws
+# Output: dist/pw-browser-bridge-cws-v<version>.zip
+```
+
+`scripts/pack-cws.mjs` automatically:
+- Strips the local development `"key"` from `manifest.json` (required on first CWS upload so Google generates the official store signing key & ID).
+- Verifies MV3 compliance: no `"Chrome"` trademark in `manifest.name`, `minimum_chrome_version`, `homepage_url`, zero `host_permissions`, zero `.innerHTML` / `eval` / remote JS, and `icon-128.png` artwork padding (`96×96` + `16px` transparent margin).
+- Keeps source JS unminified and readable for human reviewers.
+
+## 2. Store Listing Copy
+
+- **Extension name:** `PW Browser Bridge`
+- **Summary (≤ 132 chars):**
+  `Local Native Messaging DevTools bridge connecting your browser profile to the pw-chrome CLI (for Google Chrome™).`
+- **Category:** Developer Tools
+- **Homepage URL:** `https://github.com/mingmxren/pw-chrome`
+- **Privacy Policy URL:** `https://github.com/mingmxren/pw-chrome/blob/main/PRIVACY.md`
+
+## 3. Privacy Practices Tab (Ready to Paste)
+
+- **Single purpose description:**
+  > Connects the current Chrome profile to the user's locally installed `pw-chrome` developer CLI via Chrome Native Messaging, enabling per-profile tab inspection, Tab Group session isolation, and on-demand single-tab Chrome DevTools Protocol (CDP) automation.
+
+- **Permission justifications:**
+  - **`nativeMessaging`**: Required to open a local `stdin`/`stdout` Native Messaging pipe to the user's locally installed `io.mingmxren.pw_chrome` CLI host without opening public ports or requiring `--remote-debugging-port`.
+  - **`debugger`**: Required to attach Chrome DevTools Protocol (CDP) on demand to a single user-selected or session-created tab so local Playwright automation can inspect and interact with that tab, while leaving all other tabs unattached.
+  - **`tabs`**: Required to list open tabs in the active profile, focus/open/close tabs requested by the local CLI, and inherit ownership of popup child tabs spawned inside temporary automation sessions.
+  - **`tabGroups`**: Required to organize temporary automation tabs into a dedicated colored Tab Group (and turn kept-open groups grey upon detach) so automated tabs stay visually separated from the user's own tabs.
+  - **`storage`**: Required to persist a random local instance UUID, profile-identification probe nonce, and user Pause preference in `chrome.storage.local`, plus transient session tab ownership in `chrome.storage.session`.
+
+- **Remote code certification:** `No, I am not using Remote code`
+- **Data usage disclosures:** Check **Does not collect or use user data** (zero remote transmission, zero analytics, strictly local stdio bridge on the user's own machine) and certify Limited Use compliance.
+
+## 4. Reviewer Test Instructions (Paste into "Testing Instructions")
+
+```text
+This extension is the companion Chrome bridge for the open-source local CLI `pw-chrome`
+(https://github.com/mingmxren/pw-chrome).
+
+1. Without the companion CLI installed:
+   - Click the "PW Browser Bridge" toolbar icon.
+   - Verify the popup displays "Setup" status with clear setup instructions,
+     a copyable `pw-chrome bridge install` command, and a "Reconnect" button (no crash/error loop).
+
+2. Testing live Native Messaging + single-tab DevTools attachment (macOS / Linux / Windows with Node.js >= 20):
+   - Clone https://github.com/mingmxren/pw-chrome
+   - Register the local Native Messaging host allowing this extension's ID:
+       node skills/pw-chrome/scripts/pw-chrome.mjs bridge install --extra-extension-id=<THIS_CWS_EXTENSION_ID>
+   - Click the "PW Browser Bridge" toolbar icon -> click "Reconnect".
+   - Status changes to "Connected" and shows the current profile's open tab count.
+   - List tabs from terminal (0 tabs attached):
+       node skills/pw-chrome/scripts/pw-chrome.mjs tabs <ProfileName>
+   - Open a temporary controlled tab (requires `@playwright/cli` installed via `npm i -g @playwright/cli`):
+       node skills/pw-chrome/scripts/pw-chrome.mjs run <ProfileName> --session=review-test goto https://example.com
+   - Verify Chrome displays its native debugging banner, the extension icon shows a blue dot on that tab,
+     and clicking the popup lists the attached tab with a working "Detach" / "Detach All" control.
+```
+
+> **Tip:** Attach a 60–90 second unlisted screen recording demonstrating Steps 1 & 2 to accelerate manual review of `debugger` + `nativeMessaging`.
+
+## 5. After Creating the CWS Draft (Adopt Official Store ID)
+
+1. Upload `dist/pw-browser-bridge-cws-v0.1.0.zip` in the Chrome Web Store Developer Dashboard (do not publish yet, or submit for review).
+2. Copy the newly assigned **32-character Extension ID** from the dashboard.
+3. Put that ID into `BRIDGE_CWS_EXT_ID` in `skills/pw-chrome/scripts/native-host.mjs` so `pw-chrome bridge install` automatically authorizes both the official Chrome Web Store ID and the unpacked dev ID in `allowed_origins`.
+4. For future CWS updates, you can optionally copy the dashboard's **Package -> View public key** or continue packaging with `make pack-cws` (stripping `"key"` works for both initial upload and updates on CWS).

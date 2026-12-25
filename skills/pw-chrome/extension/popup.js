@@ -6,19 +6,21 @@ const attachedCount = document.getElementById("attachedCount");
 const attachedCard = document.getElementById("attachedCard");
 const attachedList = document.getElementById("attachedList");
 const sessionCountChip = document.getElementById("sessionCountChip");
+const setupCard = document.getElementById("setupCard");
+const copyCmdBtn = document.getElementById("copyCmdBtn");
+const copyCmdLabel = document.getElementById("copyCmdLabel");
 const errorBox = document.getElementById("errorBox");
 const toggleBtn = document.getElementById("toggleBtn");
-const toggleIcon = document.getElementById("toggleIcon");
+const iconPause = document.getElementById("iconPause");
+const iconPlay = document.getElementById("iconPlay");
+const iconRefresh = document.getElementById("iconRefresh");
 const toggleLabel = document.getElementById("toggleLabel");
 const detachBtn = document.getElementById("detachBtn");
 const footerMeta = document.getElementById("footerMeta");
 const copyIdBtn = document.getElementById("copyIdBtn");
 const extIdShort = document.getElementById("extIdShort");
 
-const PAUSE_ICON =
-  '<rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect>';
-const PLAY_ICON = '<polygon points="6 4 20 12 6 20 6 4"></polygon>';
-
+const SVG_NS = "http://www.w3.org/2000/svg";
 let currentState = null;
 
 function shortId(id) {
@@ -26,16 +28,40 @@ function shortId(id) {
   return `${id.slice(0, 7)}…${id.slice(-6)}`;
 }
 
+function setActionIcon(mode) {
+  iconPause.classList.toggle("hidden", mode !== "pause");
+  iconPlay.classList.toggle("hidden", mode !== "play");
+  iconRefresh.classList.toggle("hidden", mode !== "refresh");
+}
+
+function createCloseSvg() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("stroke-linecap", "round");
+
+  const p1 = document.createElementNS(SVG_NS, "path");
+  p1.setAttribute("d", "M18 6 6 18");
+  const p2 = document.createElementNS(SVG_NS, "path");
+  p2.setAttribute("d", "m6 6 12 12");
+  svg.append(p1, p2);
+  return svg;
+}
+
 function renderAttached(infos) {
   const list = Array.isArray(infos) ? infos : [];
   if (list.length === 0) {
     attachedCard.classList.add("hidden");
-    attachedList.innerHTML = "";
+    attachedList.replaceChildren();
     return;
   }
   attachedCard.classList.remove("hidden");
   sessionCountChip.textContent = String(list.length);
-  attachedList.innerHTML = "";
+  const frag = document.createDocumentFragment();
 
   for (const item of list) {
     const row = document.createElement("div");
@@ -52,24 +78,22 @@ function renderAttached(infos) {
     sub.className = "attached-sub";
     sub.textContent = item.session ? `${item.session} · #${item.tabId}` : `existing tab · #${item.tabId}`;
 
-    info.appendChild(title);
-    info.appendChild(sub);
+    info.append(title, sub);
 
     const btn = document.createElement("button");
     btn.className = "icon-btn";
     btn.type = "button";
     btn.title = "Detach debugger from this tab";
-    btn.innerHTML =
-      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+    btn.appendChild(createCloseSvg());
     btn.addEventListener("click", async () => {
       await chrome.runtime.sendMessage({ type: "popup.detachTab", tabId: item.tabId });
       await refresh();
     });
 
-    row.appendChild(info);
-    row.appendChild(btn);
-    attachedList.appendChild(row);
+    row.append(info, btn);
+    frag.appendChild(row);
   }
+  attachedList.replaceChildren(frag);
 }
 
 function render(state) {
@@ -77,6 +101,7 @@ function render(state) {
   if (!state || !state.ok) {
     statusPill.className = "status-pill err";
     statusText.textContent = "Error";
+    setupCard.classList.add("hidden");
     errorBox.textContent = state?.error || "Failed to read bridge state.";
     errorBox.classList.add("visible");
     return;
@@ -85,27 +110,39 @@ function render(state) {
   if (state.paused) {
     statusPill.className = "status-pill off";
     statusText.textContent = "Paused";
-    toggleIcon.innerHTML = PLAY_ICON;
+    setActionIcon("play");
     toggleLabel.textContent = "Resume";
     toggleBtn.classList.add("primary");
+    setupCard.classList.add("hidden");
   } else if (state.connected) {
     statusPill.className = "status-pill ok";
     statusText.textContent = "Connected";
-    toggleIcon.innerHTML = PAUSE_ICON;
+    setActionIcon("pause");
     toggleLabel.textContent = "Pause";
     toggleBtn.classList.remove("primary");
+    setupCard.classList.add("hidden");
+  } else if (state.hostMissing) {
+    statusPill.className = "status-pill warn";
+    statusText.textContent = "Setup";
+    setActionIcon("refresh");
+    toggleLabel.textContent = "Reconnect";
+    toggleBtn.classList.add("primary");
+    setupCard.classList.remove("hidden");
   } else {
     statusPill.className = "status-pill err";
     statusText.textContent = "Offline";
-    toggleIcon.innerHTML = PAUSE_ICON;
-    toggleLabel.textContent = "Pause";
-    toggleBtn.classList.remove("primary");
+    setActionIcon("refresh");
+    toggleLabel.textContent = "Reconnect";
+    toggleBtn.classList.add("primary");
+    setupCard.classList.add("hidden");
   }
 
   if (state.binding?.profileDir) {
     const { profileName, profileDir } = state.binding;
     profileSubtitle.textContent =
       profileName && profileName !== profileDir ? `${profileName} · ${profileDir}` : profileDir;
+  } else if (state.hostMissing) {
+    profileSubtitle.textContent = "Companion CLI required";
   } else {
     profileSubtitle.textContent = state.connected ? "Auto-detecting profile…" : "Disconnected";
   }
@@ -118,7 +155,7 @@ function render(state) {
 
   renderAttached(state.attachedTabInfos);
 
-  if (state.lastError) {
+  if (state.lastError && !state.hostMissing) {
     errorBox.textContent = state.lastError;
     errorBox.classList.add("visible");
   } else {
@@ -140,16 +177,30 @@ async function refresh() {
 }
 
 toggleBtn.addEventListener("click", async () => {
-  await chrome.runtime.sendMessage({
-    type: "popup.setPaused",
-    paused: !currentState?.paused,
-  });
+  if (!currentState?.paused && !currentState?.connected) {
+    await chrome.runtime.sendMessage({ type: "popup.reconnect" });
+  } else {
+    await chrome.runtime.sendMessage({
+      type: "popup.setPaused",
+      paused: !currentState?.paused,
+    });
+  }
   await refresh();
 });
 
 detachBtn.addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "popup.detachAll" });
   await refresh();
+});
+
+copyCmdBtn.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText("pw-chrome bridge install");
+    copyCmdLabel.textContent = "Copied ✓";
+    setTimeout(() => {
+      copyCmdLabel.textContent = "Copy";
+    }, 1200);
+  } catch {}
 });
 
 copyIdBtn.addEventListener("click", async () => {

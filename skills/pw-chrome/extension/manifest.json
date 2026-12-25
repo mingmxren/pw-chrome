@@ -1,8 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "pw-chrome Bridge",
+  "name": "PW Browser Bridge",
   "version": "0.1.0",
-  "description": "Local developer automation bridge for pw-chrome via Chrome Native Messaging.",
+  "description": "Local Native Messaging DevTools bridge for the pw-chrome CLI (for Google Chrome™).",
+  "minimum_chrome_version": "116",
+  "homepage_url": "https://github.com/mingmxren/pw-chrome",
   "permissions": [
     "debugger",
     "tabs",
@@ -21,7 +23,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "pw-chrome Bridge",
+    "default_title": "PW Browser Bridge",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

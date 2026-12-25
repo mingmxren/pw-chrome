@@ -33,7 +33,25 @@ import {
 
 export const BRIDGE_HOST_NAME = "io.mingmxren.pw_chrome";
 export const BRIDGE_EXT_ID = "fenjhgogkgnknjekldebkpnfigceebkf";
+// Set after uploading the initial draft to Chrome Web Store so both CWS and unpacked dev IDs are accepted.
+export const BRIDGE_CWS_EXT_ID = "";
 const NATIVE_LAUNCHER_MARKER = "# pw-chrome-native-host-v1";
+
+export function knownBridgeExtIds(extraIds = [], env = process.env) {
+  const fromEnv = String(env.PW_CHROME_EXTRA_EXT_IDS || "")
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const all = [
+    BRIDGE_CWS_EXT_ID,
+    BRIDGE_EXT_ID,
+    ...fromEnv,
+    ...(Array.isArray(extraIds) ? extraIds : []),
+  ]
+    .map((s) => String(s || "").trim())
+    .filter(Boolean);
+  return [...new Set(all)];
+}
 const HOST_CHUNK_THRESHOLD = 850_000; // Chrome host->extension limit is 1 MiB
 const HOST_CHUNK_SIZE = 700_000;
 
@@ -220,8 +238,8 @@ function pidAlive(pid) {
   }
 }
 
-export function isBridgeExtInstalledInProfile(profilePath, extIds = [BRIDGE_EXT_ID]) {
-  const ids = Array.isArray(extIds) ? extIds : [BRIDGE_EXT_ID];
+export function isBridgeExtInstalledInProfile(profilePath, extIds = knownBridgeExtIds()) {
+  const ids = Array.isArray(extIds) && extIds.length > 0 ? extIds : knownBridgeExtIds();
   for (const id of ids) {
     if (fs.existsSync(path.join(profilePath, "Extensions", id))) return true;
   }
@@ -256,7 +274,7 @@ export function findProfileDirByStorageProbe(userDataDir, extIds, needles, onErr
     return "";
   }
   const dirs = entries.filter((e) => e === "Default" || /^Profile \d+$/.test(e));
-  const ids = Array.isArray(extIds) && extIds.length > 0 ? extIds : [BRIDGE_EXT_ID];
+  const ids = Array.isArray(extIds) && extIds.length > 0 ? extIds : knownBridgeExtIds();
 
   for (const dir of dirs) {
     for (const extId of ids) {
@@ -289,7 +307,7 @@ export function findProfileDirByStorageProbe(userDataDir, extIds, needles, onErr
   return "";
 }
 
-export function readChromeProfileInfos(userDataDir, extIds = [BRIDGE_EXT_ID]) {
+export function readChromeProfileInfos(userDataDir, extIds = knownBridgeExtIds()) {
   if (!userDataDir || !fs.existsSync(userDataDir)) return [];
   let infoCache = {};
   try {
@@ -405,7 +423,7 @@ export class BridgeServer extends EventEmitter {
     this.stateDir = stateDir;
     this.browser = browser;
     this.userDataDir = userDataDir;
-    this.extIds = [BRIDGE_EXT_ID, ...extraExtensionIds.filter(Boolean)];
+    this.extIds = knownBridgeExtIds(extraExtensionIds);
     this.log = log;
 
     this.startedAt = Date.now();
@@ -1443,6 +1461,20 @@ class BridgeSingleTabProxy {
 // CLI Client Discovery & Installation Helpers
 // ---------------------------------------------------------------------------
 
+function installedAllowedExtIds(dataDir = defaultDataDir()) {
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(dataDir, "bridge-install.json"), "utf8"));
+    return (meta?.allowedOrigins || [])
+      .map((o) => {
+        const m = String(o).match(/^chrome-extension:\/\/([a-p]{32})\/?$/i);
+        return m ? m[1] : "";
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 export async function listLiveBridges(stateDir = defaultStateDir(), { userDataDir = "" } = {}) {
   const dir = path.join(stateDir, "bridges");
   if (!fs.existsSync(dir)) return [];
@@ -1476,12 +1508,13 @@ export async function listLiveBridges(stateDir = defaultStateDir(), { userDataDi
         // and push the binding back to the bridge & extension automatically.
         const effectiveUserDataDir = userDataDir || merged.userDataDir || "";
         if (!merged.profileDir && effectiveUserDataDir && (merged.probeNonce || merged.instanceId)) {
-          const probedDir = findProfileDirByStorageProbe(effectiveUserDataDir, [BRIDGE_EXT_ID], [
+          const probeExtIds = knownBridgeExtIds(installedAllowedExtIds());
+          const probedDir = findProfileDirByStorageProbe(effectiveUserDataDir, probeExtIds, [
             merged.probeNonce,
             merged.instanceId,
           ]);
           if (probedDir) {
-            const profiles = readChromeProfileInfos(effectiveUserDataDir, [BRIDGE_EXT_ID]);
+            const profiles = readChromeProfileInfos(effectiveUserDataDir, probeExtIds);
             const match = profiles.find((p) => p.dir.toLowerCase() === probedDir.toLowerCase());
             const profileDir = match ? match.dir : probedDir;
             const profileName = match ? match.name : probedDir;
@@ -1573,10 +1606,7 @@ export function installBridge({
     writeFileAtomic(launcherPath, sh, 0o755);
   }
 
-  const allowedOrigins = [
-    `chrome-extension://${BRIDGE_EXT_ID}/`,
-    ...extraExtensionIds.filter(Boolean).map((id) => `chrome-extension://${id}/`),
-  ];
+  const allowedOrigins = knownBridgeExtIds(extraExtensionIds).map((id) => `chrome-extension://${id}/`);
 
   const manifestPath = nativeMessagingManifestPath(browser);
   const manifestObj = {

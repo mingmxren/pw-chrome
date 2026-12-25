@@ -11,6 +11,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
 const brokerMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/cdp-broker.mjs")).href);
 const hostMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/native-host.mjs")).href);
+const cwsMod = await import(pathToFileURL(path.join(repoRoot, "scripts/pack-cws.mjs")).href);
 const cliScript = path.join(repoRoot, "skills/pw-chrome/scripts/pw-chrome.mjs");
 
 function makeFakeUserDataDir(tmpRoot, profiles) {
@@ -280,6 +281,35 @@ await test("findProfileDirByStorageProbe distinguishes multiple simultaneously i
     );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// 3c. Chrome Web Store preflight validator & ZIP packager (strips key, checks padding/trademark/no-innerHTML)
+await test("CWS preflight check passes and pack-cws produces a key-stripped ZIP", async () => {
+  const check = cwsMod.validateExtensionForCws();
+  assert.equal(check.ok, true, `CWS preflight errors: ${check.errors.join("; ")}`);
+  assert.equal(check.icon128.width, 128);
+  assert.equal(check.icon128.height, 128);
+  assert.ok(check.icon128.padLeft >= 14 && check.icon128.padTop >= 14, `expected >=14px padding, got ${JSON.stringify(check.icon128)}`);
+
+  const tmpZip = path.join(os.tmpdir(), `pw-cws-test-${Date.now()}.zip`);
+  try {
+    const packed = cwsMod.packCws({ outPath: tmpZip });
+    assert.equal(packed.strippedKey, true);
+    assert.ok(fs.existsSync(tmpZip) && packed.bytes > 1000);
+    // Verify manifest.json inside ZIP has NO "key" field
+    const { spawnSync } = await import("node:child_process");
+    const unzipped = spawnSync("unzip", ["-p", tmpZip, "manifest.json"], { encoding: "utf8" });
+    assert.equal(unzipped.status, 0, unzipped.stderr);
+    const zManifest = JSON.parse(unzipped.stdout);
+    assert.equal("key" in zManifest, false, "CWS upload manifest must not contain 'key'");
+    assert.equal(zManifest.name, "PW Browser Bridge");
+    assert.ok(zManifest.minimum_chrome_version);
+    assert.ok(zManifest.homepage_url);
+  } finally {
+    try {
+      fs.unlinkSync(tmpZip);
+    } catch {}
   }
 });
 

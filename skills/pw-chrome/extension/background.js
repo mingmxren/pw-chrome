@@ -15,10 +15,13 @@ const SESSION_KEY_OWNED = "pwChromeOwnedSessions";
 const NON_DEBUGGABLE_SCHEMES = [
   "chrome:",
   "chrome-extension:",
+  "chrome-search:",
+  "chrome-untrusted:",
   "edge:",
   "devtools:",
   "view-source:",
 ];
+const MAX_TRANSIENT_RECONNECTS = 6;
 const GROUP_COLORS = new Set([
   "grey",
   "blue",
@@ -33,11 +36,14 @@ const GROUP_COLORS = new Set([
 
 let port = null;
 let connected = false;
+let hostMissing = false;
 let lastError = "";
 let reconnectDelayMs = 1000;
+let reconnectAttempts = 0;
 let reconnectTimer = null;
 
 let instanceId = "";
+let probeNonce = "";
 let binding = null; // auto-detected by native-host: { profileDir, profileName }
 let paused = false;
 
@@ -94,12 +100,17 @@ function setTabBadge(tabId, active) {
   Promise.all(ops).catch(() => {});
 }
 
+function isHostMissingError(msg) {
+  return /not found|forbidden|not specified/i.test(String(msg || ""));
+}
+
 function setGlobalBadge() {
   if (paused) {
     chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#64748B" }).catch(() => {});
     chrome.action.setBadgeTextColor?.({ color: "#FFFFFF" }).catch(() => {});
-  } else if (connected) {
+  } else if (connected || hostMissing) {
+    // Keep icon clean when connected or awaiting initial CLI setup (avoid alarming red badge on fresh install).
     chrome.action.setBadgeText({ text: "" }).catch(() => {});
   } else {
     chrome.action.setBadgeText({ text: "!" }).catch(() => {});
@@ -124,9 +135,13 @@ async function restoreState() {
     STORAGE_KEY_PAUSED,
   ]);
   instanceId = local[STORAGE_KEY_INSTANCE] || crypto.randomUUID();
-  if (!local[STORAGE_KEY_INSTANCE]) {
-    await chrome.storage.local.set({ [STORAGE_KEY_INSTANCE]: instanceId });
-  }
+  probeNonce = crypto.randomUUID();
+  await chrome.storage.local
+    .set({
+      [STORAGE_KEY_INSTANCE]: instanceId,
+      [STORAGE_KEY_PROBE]: probeNonce,
+    })
+    .catch(() => {});
   paused = Boolean(local[STORAGE_KEY_PAUSED]);
 
   try {
@@ -164,12 +179,14 @@ function sendToHost(msg) {
 }
 
 function scheduleReconnect() {
-  if (paused || reconnectTimer) return;
+  if (paused || hostMissing || reconnectTimer) return;
+  if (reconnectAttempts >= MAX_TRANSIENT_RECONNECTS) return;
   const delay = reconnectDelayMs;
+  reconnectAttempts += 1;
   reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    connectHost();
+    void connectHost();
   }, delay);
 }
 
@@ -203,21 +220,23 @@ async function detachAllDebuggers() {
 async function connectHost() {
   if (paused || port) return;
   try {
-    // Write a fresh probe nonce to chrome.storage.local so Chrome flushes it into this
-    // profile's own Local Extension Settings WAL (.log), letting native-host identify the
-    // exact profile directory with 100% certainty even when multiple profiles run at once.
-    const probeNonce = crypto.randomUUID();
-    await chrome.storage.local.set({ [STORAGE_KEY_PROBE]: probeNonce }).catch(() => {});
+    if (!probeNonce) {
+      probeNonce = crypto.randomUUID();
+      await chrome.storage.local.set({ [STORAGE_KEY_PROBE]: probeNonce }).catch(() => {});
+    }
     if (paused || port) return;
 
     const p = chrome.runtime.connectNative(HOST_NAME);
     port = p;
     connected = true;
+    hostMissing = false;
     lastError = "";
     setGlobalBadge();
 
     p.onMessage.addListener((msg) => {
       reconnectDelayMs = 1000;
+      reconnectAttempts = 0;
+      hostMissing = false;
       void handleHostMessage(msg);
     });
 
@@ -227,9 +246,10 @@ async function connectHost() {
         port = null;
         connected = false;
         if (errMsg) lastError = errMsg;
+        hostMissing = isHostMissingError(errMsg);
         setGlobalBadge();
         void detachAllDebuggers();
-        scheduleReconnect();
+        if (!hostMissing) scheduleReconnect();
       }
     });
 
@@ -246,8 +266,9 @@ async function connectHost() {
     port = null;
     connected = false;
     lastError = err?.message || String(err);
+    hostMissing = isHostMissingError(lastError);
     setGlobalBadge();
-    scheduleReconnect();
+    if (!hostMissing) scheduleReconnect();
   }
 }
 
@@ -556,42 +577,53 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 // Inherit session Tab Group ownership for popup/window.open child tabs (including cross-origin
 // or noopener popups that inherit groupId without openerTabId) so no grey orphans leak.
 chrome.tabs.onCreated.addListener((tab) => {
-  let owner = "";
-  if (tab.openerTabId !== undefined) {
-    owner = ownedTabSession.get(tab.openerTabId) || "";
-  }
-  if (!owner && tab.groupId !== undefined && tab.groupId >= 0) {
-    owner = findSessionByGroupId(tab.groupId);
-  }
-  if (!owner) return;
-  ownedTabSession.set(tab.id, owner);
-  void persistOwnedState();
-  const grp = sessionGroups.get(owner);
-  if (grp && tab.groupId !== grp.groupId) {
-    void moveTabIntoSessionGroup(tab.id, owner, grp.color).catch(() => {});
-  }
+  void (async () => {
+    if (bootPromise) await bootPromise;
+    let owner = "";
+    if (tab.openerTabId !== undefined) {
+      owner = ownedTabSession.get(tab.openerTabId) || "";
+    }
+    if (!owner && tab.groupId !== undefined && tab.groupId >= 0) {
+      owner = findSessionByGroupId(tab.groupId);
+    }
+    if (!owner) return;
+    ownedTabSession.set(tab.id, owner);
+    void persistOwnedState();
+    const grp = sessionGroups.get(owner);
+    if (grp && tab.groupId !== grp.groupId) {
+      void moveTabIntoSessionGroup(tab.id, owner, grp.color).catch(() => {});
+    }
+  })();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  attachedTabs.delete(tabId);
-  if (ownedTabSession.delete(tabId)) {
-    void persistOwnedState();
-  }
-  sendToHost({ type: "tab.removed", tabId });
+  void (async () => {
+    if (bootPromise) await bootPromise;
+    attachedTabs.delete(tabId);
+    if (ownedTabSession.delete(tabId)) {
+      void persistOwnedState();
+    }
+    sendToHost({ type: "tab.removed", tabId });
+  })();
 });
 
 chrome.tabGroups.onRemoved.addListener((group) => {
-  for (const [session, entry] of sessionGroups.entries()) {
-    if (entry.groupId === group.id) {
-      sessionGroups.delete(session);
-      void persistOwnedState();
+  void (async () => {
+    if (bootPromise) await bootPromise;
+    for (const [session, entry] of sessionGroups.entries()) {
+      if (entry.groupId === group.id) {
+        sessionGroups.delete(session);
+        void persistOwnedState();
+      }
     }
-  }
+  })();
 });
 
-// Popup UI message channel.
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+// Popup UI message channel (restricted strictly to this extension).
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (sender?.id && sender.id !== chrome.runtime.id) return false;
   (async () => {
+    if (bootPromise) await bootPromise;
     switch (msg?.type) {
       case "popup.getState": {
         const allTabs = await chrome.tabs.query({}).catch(() => []);
@@ -609,6 +641,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           ok: true,
           version: chrome.runtime.getManifest().version,
           connected,
+          hostMissing,
           paused,
           lastError,
           instanceId,
@@ -629,6 +662,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
         return { ok: true };
       }
+      case "popup.reconnect": {
+        paused = false;
+        hostMissing = false;
+        lastError = "";
+        reconnectDelayMs = 1000;
+        reconnectAttempts = 0;
+        await chrome.storage.local.set({ [STORAGE_KEY_PAUSED]: false }).catch(() => {});
+        disconnectHost();
+        await connectHost();
+        return { ok: true, connected, hostMissing };
+      }
       case "popup.setPaused":
         paused = Boolean(msg.paused);
         await chrome.storage.local.set({ [STORAGE_KEY_PAUSED]: paused });
@@ -636,10 +680,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           await detachAllDebuggers();
           disconnectHost();
         } else {
+          hostMissing = false;
           reconnectDelayMs = 1000;
-          void connectHost();
+          reconnectAttempts = 0;
+          await connectHost();
         }
-        return { ok: true, paused, connected };
+        return { ok: true, paused, connected, hostMissing };
       case "popup.detachAll":
         await detachAllDebuggers();
         return { ok: true };
