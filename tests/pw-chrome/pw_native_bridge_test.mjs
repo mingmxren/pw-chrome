@@ -911,6 +911,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   const beforeUnloadAttachedTabs = new Map(); // tabId -> { resolveRemove }
   const beforeUnloadDetachedTabs = new Map(); // tabId -> removeAttempts
   const dialogAcceptCalls = [];
+  const alarmCreateCalls = [];
 
   const mockChrome = {
     runtime: {
@@ -951,7 +952,10 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
       setBadgeTextColor: async () => {},
     },
     alarms: {
-      create: (name, info) => { alarms.set(name, info); },
+      create: (name, info) => {
+        alarmCreateCalls.push({ name, info });
+        alarms.set(name, info);
+      },
       clear: async (name) => { alarms.delete(name); },
       onAlarm: { addListener: (fn) => { onAlarmHandler = fn; } },
     },
@@ -1397,6 +1401,60 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   // bu-detached's closeTabSafely triggers the 2nd force chrome.tabs.remove and completes cleanly!
   await slowClosePromise;
   assert.ok(!tabs.has(buDetachedTab.tabId), "detached beforeunload tab must close via force fallback");
+
+  // 11. Alarm coalescing: rapid cdp.send calls must NOT spam chrome.alarms.create!
+  const burstTab = await hostReq("tabs.create", { url: "https://burst.test", session: "alarm-burst", color: "cyan" });
+  await hostReq("session.upsert", { session: "alarm-burst", mode: "temp-group", closeOnDisconnect: true, ttlMs: 900000, tabId: burstTab.tabId });
+  await hostReq("cdp.attach", { tabId: burstTab.tabId, session: "alarm-burst" });
+  const alarmCallsBefore = alarmCreateCalls.length;
+  for (let i = 0; i < 10; i++) {
+    await hostReq("cdp.send", { tabId: burstTab.tabId, method: "Runtime.evaluate", params: { expression: String(i) } });
+  }
+  assert.equal(alarmCreateCalls.length, alarmCallsBefore, "rapid cdp.send must coalesce chrome.alarms updates");
+
+  // 12. popup.detachTab MUST emit cdp.detached to host (so native-host never keeps stale _attachedTabs)!
+  const outboxBeforePopupDetach = hostOutbox.length;
+  await popupReq({ type: "popup.detachTab", tabId: burstTab.tabId });
+  assert.ok(
+    hostOutbox.slice(outboxBeforePopupDetach).some((m) => m.type === "cdp.detached" && m.tabId === burstTab.tabId),
+    "popup.detachTab must notify host via cdp.detached"
+  );
+
+  // 13. closeSessionTabs must NEVER close an unowned user tab that happens to sit in the same Tab Group!
+  const draggedUserTab = { id: 999, windowId: 1, index: 9, active: false, title: "User Tab", url: "https://user.test/", groupId: burstTab.groupId, discarded: false, status: "complete" };
+  tabs.set(999, draggedUserTab);
+  await hostReq("session.closeTabs", { session: "alarm-burst" });
+  assert.ok(!tabs.has(burstTab.tabId), "owned session tab must close");
+  assert.ok(tabs.has(999), "unowned user tab in same group must NEVER be closed");
+  tabs.delete(999);
+
+  // 14. Base64 UTF-8 chunk reassembly (CJK + emoji) decodes cleanly!
+  const b64Payload = JSON.stringify({ type: "req", id: 99999, method: "ping", params: { note: "中文🚀分片" } });
+  const b64Full = Buffer.from(b64Payload, "utf8").toString("base64");
+  const mid = Math.floor(b64Full.length / 2);
+  // Align slice to multiple of 4 so each chunk is valid standalone base64 (matches host encoder)
+  const cut = mid - (mid % 4);
+  const outboxBeforeB64 = hostOutbox.length;
+  portMessageHandler({ type: "chunk", chunkId: "b64-1", index: 0, total: 2, encoding: "base64", data: b64Full.slice(0, cut) });
+  portMessageHandler({ type: "chunk", chunkId: "b64-1", index: 1, total: 2, encoding: "base64", data: b64Full.slice(cut) });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    hostOutbox.slice(outboxBeforeB64).some((m) => m.type === "res" && m.id === 99999 && m.ok === true),
+    "base64 UTF-8 chunks must reassemble and dispatch cleanly"
+  );
+
+  // 15. Atomic session.onClientDisconnected honors userExtendedUntil defer vs immediate close!
+  const discTab = await hostReq("tabs.create", { url: "https://disc.test", session: "disc-ext", color: "blue" });
+  await hostReq("session.upsert", { session: "disc-ext", mode: "temp-group", closeOnDisconnect: true, ttlMs: 900000, tabId: discTab.tabId });
+  await hostReq("cdp.attach", { tabId: discTab.tabId, session: "disc-ext" });
+  await popupReq({ type: "popup.extendSession", session: "disc-ext", deltaMs: 900000 });
+  const discRes1 = await hostReq("session.onClientDisconnected", { session: "disc-ext", forceClose: false });
+  assert.equal(discRes1.action, "deferred", "extended temp-group must defer close on non-forced disconnect");
+  assert.ok(tabs.has(discTab.tabId), "extended temp-group tab must remain open");
+  assert.ok(!attached.has(discTab.tabId), "extended temp-group debugger must detach");
+  const discRes2 = await hostReq("session.onClientDisconnected", { session: "disc-ext", forceClose: true });
+  assert.equal(discRes2.action, "closed", "forced disconnect must close extended temp-group");
+  assert.ok(!tabs.has(discTab.tabId), "forced disconnect must close tab");
 
   // Clean up remaining timer
   await popupReq({ type: "popup.closeSession", session: "temp-ui" });

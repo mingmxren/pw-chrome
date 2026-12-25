@@ -41,7 +41,17 @@ const AGENT_LABELS = {
 };
 
 let currentState = null;
-const liveNodes = [];
+let renderSeq = 0;
+let actionError = "";
+let copyCmdTimer = null;
+let copyIdTimer = null;
+let copyIdFlashActive = false;
+let portConnected = false;
+
+// Keyed DOM reconciliation map: sessionName -> CardView (avoids tearing down DOM on updates)
+const cardViews = new Map();
+
+toggleBtn.disabled = true;
 
 function shortId(id) {
   if (!id || id.length <= 14) return id || "-";
@@ -61,7 +71,10 @@ function formatHostPath(rawUrl) {
       const p = u.pathname && u.pathname !== "/" ? u.pathname : "";
       return `${u.host}${p}`;
     }
-    return `${u.protocol}//${u.host}${u.pathname || ""}`;
+    if (u.host || u.protocol === "file:") {
+      return `${u.protocol}//${u.host}${u.pathname || ""}`;
+    }
+    return `${u.protocol}${u.pathname || ""}`;
   } catch {
     return rawUrl;
   }
@@ -101,17 +114,18 @@ function updateLiveTtlText(el, session, now) {
   if (!Number.isFinite(session.expiresAt) || !session.expiresAt) {
     el.textContent = "No expiry";
     el.classList.remove("soon");
-    return;
+    return false;
   }
   const rem = session.expiresAt - now;
-  const verb = session.mode === "temp-group" && session.closeOnExpire ? "close" : "detach";
+  const verb = session.mode === "temp-group" ? "close" : "detach";
   if (rem <= 0) {
     el.textContent = verb === "close" ? "Closing…" : "Detaching…";
     el.classList.add("soon");
-    return;
+    return true;
   }
   el.textContent = `${formatCountdown(rem)} · ${verb}`;
   el.classList.toggle("soon", rem <= 120_000);
+  return false;
 }
 
 function updateActivityText(el, session, now) {
@@ -153,245 +167,342 @@ function createCloseSvg() {
   return svg;
 }
 
+function renderErrorBox() {
+  const msg = actionError || (currentState && !currentState.hostMissing ? currentState.lastError : "");
+  if (msg) {
+    errorBox.textContent = msg;
+    errorBox.classList.add("visible");
+  } else {
+    errorBox.textContent = "";
+    errorBox.classList.remove("visible");
+  }
+}
+
+async function runAction(btn, msg, { refreshAfter = true } = {}) {
+  if (btn?.disabled) return;
+  if (btn) btn.disabled = true;
+  actionError = "";
+  try {
+    const res = await chrome.runtime.sendMessage(msg);
+    if (res && res.ok === false) {
+      actionError = res.error || "Action failed.";
+    }
+  } catch (err) {
+    actionError = err?.message || String(err);
+  } finally {
+    if (btn) btn.disabled = false;
+    if (refreshAfter) {
+      await refresh();
+    } else {
+      renderErrorBox();
+    }
+  }
+}
+
+function createTabRowView(tabId) {
+  const root = document.createElement("div");
+  root.className = "session-tab";
+
+  const focusBtn = document.createElement("button");
+  focusBtn.type = "button";
+  focusBtn.className = "tab-focus-btn";
+
+  const tdot = document.createElement("span");
+  tdot.className = "tab-state-dot";
+
+  const ttext = document.createElement("div");
+  ttext.className = "tab-text";
+
+  const ttitle = document.createElement("div");
+  ttitle.className = "tab-title";
+
+  const turl = document.createElement("div");
+  turl.className = "tab-url";
+
+  ttext.append(ttitle, turl);
+  focusBtn.append(tdot, ttext);
+  focusBtn.addEventListener("click", () => {
+    void runAction(focusBtn, { type: "popup.focusTab", tabId }, { refreshAfter: false });
+  });
+
+  const detBtn = document.createElement("button");
+  detBtn.type = "button";
+  detBtn.className = "icon-btn hidden";
+  detBtn.title = "Detach debugger from this tab";
+  detBtn.appendChild(createCloseSvg());
+  detBtn.addEventListener("click", () => {
+    void runAction(detBtn, { type: "popup.detachTab", tabId });
+  });
+
+  root.append(focusBtn, detBtn);
+  return { root, focusBtn, tdot, ttitle, turl, detBtn };
+}
+
+function createSessionCardView(sessionName) {
+  const root = document.createElement("div");
+  root.className = "session-card";
+
+  // Row 1: dot + name + mode badge + live countdown chip
+  const top = document.createElement("div");
+  top.className = "session-top";
+  const idWrap = document.createElement("div");
+  idWrap.className = "session-id-wrap";
+
+  const dot = document.createElement("span");
+  dot.className = "group-dot";
+  const nameEl = document.createElement("span");
+  nameEl.className = "session-name";
+  const modeBadge = document.createElement("span");
+  modeBadge.className = "mode-badge";
+  idWrap.append(dot, nameEl, modeBadge);
+
+  const ttlChip = document.createElement("span");
+  ttlChip.className = "ttl-chip";
+  top.append(idWrap, ttlChip);
+  root.appendChild(top);
+
+  // Row 2: provenance pills
+  const prov = document.createElement("div");
+  prov.className = "provenance-row";
+
+  const agentPill = document.createElement("span");
+  agentPill.className = "meta-pill agent";
+  const wsPill = document.createElement("span");
+  wsPill.className = "meta-pill hidden";
+  const convBtn = document.createElement("button");
+  convBtn.type = "button";
+  convBtn.className = "meta-pill conv-btn hidden";
+
+  const view = {
+    sessionName,
+    session: null,
+    root,
+    dot,
+    nameEl,
+    modeBadge,
+    ttlChip,
+    agentPill,
+    wsPill,
+    convBtn,
+    convCopyVal: "",
+    convShortText: "",
+    convCopiedTimer: null,
+    convCopyActive: false,
+    labelEl: document.createElement("div"),
+    actEl: document.createElement("div"),
+    tabRows: document.createElement("div"),
+    tabViews: new Map(),
+    keepBtn: document.createElement("button"),
+    extBtn: document.createElement("button"),
+    detachSessionBtn: document.createElement("button"),
+    closeBtn: document.createElement("button"),
+  };
+
+  convBtn.addEventListener("click", async () => {
+    if (!view.convCopyVal) return;
+    try {
+      await navigator.clipboard.writeText(view.convCopyVal);
+      if (view.convCopiedTimer) clearTimeout(view.convCopiedTimer);
+      view.convCopyActive = true;
+      convBtn.textContent = "Copied ✓";
+      view.convCopiedTimer = setTimeout(() => {
+        view.convCopyActive = false;
+        convBtn.textContent = view.convShortText;
+      }, 1200);
+    } catch {}
+  });
+
+  prov.append(agentPill, wsPill, convBtn);
+  root.appendChild(prov);
+
+  view.labelEl.className = "session-label-note hidden";
+  root.appendChild(view.labelEl);
+
+  view.actEl.className = "activity-line";
+  root.appendChild(view.actEl);
+
+  view.tabRows.className = "tab-rows";
+  root.appendChild(view.tabRows);
+
+  // Row 4: lifecycle action buttons (reused in place across updates)
+  const actions = document.createElement("div");
+  actions.className = "session-actions";
+
+  view.keepBtn.type = "button";
+  view.keepBtn.className = "mini-btn keep hidden";
+  view.keepBtn.textContent = "Keep";
+  view.keepBtn.title = "Keep tabs open and disable auto-close";
+  view.keepBtn.addEventListener("click", () => {
+    void runAction(view.keepBtn, { type: "popup.keepSession", session: sessionName });
+  });
+
+  view.extBtn.type = "button";
+  view.extBtn.className = "mini-btn hidden";
+  view.extBtn.textContent = "+15m";
+  view.extBtn.title = "Extend expiry countdown by 15 minutes";
+  view.extBtn.addEventListener("click", () => {
+    void runAction(view.extBtn, { type: "popup.extendSession", session: sessionName });
+  });
+
+  view.detachSessionBtn.type = "button";
+  view.detachSessionBtn.className = "mini-btn spacer-right hidden";
+  view.detachSessionBtn.textContent = "Detach";
+  view.detachSessionBtn.title = "Detach debugger while keeping tab(s) open";
+  view.detachSessionBtn.addEventListener("click", () => {
+    void runAction(view.detachSessionBtn, { type: "popup.detachSession", session: sessionName });
+  });
+
+  view.closeBtn.type = "button";
+  view.closeBtn.className = "mini-btn danger hidden";
+  view.closeBtn.title = "Detach and close all temporary tabs in this session";
+  view.closeBtn.addEventListener("click", () => {
+    void runAction(view.closeBtn, { type: "popup.closeSession", session: sessionName });
+  });
+
+  actions.append(view.keepBtn, view.extBtn, view.detachSessionBtn, view.closeBtn);
+  root.appendChild(actions);
+  return view;
+}
+
+function updateSessionCardView(view, s, now) {
+  view.session = s;
+
+  view.dot.className = s.mode === "existing-tab" ? "group-dot existing" : "group-dot";
+  view.dot.style.background = s.mode === "existing-tab" ? "" : GROUP_COLOR_HEX[s.color] || GROUP_COLOR_HEX.blue;
+
+  const displayName =
+    s.mode === "existing-tab" && s.session.startsWith("bridge-tab-") && s.tabIds?.length === 1
+      ? `Tab #${s.tabIds[0]}`
+      : s.session;
+  view.nameEl.textContent = displayName;
+  view.nameEl.title = s.session;
+
+  view.modeBadge.className = `mode-badge ${s.mode}`;
+  view.modeBadge.textContent = formatModeLabel(s.mode);
+
+  updateLiveTtlText(view.ttlChip, s, now);
+
+  view.agentPill.textContent = formatAgentLabel(s.agent, s.subagent);
+
+  if (s.workspace) {
+    view.wsPill.classList.remove("hidden");
+    view.wsPill.textContent = s.workspace;
+    view.wsPill.title = s.cwd || s.workspace;
+  } else {
+    view.wsPill.classList.add("hidden");
+  }
+
+  if (s.conversationId) {
+    view.convBtn.classList.remove("hidden");
+    view.convShortText = `conv ${shortConv(s.conversationId)}`;
+    view.convCopyVal =
+      String(s.agent || "").toLowerCase() === "antigravity"
+        ? `conversation://${s.conversationId}`
+        : s.conversationId;
+    view.convBtn.title = `Click to copy: ${view.convCopyVal}`;
+    if (!view.convCopyActive) view.convBtn.textContent = view.convShortText;
+  } else {
+    view.convBtn.classList.add("hidden");
+  }
+
+  if (s.label) {
+    view.labelEl.classList.remove("hidden");
+    view.labelEl.textContent = s.label;
+    view.labelEl.title = s.label;
+  } else {
+    view.labelEl.classList.add("hidden");
+  }
+
+  updateActivityText(view.actEl, s, now);
+
+  // Reconcile tab rows in place by tabId
+  const tabs = Array.isArray(s.tabs) ? s.tabs : [];
+  const nextTabIds = new Set(tabs.map((t) => t.tabId));
+  for (const [tid, row] of [...view.tabViews.entries()]) {
+    if (!nextTabIds.has(tid)) {
+      row.root.remove();
+      view.tabViews.delete(tid);
+    }
+  }
+  for (let i = 0; i < tabs.length; i++) {
+    const tab = tabs[i];
+    let row = view.tabViews.get(tab.tabId);
+    if (!row) {
+      row = createTabRowView(tab.tabId);
+      view.tabViews.set(tab.tabId, row);
+    }
+    row.focusBtn.title = `Focus tab #${tab.tabId}: ${tab.url || tab.title}`;
+    row.tdot.className = tab.attached ? "tab-state-dot" : "tab-state-dot idle";
+    row.ttitle.textContent = tab.title || `Tab ${tab.tabId}`;
+    row.turl.textContent = `${formatHostPath(tab.url)} · #${tab.tabId}`;
+    row.detBtn.classList.toggle("hidden", !tab.attached);
+    if (view.tabRows.children[i] !== row.root) {
+      view.tabRows.insertBefore(row.root, view.tabRows.children[i] || null);
+    }
+  }
+
+  // Update lifecycle button visibility & right-alignment cleanly
+  const showKeep = s.mode === "temp-group";
+  const showExtend = s.expiresAt !== null && s.expiresAt !== undefined;
+  const showDetach = s.mode !== "temp-group" && s.attachedCount > 0;
+  const showClose = s.mode !== "existing-tab";
+
+  view.keepBtn.classList.toggle("hidden", !showKeep);
+  view.extBtn.classList.toggle("hidden", !showExtend);
+  view.detachSessionBtn.classList.toggle("hidden", !showDetach);
+  view.closeBtn.classList.toggle("hidden", !showClose);
+  view.closeBtn.textContent = s.tabGroup === false ? "Close Tabs" : "Close Group";
+  view.closeBtn.classList.toggle("spacer-right", showClose && !showDetach);
+}
+
 function renderSessions(sessions, now) {
-  liveNodes.length = 0;
-  const list = Array.isArray(sessions)
-    ? [...sessions].sort((a, b) => {
-        const ca = Number(a?.createdAt || 0);
-        const cb = Number(b?.createdAt || 0);
-        if (ca !== cb) return ca - cb;
-        return String(a?.session || "").localeCompare(String(b?.session || ""));
-      })
-    : [];
+  const list = Array.isArray(sessions) ? sessions : [];
   if (list.length === 0) {
     sessionsCard.classList.add("hidden");
-    sessionsList.replaceChildren();
+    for (const view of cardViews.values()) {
+      if (view.convCopiedTimer) clearTimeout(view.convCopiedTimer);
+      view.root.remove();
+    }
+    cardViews.clear();
     return;
   }
-  const prevScrollTop = sessionsList.scrollTop;
 
   sessionsCard.classList.remove("hidden");
   sessionCountChip.textContent = String(list.length);
-  const frag = document.createDocumentFragment();
 
-  for (const s of list) {
-    const card = document.createElement("div");
-    card.className = "session-card";
-
-    // Row 1: group color dot + session name + mode badge + live countdown chip
-    const top = document.createElement("div");
-    top.className = "session-top";
-
-    const idWrap = document.createElement("div");
-    idWrap.className = "session-id-wrap";
-
-    const dot = document.createElement("span");
-    dot.className = s.mode === "existing-tab" ? "group-dot existing" : "group-dot";
-    if (s.mode !== "existing-tab") {
-      dot.style.background = GROUP_COLOR_HEX[s.color] || GROUP_COLOR_HEX.blue;
+  const nextKeys = new Set(list.map((s) => s.session));
+  for (const [key, view] of [...cardViews.entries()]) {
+    if (!nextKeys.has(key)) {
+      if (view.convCopiedTimer) clearTimeout(view.convCopiedTimer);
+      view.root.remove();
+      cardViews.delete(key);
     }
-
-    const nameEl = document.createElement("span");
-    nameEl.className = "session-name";
-    const displayName =
-      s.mode === "existing-tab" && s.session.startsWith("bridge-tab-") && s.tabIds?.length === 1
-        ? `Tab #${s.tabIds[0]}`
-        : s.session;
-    nameEl.textContent = displayName;
-    nameEl.title = s.session;
-
-    const modeBadge = document.createElement("span");
-    modeBadge.className = `mode-badge ${s.mode}`;
-    modeBadge.textContent = formatModeLabel(s.mode);
-
-    idWrap.append(dot, nameEl, modeBadge);
-
-    const ttlChip = document.createElement("span");
-    ttlChip.className = "ttl-chip";
-    updateLiveTtlText(ttlChip, s, now);
-    liveNodes.push({ kind: "ttl", el: ttlChip, session: s });
-
-    top.append(idWrap, ttlChip);
-    card.appendChild(top);
-
-    // Row 2: caller provenance (Agent, Workspace, copyable Conversation ID)
-    const prov = document.createElement("div");
-    prov.className = "provenance-row";
-
-    const agentPill = document.createElement("span");
-    agentPill.className = "meta-pill agent";
-    agentPill.textContent = formatAgentLabel(s.agent, s.subagent);
-    prov.appendChild(agentPill);
-
-    if (s.workspace) {
-      const wsPill = document.createElement("span");
-      wsPill.className = "meta-pill";
-      wsPill.textContent = s.workspace;
-      wsPill.title = s.cwd || s.workspace;
-      prov.appendChild(wsPill);
-    }
-
-    if (s.conversationId) {
-      const convBtn = document.createElement("button");
-      convBtn.type = "button";
-      convBtn.className = "meta-pill conv-btn";
-      const convShort = `conv ${shortConv(s.conversationId)}`;
-      convBtn.textContent = convShort;
-      const copyVal =
-        s.agent === "antigravity" ? `conversation://${s.conversationId}` : s.conversationId;
-      convBtn.title = `Click to copy: ${copyVal}`;
-      convBtn.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(copyVal);
-          convBtn.textContent = "Copied ✓";
-          setTimeout(() => {
-            convBtn.textContent = convShort;
-          }, 1200);
-        } catch {}
-      });
-      prov.appendChild(convBtn);
-    }
-    card.appendChild(prov);
-
-    if (s.label) {
-      const labelEl = document.createElement("div");
-      labelEl.className = "session-label-note";
-      labelEl.textContent = s.label;
-      labelEl.title = s.label;
-      card.appendChild(labelEl);
-    }
-
-    const actEl = document.createElement("div");
-    actEl.className = "activity-line";
-    updateActivityText(actEl, s, now);
-    liveNodes.push({ kind: "activity", el: actEl, session: s });
-    card.appendChild(actEl);
-
-    // Row 3: tabs belonging to this session (click to focus, × to detach single tab)
-    const tabRows = document.createElement("div");
-    tabRows.className = "tab-rows";
-    for (const tab of s.tabs || []) {
-      const row = document.createElement("div");
-      row.className = "session-tab";
-
-      const focusBtn = document.createElement("button");
-      focusBtn.type = "button";
-      focusBtn.className = "tab-focus-btn";
-      focusBtn.title = `Focus tab #${tab.tabId}: ${tab.url || tab.title}`;
-
-      const tdot = document.createElement("span");
-      tdot.className = tab.attached ? "tab-state-dot" : "tab-state-dot idle";
-
-      const ttext = document.createElement("div");
-      ttext.className = "tab-text";
-
-      const ttitle = document.createElement("div");
-      ttitle.className = "tab-title";
-      ttitle.textContent = tab.title || `Tab ${tab.tabId}`;
-
-      const turl = document.createElement("div");
-      turl.className = "tab-url";
-      turl.textContent = `${formatHostPath(tab.url)} · #${tab.tabId}`;
-
-      ttext.append(ttitle, turl);
-      focusBtn.append(tdot, ttext);
-      focusBtn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({ type: "popup.focusTab", tabId: tab.tabId });
-      });
-
-      row.appendChild(focusBtn);
-
-      if (tab.attached) {
-        const detBtn = document.createElement("button");
-        detBtn.type = "button";
-        detBtn.className = "icon-btn";
-        detBtn.title = "Detach debugger from this tab";
-        detBtn.appendChild(createCloseSvg());
-        detBtn.addEventListener("click", async () => {
-          await chrome.runtime.sendMessage({ type: "popup.detachTab", tabId: tab.tabId });
-          await refresh();
-        });
-        row.appendChild(detBtn);
-      }
-
-      tabRows.appendChild(row);
-    }
-    card.appendChild(tabRows);
-
-    // Row 4: session lifecycle action buttons
-    const actions = document.createElement("div");
-    actions.className = "session-actions";
-
-    if (s.mode === "temp-group") {
-      const keepBtn = document.createElement("button");
-      keepBtn.type = "button";
-      keepBtn.className = "mini-btn keep";
-      keepBtn.textContent = "Keep";
-      keepBtn.title = "Keep tabs open and disable auto-close";
-      keepBtn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({ type: "popup.keepSession", session: s.session });
-        await refresh();
-      });
-      actions.appendChild(keepBtn);
-    }
-
-    if (s.expiresAt !== null && s.expiresAt !== undefined) {
-      const extBtn = document.createElement("button");
-      extBtn.type = "button";
-      extBtn.className = "mini-btn";
-      extBtn.textContent = "+15m";
-      extBtn.title = "Extend expiry countdown by 15 minutes";
-      extBtn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({
-          type: "popup.extendSession",
-          session: s.session,
-          deltaMs: 15 * 60 * 1000,
-        });
-        await refresh();
-      });
-      actions.appendChild(extBtn);
-    }
-
-    if (s.mode !== "temp-group" && s.attachedCount > 0) {
-      const detachSessionBtn = document.createElement("button");
-      detachSessionBtn.type = "button";
-      detachSessionBtn.className = "mini-btn spacer-right";
-      detachSessionBtn.textContent = "Detach";
-      detachSessionBtn.title = "Detach debugger while keeping tab(s) open";
-      detachSessionBtn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({ type: "popup.detachSession", session: s.session });
-        await refresh();
-      });
-      actions.appendChild(detachSessionBtn);
-    }
-
-    if (s.mode !== "existing-tab") {
-      const closeBtn = document.createElement("button");
-      closeBtn.type = "button";
-      closeBtn.className = s.mode === "temp-group" ? "mini-btn danger spacer-right" : "mini-btn danger";
-      closeBtn.textContent = "Close Group";
-      closeBtn.title = "Detach and close all temporary tabs in this group";
-      closeBtn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({ type: "popup.closeSession", session: s.session });
-        await refresh();
-      });
-      actions.appendChild(closeBtn);
-    }
-
-    card.appendChild(actions);
-    frag.appendChild(card);
   }
 
-  sessionsList.replaceChildren(frag);
-  sessionsList.scrollTop = prevScrollTop;
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    let view = cardViews.get(s.session);
+    if (!view) {
+      view = createSessionCardView(s.session);
+      cardViews.set(s.session, view);
+    }
+    updateSessionCardView(view, s, now);
+    if (sessionsList.children[i] !== view.root) {
+      sessionsList.insertBefore(view.root, sessionsList.children[i] || null);
+    }
+  }
 }
 
 function render(state) {
   currentState = state;
+  toggleBtn.disabled = false;
+
   if (!state || !state.ok) {
     statusPill.className = "status-pill err";
     statusText.textContent = "Error";
     setupCard.classList.add("hidden");
+    detachBtn.disabled = true;
+    renderSessions([], Date.now());
     errorBox.textContent = state?.error || "Failed to read bridge state.";
     errorBox.classList.add("visible");
     return;
@@ -406,7 +517,7 @@ function render(state) {
     setupCard.classList.add("hidden");
   } else if (state.connected) {
     statusPill.className = "status-pill ok";
-    statusText.textContent = "Connected";
+    statusText.textContent = state.connectionState === "connecting" ? "Connecting" : "Connected";
     setActionIcon("pause");
     toggleLabel.textContent = "Pause";
     toggleBtn.classList.remove("primary");
@@ -443,55 +554,48 @@ function render(state) {
   const sessCount = Array.isArray(state.sessions) ? state.sessions.length : 0;
   attachedCount.textContent = String(managed);
   attachedCount.classList.toggle("active", managed > 0);
-  managedSub.textContent =
-    sessCount > 0 ? `${sessCount} session${sessCount === 1 ? "" : "s"}` : "active";
+  managedSub.textContent = sessCount > 0 ? `${sessCount} session${sessCount === 1 ? "" : "s"}` : "active";
   detachBtn.disabled = attached === 0;
 
   renderSessions(state.sessions, Date.now());
+  renderErrorBox();
 
-  if (state.lastError && !state.hostMissing) {
-    errorBox.textContent = state.lastError;
-    errorBox.classList.add("visible");
-  } else {
-    errorBox.textContent = "";
-    errorBox.classList.remove("visible");
+  footerMeta.textContent = `Native Messaging · v${state.version || chrome.runtime.getManifest?.().version || ""}`;
+  if (!copyIdFlashActive) {
+    extIdShort.textContent = shortId(state.extensionId);
   }
-
-  footerMeta.textContent = `Native Messaging · v${state.version || "0.2.0"}`;
-  extIdShort.textContent = shortId(state.extensionId);
   copyIdBtn.title = state.extensionId ? `Copy ID: ${state.extensionId}` : "Copy Extension ID";
 }
 
 async function refresh() {
+  const seq = ++renderSeq;
   const res = await chrome.runtime.sendMessage({ type: "popup.getState" }).catch((e) => ({
     ok: false,
     error: String(e),
   }));
+  if (seq !== renderSeq) return;
   render(res);
 }
 
-toggleBtn.addEventListener("click", async () => {
-  if (!currentState?.paused && !currentState?.connected) {
-    await chrome.runtime.sendMessage({ type: "popup.reconnect" });
+toggleBtn.addEventListener("click", () => {
+  if (!currentState) return;
+  if (!currentState.paused && !currentState.connected) {
+    void runAction(toggleBtn, { type: "popup.reconnect" });
   } else {
-    await chrome.runtime.sendMessage({
-      type: "popup.setPaused",
-      paused: !currentState?.paused,
-    });
+    void runAction(toggleBtn, { type: "popup.setPaused", paused: !currentState.paused });
   }
-  await refresh();
 });
 
-detachBtn.addEventListener("click", async () => {
-  await chrome.runtime.sendMessage({ type: "popup.detachAll" });
-  await refresh();
+detachBtn.addEventListener("click", () => {
+  void runAction(detachBtn, { type: "popup.detachAll" });
 });
 
 copyCmdBtn.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText("pw-chrome bridge install");
+    if (copyCmdTimer) clearTimeout(copyCmdTimer);
     copyCmdLabel.textContent = "Copied ✓";
-    setTimeout(() => {
+    copyCmdTimer = setTimeout(() => {
       copyCmdLabel.textContent = "Copy";
     }, 1200);
   } catch {}
@@ -502,28 +606,46 @@ copyIdBtn.addEventListener("click", async () => {
   if (!id) return;
   try {
     await navigator.clipboard.writeText(id);
+    if (copyIdTimer) clearTimeout(copyIdTimer);
+    copyIdFlashActive = true;
     extIdShort.textContent = "Copied ✓";
-    setTimeout(() => {
+    copyIdTimer = setTimeout(() => {
+      copyIdFlashActive = false;
       extIdShort.textContent = shortId(currentState?.extensionId);
     }, 1200);
   } catch {}
 });
 
-// Live 1s countdown & activity tick while popup is open; refresh full state every 3s.
+// Connect push port so background SW delivers state updates immediately without polling churn.
+try {
+  const port = chrome.runtime.connect({ name: "popup" });
+  portConnected = true;
+  port.onMessage.addListener((msg) => {
+    if (msg?.type === "popup.state" && msg.state) {
+      renderSeq++;
+      render(msg.state);
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    portConnected = false;
+  });
+} catch {
+  portConnected = false;
+}
+
+// Lightweight local 1s timer updates countdown/activity text in place; only pulls on overdue expiry or fallback.
 let tickCount = 0;
 setInterval(() => {
   const now = Date.now();
-  let hitZero = false;
-  for (const item of liveNodes) {
-    if (item.kind === "ttl") {
-      updateLiveTtlText(item.el, item.session, now);
-      if (item.session.expiresAt && now >= item.session.expiresAt) hitZero = true;
-    } else if (item.kind === "activity") {
-      updateActivityText(item.el, item.session, now);
-    }
+  let overdue = false;
+  for (const view of cardViews.values()) {
+    if (!view.session) continue;
+    const hitZero = updateLiveTtlText(view.ttlChip, view.session, now);
+    updateActivityText(view.actEl, view.session, now);
+    if (hitZero && now - view.session.expiresAt >= 1500) overdue = true;
   }
   tickCount += 1;
-  if (hitZero || tickCount % 3 === 0) {
+  if (overdue || (!portConnected && tickCount % 4 === 0)) {
     void refresh();
   }
 }, 1000);
