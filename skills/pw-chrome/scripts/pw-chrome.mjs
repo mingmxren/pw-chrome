@@ -1242,7 +1242,7 @@ async function cmdProfiles(argv) {
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
   const profiles = readChromeProfiles(cfg);
   const tokens = readTokensMap(cfg.paths.tokensFile, { warnPerms: false });
-  const liveBridges = await listLiveBridges(cfg.paths.stateDir);
+  const liveBridges = await listLiveBridges(cfg.paths.stateDir, { userDataDir: cfg.userDataDir });
   const bridgeByDir = new Map(
     liveBridges.filter((b) => b.profileDir).map((b) => [b.profileDir.toLowerCase(), b])
   );
@@ -1400,7 +1400,7 @@ async function resolveProfileBridge(cfg, profile, opts, { requireOnline = false 
     }
     return null;
   }
-  const bridge = await findBridgeForProfile(cfg.paths.stateDir, profile);
+  const bridge = await findBridgeForProfile(cfg.paths.stateDir, profile, { userDataDir: cfg.userDataDir });
   if (!bridge && (requireOnline || opts.driver === "bridge")) {
     die(
       `pw-chrome Native Bridge is not online for profile '${profile.name}' (${profile.dir}). Run 'pw-chrome bridge install' and load unpacked extension (${path.join(cfg.paths.dataDir, "extension")}) in that Chrome profile, then verify with 'pw-chrome bridge status'`
@@ -2698,7 +2698,7 @@ Subcommands:
 
   if (action === "status") {
     const st = bridgeInstallStatus({ browser: cfg.browser, dataDir: cfg.paths.dataDir });
-    const online = await listLiveBridges(cfg.paths.stateDir);
+    const online = await listLiveBridges(cfg.paths.stateDir, { userDataDir: cfg.userDataDir });
     const payload = { ...st, online };
     if (jsonOut) {
       console.log(JSON.stringify(payload, null, 2));
@@ -2724,7 +2724,7 @@ Subcommands:
     if (!targetQuery) die("usage: pw-chrome bridge bind <profile> [--bridge-id ID]");
     const profiles = readChromeProfiles(cfg);
     const profile = resolveProfile(targetQuery, cfg, profiles);
-    const online = await listLiveBridges(cfg.paths.stateDir);
+    const online = await listLiveBridges(cfg.paths.stateDir, { userDataDir: cfg.userDataDir });
     if (online.length === 0) die("no online pw-chrome bridge instances found");
     let chosen = null;
     if (bridgeId) {
@@ -2789,7 +2789,7 @@ async function cmdDoctor(argv) {
 
   let profiles = [];
   let profileError = "";
-  const liveBridges = await listLiveBridges(cfg.paths.stateDir);
+  const liveBridges = await listLiveBridges(cfg.paths.stateDir, { userDataDir: cfg.userDataDir });
   const bridgeByDir = new Map(
     liveBridges.filter((b) => b.profileDir).map((b) => [b.profileDir.toLowerCase(), b])
   );

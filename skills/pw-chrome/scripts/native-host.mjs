@@ -241,17 +241,18 @@ export function isBridgeExtInstalledInProfile(profilePath, extIds = [BRIDGE_EXT_
   return false;
 }
 
-export function findProfileDirByStorageProbe(userDataDir, extIds, needles) {
+export function findProfileDirByStorageProbe(userDataDir, extIds, needles, onError = null) {
   const validNeedles = (Array.isArray(needles) ? needles : [needles])
     .map((s) => String(s || "").trim())
     .filter((s) => s.length >= 8)
     .map((s) => Buffer.from(s, "utf8"));
-  if (!userDataDir || validNeedles.length === 0 || !fs.existsSync(userDataDir)) return "";
+  if (!userDataDir || validNeedles.length === 0) return "";
 
   let entries = [];
   try {
     entries = fs.readdirSync(userDataDir);
-  } catch {
+  } catch (err) {
+    onError?.(`readdir(${userDataDir}): ${err.code || err.message}`);
     return "";
   }
   const dirs = entries.filter((e) => e === "Default" || /^Profile \d+$/.test(e));
@@ -279,7 +280,9 @@ export function findProfileDirByStorageProbe(userDataDir, extIds, needles) {
           for (const needle of validNeedles) {
             if (buf.includes(needle)) return dir;
           }
-        } catch {}
+        } catch (err) {
+          onError?.(`readFile(${file}): ${err.code || err.message}`);
+        }
       }
     }
   }
@@ -575,10 +578,11 @@ export class BridgeServer extends EventEmitter {
 
     // 1. Primary deterministic identification: match our probeNonce / instanceId directly inside
     //    <userDataDir>/<profileDir>/Local Extension Settings/<extId>/*.log (works with N profiles!).
-    const probedDir = findProfileDirByStorageProbe(this.userDataDir, this.extIds, [
-      this.probeNonce,
-      this.instanceId,
-    ]);
+    const probedDir = findProfileDirByStorageProbe(
+      this.userDataDir,
+      this.extIds,
+      [this.probeNonce, this.instanceId]
+    );
     if (probedDir) {
       const match = profiles.find((p) => p.dir.toLowerCase() === probedDir.toLowerCase());
       return {
@@ -648,6 +652,7 @@ export class BridgeServer extends EventEmitter {
       ok: true,
       pid: process.pid,
       instanceId: this.instanceId,
+      probeNonce: this.probeNonce,
       extVersion: this.extVersion,
       browser: this.browser,
       userDataDir: this.userDataDir,
@@ -1421,7 +1426,7 @@ class BridgeSingleTabProxy {
 // CLI Client Discovery & Installation Helpers
 // ---------------------------------------------------------------------------
 
-export async function listLiveBridges(stateDir = defaultStateDir()) {
+export async function listLiveBridges(stateDir = defaultStateDir(), { userDataDir = "" } = {}) {
   const dir = path.join(stateDir, "bridges");
   if (!fs.existsSync(dir)) return [];
   const results = [];
@@ -1448,7 +1453,29 @@ export async function listLiveBridges(stateDir = defaultStateDir()) {
     try {
       const live = await unixRequest(meta.socketPath, "GET", "/status", null, 1500);
       if (live?.ok) {
-        results.push({ ...meta, ...live });
+        const merged = { ...meta, ...live };
+        // On macOS, Chrome's child native-host may lack TCC permission to scan Chrome's profile dir.
+        // Resolve the profile deterministically from the CLI process via Local Extension Settings WAL
+        // and push the binding back to the bridge & extension automatically.
+        const effectiveUserDataDir = userDataDir || merged.userDataDir || "";
+        if (!merged.profileDir && effectiveUserDataDir && (merged.probeNonce || merged.instanceId)) {
+          const probedDir = findProfileDirByStorageProbe(effectiveUserDataDir, [BRIDGE_EXT_ID], [
+            merged.probeNonce,
+            merged.instanceId,
+          ]);
+          if (probedDir) {
+            const profiles = readChromeProfileInfos(effectiveUserDataDir, [BRIDGE_EXT_ID]);
+            const match = profiles.find((p) => p.dir.toLowerCase() === probedDir.toLowerCase());
+            const profileDir = match ? match.dir : probedDir;
+            const profileName = match ? match.name : probedDir;
+            merged.profileDir = profileDir;
+            merged.profileName = profileName;
+            await unixRequest(meta.socketPath, "POST", "/bind", { profileDir, profileName }, 1500).catch(
+              () => {}
+            );
+          }
+        }
+        results.push(merged);
         continue;
       }
     } catch {}
@@ -1456,8 +1483,8 @@ export async function listLiveBridges(stateDir = defaultStateDir()) {
   return results;
 }
 
-export async function findBridgeForProfile(stateDir, profile) {
-  const bridges = await listLiveBridges(stateDir);
+export async function findBridgeForProfile(stateDir, profile, { userDataDir = "" } = {}) {
+  const bridges = await listLiveBridges(stateDir, { userDataDir });
   if (bridges.length === 0) return null;
   const targetDir = String(profile?.dir || "").toLowerCase();
   const targetName = String(profile?.name || "").toLowerCase();
