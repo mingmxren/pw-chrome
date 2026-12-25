@@ -828,7 +828,7 @@ export class BridgeServer extends EventEmitter {
     return `ws://127.0.0.1:${this._proxyPort}/cdp/${this.proxyToken}/${encodeURIComponent(String(tabId))}${suffix}`;
   }
 
-  async ensureTabAttached(tabId, proxy) {
+  async ensureTabAttached(tabId, proxy, { waitForCommit = false } = {}) {
     const id = Number(tabId);
     let set = this._proxiesByTab.get(id);
     if (!set) {
@@ -843,6 +843,7 @@ export class BridgeServer extends EventEmitter {
     const res = await this.requestExtension("cdp.attach", {
       tabId: id,
       session: proxy?.sessionName || "",
+      waitForCommit: Boolean(waitForCommit),
     });
     const entry = {
       tabId: id,
@@ -1410,6 +1411,8 @@ class BridgeSingleTabProxy {
     this.childSessionToTab = new Map();
     // tabId -> Promise<{ sessionId, targetInfo }> (deduplicates concurrent attaches)
     this._attachingTabs = new Map();
+    // cdpSessionId -> Promise<void> (ensures Page.setLifecycleEventsEnabled runs after Page.getFrameTree replies)
+    this._pendingFrameTreeBySession = new Map();
 
     this.autoAttached = false;
     this.disposed = false;
@@ -1469,7 +1472,7 @@ class BridgeSingleTabProxy {
     this.allowedTabIds.add(id);
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        await this._attachAllowedTab(id);
+        await this._attachAllowedTab(id, { waitForCommit: true });
         return;
       } catch {
         if (attempt === 0 && !this.disposed) {
@@ -1481,7 +1484,7 @@ class BridgeSingleTabProxy {
     }
   }
 
-  async _attachAllowedTab(tabId) {
+  async _attachAllowedTab(tabId, { waitForCommit = false } = {}) {
     const id = Number(tabId);
     const existing = this.tabToRootSession.get(id);
     if (existing) return existing;
@@ -1489,7 +1492,7 @@ class BridgeSingleTabProxy {
     if (inflight) return inflight;
 
     const promise = (async () => {
-      const entry = await this.server.ensureTabAttached(id, this);
+      const entry = await this.server.ensureTabAttached(id, this, { waitForCommit });
       if (this.disposed) {
         await this.server.releaseTabAttach(id, this).catch(() => {});
         throw new Error("bridge proxy disposed during attach");
@@ -1554,24 +1557,12 @@ class BridgeSingleTabProxy {
         }
         const rootTabId = this.rootSessionToTab.get(sessionId);
         if (rootTabId !== undefined) {
-          const res = await this.server.requestExtension("cdp.send", {
-            tabId: rootTabId,
-            cdpSessionId: "",
-            method,
-            params: params || {},
-          });
-          replyOk(res);
+          await this._forwardSessionCdpCommand(rootTabId, "", sessionId, method, params, replyOk);
           return;
         }
         const childTabId = this.childSessionToTab.get(sessionId);
         if (childTabId !== undefined) {
-          const res = await this.server.requestExtension("cdp.send", {
-            tabId: childTabId,
-            cdpSessionId: sessionId,
-            method,
-            params: params || {},
-          });
-          replyOk(res);
+          await this._forwardSessionCdpCommand(childTabId, sessionId, sessionId, method, params, replyOk);
           return;
         }
         throw new Error(`sessionId ${sessionId} is not owned by this single-tab bridge proxy`);
@@ -1722,6 +1713,41 @@ class BridgeSingleTabProxy {
     }
   }
 
+  async _forwardSessionCdpCommand(tabId, cdpSessionId, sessionId, method, params, replyOk) {
+    // Playwright sends Page.getFrameTree and Page.setLifecycleEventsEnabled concurrently during
+    // CRPage initialization and only registers its Page.lifecycleEvent listener inside
+    // Page.getFrameTree.then(...). Ensure Page.getFrameTree replies first so Chrome's replayed
+    // DOMContentLoaded/load events for already-loaded tabs are never dropped.
+    if (method === "Page.setLifecycleEventsEnabled") {
+      const pendingFt = this._pendingFrameTreeBySession.get(sessionId);
+      if (pendingFt) {
+        await pendingFt.catch(() => {});
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+    let resolveFt = null;
+    if (method === "Page.getFrameTree") {
+      const ftDone = new Promise((r) => {
+        resolveFt = r;
+      });
+      this._pendingFrameTreeBySession.set(sessionId, ftDone);
+    }
+    try {
+      const res = await this.server.requestExtension("cdp.send", {
+        tabId,
+        cdpSessionId,
+        method,
+        params: params || {},
+      });
+      replyOk(res);
+    } finally {
+      if (resolveFt) {
+        resolveFt();
+        this._pendingFrameTreeBySession.delete(sessionId);
+      }
+    }
+  }
+
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
@@ -1729,6 +1755,7 @@ class BridgeSingleTabProxy {
     this.tabToRootSession.clear();
     this.rootSessionToTab.clear();
     this.childSessionToTab.clear();
+    this._pendingFrameTreeBySession.clear();
 
     for (const tid of tabs) {
       await this.server.releaseTabAttach(tid, this).catch(() => {});

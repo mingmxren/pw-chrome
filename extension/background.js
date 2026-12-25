@@ -66,7 +66,7 @@ const sessionGroups = new Map();
 const sessionMeta = new Map();
 // windowId -> { currentTabId, prevTabId } (for restoring active tab when a background session pops up target=_blank)
 const lastActiveTabByWindow = new Map();
-// popupTabId -> { restoreTabId, windowId, expiresAt } (handles onCreated firing before onActivated)
+// popupTabId -> { restoreTabId, windowId, owner, expiresAt } (handles onCreated firing before onActivated)
 const pendingBgRestore = new Map();
 // chunkId -> { total, received, parts }
 const incomingChunks = new Map();
@@ -1064,6 +1064,26 @@ async function dispatchRequest(method, params) {
     case "cdp.attach": {
       const tabId = Number(params.tabId);
       let tab = await chrome.tabs.get(tabId);
+      // For newly popped-up child tabs (target="_blank"/window.open), wait briefly for the initial
+      // navigation to commit a non-empty URL before attaching chrome.debugger. Attaching while
+      // tab.url === "" on a cross-site popup can miss Page.frameNavigated across the RFH swap.
+      if (params.waitForCommit && !tab.url) {
+        const deadline = Date.now() + 5000;
+        let idleSince = 0;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 40));
+          tab = await chrome.tabs.get(tabId);
+          if (tab.url) break;
+          if (!tab.pendingUrl && tab.status === "complete") {
+            if (!idleSince) idleSince = Date.now();
+            // Chrome briefly reports url=""/pendingUrl=""/status="complete" right after onCreated
+            // before kicking off a cross-origin navigation; allow a short grace window.
+            if (Date.now() - idleSince >= 600) break;
+          } else {
+            idleSince = 0;
+          }
+        }
+      }
       if (!isDebuggableUrl(tab.url || tab.pendingUrl || "")) {
         throw new Error(`cannot attach debugger to restricted browser page: ${tab.url || tab.pendingUrl}`);
       }
@@ -1174,6 +1194,17 @@ chrome.tabs.onActivated?.addListener((activeInfo) => {
       return;
     }
   }
+  // If the user manually switched to another tab in the same window while a background popup
+  // restore guard is still pending, track the user's new choice (or cancel if they clicked into
+  // the automation session itself) so we never revert a manual click.
+  for (const [popupId, g] of [...pendingBgRestore.entries()]) {
+    if (g.windowId !== windowId) continue;
+    if (g.owner && ownedTabSession.get(tabId) === g.owner) {
+      pendingBgRestore.delete(popupId);
+    } else if (g.restoreTabId !== tabId) {
+      g.restoreTabId = tabId;
+    }
+  }
   const prev = lastActiveTabByWindow.get(windowId);
   const prevTabId = prev && prev.currentTabId !== tabId ? prev.currentTabId : prev?.prevTabId ?? null;
   lastActiveTabByWindow.set(windowId, { currentTabId: tabId, prevTabId });
@@ -1200,8 +1231,9 @@ chrome.tabs.onCreated.addListener((tab) => {
     if (meta?.mode === "existing-tab") return;
 
     // For background sessions, Chrome's native target="_blank"/window.open activates the new tab
-    // inside its window. Restore the user's previous active tab without touching OS window focus,
-    // unless the user was actively viewing the opener tab itself or the session is --foreground.
+    // inside its window (and often sets tab.openerTabId to the window's active tab rather than
+    // the background opener). Restore the user's previous active tab without touching OS window
+    // focus, unless the user was actively viewing a tab owned by this session or --foreground.
     if (meta?.background !== false && tab.windowId !== undefined) {
       const winState = lastActiveTabByWindow.get(tab.windowId);
       const alreadyActivatedPopup = winState?.currentTabId === tab.id;
@@ -1209,18 +1241,28 @@ chrome.tabs.onCreated.addListener((tab) => {
       const shouldRestore =
         Number.isFinite(restoreTabId) &&
         restoreTabId !== tab.id &&
-        restoreTabId !== tab.openerTabId &&
         ownedTabSession.get(restoreTabId) !== owner;
       if (shouldRestore) {
-        if (alreadyActivatedPopup || tab.active) {
+        if (alreadyActivatedPopup) {
           void chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
-        }
-        if (!alreadyActivatedPopup) {
+        } else {
           pendingBgRestore.set(tab.id, {
             restoreTabId,
             windowId: tab.windowId,
+            owner,
             expiresAt: Date.now() + 500,
           });
+          if (tab.active) {
+            // Fallback in case Chrome already marked tab.active without firing a subsequent onActivated.
+            setTimeout(() => {
+              const g = pendingBgRestore.get(tab.id);
+              if (!g) return;
+              pendingBgRestore.delete(tab.id);
+              if (Date.now() <= g.expiresAt) {
+                void chrome.tabs.update(g.restoreTabId, { active: true }).catch(() => {});
+              }
+            }, 30);
+          }
         }
       }
     }
@@ -1252,7 +1294,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     pendingBgRestore.delete(tabId);
     for (const st of lastActiveTabByWindow.values()) {
       if (st.prevTabId === tabId) st.prevTabId = null;
-      if (st.currentTabId === tabId) st.currentTabId = st.prevTabId;
+      if (st.currentTabId === tabId) {
+        st.currentTabId = st.prevTabId;
+        st.prevTabId = null;
+      }
     }
     const owned = ownedTabSession.get(tabId);
     let dirty = ownedTabSession.delete(tabId);

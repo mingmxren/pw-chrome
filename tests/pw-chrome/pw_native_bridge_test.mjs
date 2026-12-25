@@ -194,6 +194,23 @@ function createFakeExtensionHarness(server, initialTabs) {
           return;
         case "cdp.send":
           cdpCalls.push({ ...params });
+          if (params.method === "Page.getFrameTree") {
+            setTimeout(() => {
+              replyOk({ frameTree: { frame: { id: `F-${params.tabId}`, url: tabs.get(Number(params.tabId))?.url || "" } } });
+            }, 25);
+            return;
+          }
+          if (params.method === "Page.setLifecycleEventsEnabled") {
+            void server.handleExtensionMessage({
+              type: "cdp.event",
+              tabId: Number(params.tabId),
+              cdpSessionId: params.cdpSessionId || "",
+              method: "Page.lifecycleEvent",
+              params: { frameId: `F-${params.tabId}`, name: "DOMContentLoaded" },
+            });
+            replyOk({});
+            return;
+          }
           if (params.method === "Runtime.evaluate") {
             replyOk({
               result: {
@@ -545,10 +562,36 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     });
     await new Promise((r) => setTimeout(r, 40));
     assert.ok(harness.attached.has(popupTabId), "popup/target=_blank child tab must auto-attach via debugger");
+    assert.ok(
+      harness.hostMessages.some((m) => m.type === "req" && m.method === "cdp.attach" && m.params?.tabId === popupTabId && m.params?.waitForCommit === true),
+      "popup child tab attach must request waitForCommit=true"
+    );
     const popupAttachEv = ws2Events.find(
       (e) => e.method === "Target.attachedToTarget" && e.params?.targetInfo?.targetId === `TGT_${popupTabId}`
     );
     assert.ok(popupAttachEv, "WS proxy must push Target.attachedToTarget for popup child tab");
+
+    // Verify concurrent Page.getFrameTree + Page.setLifecycleEventsEnabled ordering:
+    // Page.getFrameTree reply MUST arrive at the WS client BEFORE Page.lifecycleEvent(DOMContentLoaded)
+    // replayed by Page.setLifecycleEventsEnabled.
+    const seqLog = [];
+    const onSeq = (raw) => {
+      const m = JSON.parse(String(raw));
+      if (m.id === 101) seqLog.push("res:Page.getFrameTree");
+      else if (m.id === 102) seqLog.push("res:Page.setLifecycleEventsEnabled");
+      else if (m.method === "Page.lifecycleEvent" && m.params?.name === "DOMContentLoaded") seqLog.push("ev:DOMContentLoaded");
+    };
+    ws2.on("message", onSeq);
+    ws2.send(JSON.stringify({ id: 101, sessionId: popupAttachEv.params.sessionId, method: "Page.getFrameTree", params: {} }));
+    ws2.send(JSON.stringify({ id: 102, sessionId: popupAttachEv.params.sessionId, method: "Page.setLifecycleEventsEnabled", params: { enabled: true } }));
+    await new Promise((r) => setTimeout(r, 80));
+    ws2.off("message", onSeq);
+    assert.deepEqual(
+      seqLog,
+      ["res:Page.getFrameTree", "ev:DOMContentLoaded", "res:Page.setLifecycleEventsEnabled"],
+      "Page.getFrameTree must reply before Page.setLifecycleEventsEnabled replays DOMContentLoaded"
+    );
+
     const popupEval = await wsRpc(ws2, {
       id: 12,
       sessionId: popupAttachEv.params.sessionId,
@@ -927,6 +970,95 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     tabUpdateCalls.some((c) => c.id === 101 && c.patch.active === true),
     "background popup child must restore user's active tab 101 (Order B: onCreated before onActivated)"
   );
+
+  // Order C (real Chrome quirk!): Chrome sets tab.openerTabId to the user's active tab (101)
+  // rather than the background opener (created.tabId), while tab.groupId inherits created.groupId
+  // and tab.active=true before onActivated fires -> MUST restore 101 in a SINGLE tabs.update call!
+  onTabActivatedHandler({ tabId: 101, windowId: 1 });
+  tabUpdateCalls.length = 0;
+  const popupChromeQuirk = {
+    id: 305,
+    windowId: 1,
+    index: 4,
+    active: true,
+    title: "",
+    url: "",
+    pendingUrl: "",
+    openerTabId: 101,
+    groupId: created.groupId,
+    discarded: false,
+    status: "complete",
+  };
+  tabs.set(305, popupChromeQuirk);
+  onTabCreatedHandler(popupChromeQuirk);
+  await new Promise((r) => setTimeout(r, 5));
+  onTabActivatedHandler({ tabId: 305, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(tabUpdateCalls.length, 1, "must restore user's active tab in a single tabs.update call");
+  assert.equal(tabUpdateCalls[0].id, 101);
+  assert.equal(tabUpdateCalls[0].patch.active, true);
+  assert.equal(tabs.get(101).active, true);
+
+  // Order D: If user manually switches from 101 to 102 after onCreated armed pendingBgRestore
+  // but before onActivated(popup) fires, restore 102 (never revert user's manual switch back to 101!).
+  onTabActivatedHandler({ tabId: 101, windowId: 1 });
+  tabUpdateCalls.length = 0;
+  const popupRace = {
+    id: 306,
+    windowId: 1,
+    index: 5,
+    active: false,
+    title: "Popup Race",
+    url: "https://example.com/race",
+    openerTabId: created.tabId,
+    groupId: created.groupId,
+    discarded: false,
+    status: "complete",
+  };
+  tabs.set(306, popupRace);
+  onTabCreatedHandler(popupRace);
+  await new Promise((r) => setTimeout(r, 10));
+  onTabActivatedHandler({ tabId: 102, windowId: 1 });
+  onTabActivatedHandler({ tabId: 306, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tabUpdateCalls.length, 1);
+  assert.equal(tabUpdateCalls[0].id, 102);
+  assert.equal(tabUpdateCalls[0].patch.active, true);
+  onTabActivatedHandler({ tabId: 101, windowId: 1 });
+
+  // 2b-wait: cdp.attach with waitForCommit=true waits until an empty popup tab commits its URL before attaching debugger
+  const uncommittedPopup = {
+    id: 307,
+    windowId: 1,
+    index: 6,
+    active: false,
+    title: "",
+    url: "",
+    pendingUrl: "https://cross-origin.example/page",
+    groupId: created.groupId,
+    discarded: false,
+    status: "loading",
+  };
+  tabs.set(307, uncommittedPopup);
+  let attachedUrlAtAttachTime = null;
+  const origAttach = mockChrome.debugger.attach;
+  mockChrome.debugger.attach = async (target, ver) => {
+    if (target.tabId === 307) attachedUrlAtAttachTime = tabs.get(307)?.url || "";
+    return origAttach(target, ver);
+  };
+  setTimeout(() => {
+    uncommittedPopup.url = "https://cross-origin.example/page";
+    uncommittedPopup.status = "complete";
+  }, 70);
+  await hostReq("cdp.attach", { tabId: 307, session: "temp-ui", waitForCommit: true });
+  mockChrome.debugger.attach = origAttach;
+  assert.equal(
+    attachedUrlAtAttachTime,
+    "https://cross-origin.example/page",
+    "cdp.attach(waitForCommit=true) must wait until popup commits non-empty URL before chrome.debugger.attach"
+  );
+  await hostReq("cdp.detach", { tabId: 307 });
+  tabs.delete(307);
 
   // Guard 1: If user was actively viewing the opener tab itself, NEVER snap them back away from the popup!
   onTabActivatedHandler({ tabId: created.tabId, windowId: 1 });
