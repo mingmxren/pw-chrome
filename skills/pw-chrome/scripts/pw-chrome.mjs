@@ -943,6 +943,7 @@ async function ensureSession(cfg, profile, intent, { queryLiveMode = false, anno
       sessionBase: profileSessionBase(profile),
       conversationScope: intent.sharedSession ? "" : conversationScopeId(),
       background: intent.background,
+      downloadPath: path.join(cfg.paths.outputDir, "traces"),
       meta: buildCallerMeta({ label: intent.label, mode: "existing-tab", ttlMs: intent.ttlMs }),
     });
     const session =
@@ -1001,6 +1002,7 @@ async function ensureSession(cfg, profile, intent, { queryLiveMode = false, anno
           tabGroup: intent.tabGroup,
           background: intent.background,
           closeOnDisconnect: intent.closeOnDisconnect,
+          downloadPath: path.join(cfg.paths.outputDir, "traces"),
           meta: buildCallerMeta({ label: intent.label, mode: intent.mode, ttlMs: intent.ttlMs }),
         });
         cdpUrl = proxy.wsUrl;
@@ -1082,6 +1084,17 @@ async function teardownSession(
     }).catch(() => {});
   }
 
+  // When closing tabs, close them BEFORE `playwright-cli detach` sends Target.detachFromTarget so
+  // chrome.debugger stays attached during chrome.tabs.remove() (intercepting any beforeunload dialog
+  // cleanly without re-attaching or popping native OS modals).
+  if (bridge && shouldClose && !protectedTab && !userExtended) {
+    await bridgeRpc(bridge, "POST", "/session-close", {
+      session,
+      closeTabs: true,
+      mode,
+    }).catch(() => {});
+  }
+
   let res = { status: 0, stdout: "", stderr: "" };
   const hasPwCli = Boolean(findInPath(cfg.paths.pwCliBin));
   if (requireCli || (hasPwCli && sessionIsOpen(cfg, session, cwd))) {
@@ -1089,10 +1102,10 @@ async function teardownSession(
     res = runPwCli(cfg, [`-s=${session}`, "detach"], { cwd, inherit });
   }
 
-  if (bridge && !userExtended) {
+  if (bridge && !shouldClose && !userExtended) {
     await bridgeRpc(bridge, "POST", "/session-close", {
       session,
-      closeTabs: shouldClose,
+      closeTabs: false,
       mode,
     }).catch(() => {});
   }

@@ -938,6 +938,58 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     );
     await hostMod.bridgeRpc(live[0], "POST", "/session-close", { session: "bridge-tab-test-1077", closeTabs: false });
     assert.ok(harness.tabs.has(1077), "existing tab 1077 must remain untouched");
+
+    // Default downloadPath via /proxy-url (playwright-cli --cdp noDefaults:true never sends Browser.setDownloadBehavior):
+    // out-of-process stage worker must still stage completed download to <downloadPath>/<guid> without touching decoy files!
+    const defaultDlTarget = fs.mkdtempSync(path.join(tmpRoot, "pw-default-dl-"));
+    const chromeDlDir = path.join(tmpRoot, "chrome-downloads");
+    fs.mkdirSync(chromeDlDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(userDataDir, "Profile 14", "Preferences"),
+      JSON.stringify({ download: { default_directory: chromeDlDir } })
+    );
+    const oldDecoy = path.join(chromeDlDir, "old-user-file.txt");
+    fs.writeFileSync(oldDecoy, "keep me");
+    const dlDefProxy = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      create: true,
+      url: "https://example.test/dl",
+      session: "dl-default-path",
+      closeOnDisconnect: true,
+      downloadPath: defaultDlTarget,
+    });
+    const wsDlDef = await brokerMod.wsConnect(dlDefProxy.wsUrl);
+    const dlDefEvents = [];
+    wsDlDef.on("message", (raw) => {
+      const m = JSON.parse(String(raw));
+      if (!m.id) dlDefEvents.push(m);
+    });
+    await wsRpc(wsDlDef, { id: 401, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    // Intentionally DO NOT send Browser.setDownloadBehavior!
+    const dlGuid = "guid-default-path-1";
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: dlDefProxy.target.tabId,
+      cdpSessionId: "",
+      method: "Page.downloadWillBegin",
+      params: { frameId: "F1", guid: dlGuid, url: "https://example.test/r.bin", suggestedFilename: "report.bin" },
+    });
+    fs.writeFileSync(path.join(chromeDlDir, "report.bin"), "DEFAULT-PATH-STAGE-OK");
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: dlDefProxy.target.tabId,
+      cdpSessionId: "",
+      method: "Page.downloadProgress",
+      params: { guid: dlGuid, totalBytes: 21, receivedBytes: 21, state: "completed" },
+    });
+    for (let i = 0; i < 60 && !dlDefEvents.some((e) => e.method === "Browser.downloadProgress" && e.params?.state === "completed"); i++) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(dlDefEvents.some((e) => e.method === "Browser.downloadWillBegin" && e.params?.guid === dlGuid));
+    assert.ok(dlDefEvents.some((e) => e.method === "Browser.downloadProgress" && e.params?.state === "completed"));
+    assert.equal(fs.readFileSync(path.join(defaultDlTarget, dlGuid), "utf8"), "DEFAULT-PATH-STAGE-OK");
+    assert.ok(fs.existsSync(oldDecoy), "decoy user file in chrome downloads dir must stay untouched");
+    wsDlDef.close(1000, "done");
+    await new Promise((r) => setTimeout(r, 80));
   } finally {
     await server.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1443,6 +1495,18 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   assert.ok(dialogAcceptCalls.includes(buAttachedTab.tabId), "closeTabSafely must auto-accept beforeunload via Page.handleJavaScriptDialog");
   assert.ok(tBuMs < 300, `attached beforeunload close should complete immediately via CDP dialog accept, took ${tBuMs}ms`);
   assert.ok(!attached.has(buAttachedTab.tabId), "debugger must be detached/cleaned up after close");
+
+  // 9b. P1: Detached debuggable beforeunload tab pre-attaches debugger BEFORE tabs.remove() so beforeunload auto-accepts cleanly!
+  const buPreAttachTab = await hostReq("tabs.create", { url: "https://bu-preattach.test" });
+  assert.equal(attached.has(buPreAttachTab.tabId), false, "tab starts detached");
+  beforeUnloadAttachedTabs.set(buPreAttachTab.tabId, {});
+  const tPre0 = Date.now();
+  await hostReq("tabs.close", { tabIds: [buPreAttachTab.tabId] });
+  const tPreMs = Date.now() - tPre0;
+  assert.ok(!tabs.has(buPreAttachTab.tabId), "detached debuggable beforeunload tab must close via pre-attach dialog accept");
+  assert.ok(dialogAcceptCalls.includes(buPreAttachTab.tabId), "TabCloser must pre-attach and auto-accept beforeunload");
+  assert.ok(tPreMs < 300, `pre-attached beforeunload close should complete quickly, took ${tPreMs}ms`);
+  assert.ok(!attached.has(buPreAttachTab.tabId), "temporary debugger attach must be cleaned up after close");
 
   // 10. P1: Detached beforeunload tab must NOT block unrelated sessions (per-session queue) AND must self-force-close on 2nd remove!
   const buDetachedTab = await hostReq("tabs.create", { url: "https://bu-detached.test", session: "bu-detached", color: "red" });

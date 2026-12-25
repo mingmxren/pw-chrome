@@ -1053,12 +1053,40 @@ class TabCloser {
     if (!Number.isFinite(id)) return false;
     this.closingTabs.add(id);
     const wasAttached = this.debuggerMgr.has(id);
+    let tempAttached = false;
     let closed = false;
 
     try {
-      if (wasAttached) {
-        // Ensure Page domain is enabled so beforeunload fires Page.javascriptDialogOpening to our listener.
-        await chrome.debugger.sendCommand({ tabId: id }, "Page.enable", {}).catch(() => {});
+      let tab = null;
+      try {
+        tab = await chrome.tabs.get(id);
+      } catch {
+        closed = true;
+        return true;
+      }
+
+      // Attach chrome.debugger BEFORE chrome.tabs.remove() on active debuggable tabs so any armed
+      // beforeunload handler emits Page.javascriptDialogOpening (intercepted cleanly with 0 native OS modal,
+      // which on Linux Chrome otherwise blocks chrome.tabs.remove indefinitely). Skip discarded & restricted tabs.
+      const tabUrl = tab?.url || tab?.pendingUrl || "";
+      if (!wasAttached && tab && !tab.discarded && isDebuggableUrl(tabUrl)) {
+        try {
+          await chrome.debugger.attach({ tabId: id }, "1.3");
+          tempAttached = true;
+        } catch {}
+      }
+
+      if (wasAttached || tempAttached) {
+        // Bounded Page.enable ensures beforeunload fires Page.javascriptDialogOpening without ever stalling
+        // for 30s if the renderer is already unresponsive.
+        let pageEnableTimer = null;
+        await Promise.race([
+          chrome.debugger.sendCommand({ tabId: id }, "Page.enable", {}).catch(() => {}),
+          new Promise((r) => {
+            pageEnableTimer = setTimeout(r, 500);
+          }),
+        ]);
+        if (pageEnableTimer) clearTimeout(pageEnableTimer);
       }
 
       // Attempt 1: remove tab (retrying transient tab-drag errors before starting beforeunload timer).
@@ -1122,8 +1150,12 @@ class TabCloser {
       if (closed) {
         if (wasAttached || this.debuggerMgr.has(id)) {
           await this.debuggerMgr.detach(id, "target_closed", { notifyHost: false, syncSession: false });
+        } else if (tempAttached) {
+          await chrome.debugger.detach({ tabId: id }).catch(() => {});
         }
         this.store.tabToOwnedSession.delete(id);
+      } else if (tempAttached) {
+        await chrome.debugger.detach({ tabId: id }).catch(() => {});
       }
     }
   }

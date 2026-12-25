@@ -14,7 +14,7 @@
  *      `chrome.debugger` commands without waking other tabs or prompting Chrome dialogs.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -594,14 +594,6 @@ export function resolveProfileDownloadDir(userDataDir, profileDir) {
   return fallback;
 }
 
-function snapshotDirEntries(dir) {
-  try {
-    return new Set(fs.readdirSync(dir));
-  } catch {
-    return new Set();
-  }
-}
-
 function isTempDownloadName(name) {
   const low = String(name || "").toLowerCase();
   return low.endsWith(".crdownload") || low.endsWith(".tmp") || low.endsWith(".part") || low.startsWith(".");
@@ -642,22 +634,26 @@ export function findCompletedDownloadFile(
     }
   };
 
-  // Priority 1: exact suggestedFilename or Chrome's "stem (N).ext" dedup variant (FIFO by mtimeMs ascending).
+  // Priority 1: exact suggestedFilename or Chrome's "stem (N).ext" dedup variant.
+  // Pick the most recently modified match within the download window so Chrome's newly written
+  // "report (1).bin" is chosen over an older "report.bin" without needing a pre-download readdir().
   const named = fresh
     .filter((name) => matchesSuggestedOrDedup(name, suggestedFilename))
     .map(statOf)
     .filter((info) => info && (!minMtimeMs || info.mtimeMs >= minMtimeMs));
   if (named.length > 0) {
-    named.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    named.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return named[0].full;
   }
 
-  // Priority 2: when Chrome sanitized characters in suggestedFilename, require a unique fresh file
-  // with positive exact byte-size match (never blindly move unknown zero-expectedBytes files!).
-  if (fresh.length === 1 && expectedBytes > 0) {
-    const info = statOf(fresh[0]);
-    if (info && info.size === expectedBytes && (!minMtimeMs || info.mtimeMs >= minMtimeMs)) {
-      return info.full;
+  // Priority 2: when Chrome sanitized characters in suggestedFilename, match a unique file written
+  // within the download window with positive exact byte-size match (never touches older or zero-byte files).
+  if (expectedBytes > 0) {
+    const sized = fresh
+      .map(statOf)
+      .filter((info) => info && info.size === expectedBytes && (!minMtimeMs || info.mtimeMs >= minMtimeMs));
+    if (sized.length === 1) {
+      return sized[0].full;
     }
   }
   return null;
@@ -679,42 +675,130 @@ function isSafeArtifactLeaf(name) {
   return Boolean(s) && s !== "." && s !== ".." && !s.includes("/") && !s.includes("\\");
 }
 
+const NATIVE_HOST_SELF_PATH = fileURLToPath(import.meta.url);
+
+function runStageWorkerOutOfProcess(spec, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [NATIVE_HOST_SELF_PATH, "stage-download"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish({ ok: false, timedOut: true, error: `timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (err) => finish({ ok: false, error: err?.message || String(err) }));
+    child.on("close", (code) => {
+      if (code === 0 && stdout.trim()) {
+        try {
+          finish(JSON.parse(stdout.trim()));
+          return;
+        } catch {}
+      }
+      finish({ ok: false, error: (stderr || stdout || `exit ${code}`).trim() });
+    });
+    try {
+      child.stdin.end(JSON.stringify(spec));
+    } catch (err) {
+      finish({ ok: false, error: err?.message || String(err) });
+    }
+  });
+}
+
+async function runStageDownloadWorker() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const spec = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const {
+    chromeDlDir,
+    downloadPath,
+    behavior,
+    guid,
+    suggestedFilename = "",
+    expectedBytes = 0,
+    minMtimeMs = 0,
+    claimedPaths = [],
+  } = spec;
+
+  if (!chromeDlDir || !downloadPath || !isSafeArtifactLeaf(guid)) {
+    process.stdout.write(JSON.stringify({ ok: false, error: "invalid stage spec" }) + "\n");
+    return;
+  }
+
+  const claimed = new Set(Array.isArray(claimedPaths) ? claimedPaths : []);
+  let found = null;
+  for (const delayMs of [0, 30, 70, 150, 300, 500, 700]) {
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    found = findCompletedDownloadFile(chromeDlDir, {
+      claimedPaths: claimed,
+      suggestedFilename,
+      expectedBytes: Number(expectedBytes || 0),
+      minMtimeMs: Number(minMtimeMs || 0),
+    });
+    if (found) break;
+  }
+
+  if (!found) {
+    process.stdout.write(JSON.stringify({ ok: false, missed: true }) + "\n");
+    return;
+  }
+
+  const leaf =
+    behavior === "allowAndName" ? guid : path.basename(suggestedFilename || path.basename(found));
+  if (!isSafeArtifactLeaf(leaf)) {
+    process.stdout.write(JSON.stringify({ ok: false, error: "unsafe artifact filename" }) + "\n");
+    return;
+  }
+  const dst = path.join(downloadPath, leaf);
+  moveFileSync(found, dst);
+  process.stdout.write(JSON.stringify({ ok: true, src: found, dst }) + "\n");
+}
+
 class DownloadStager {
-  constructor({ getDownloadDir, log }) {
+  constructor({ getDownloadDir, log, defaultDownloadPath = "" }) {
     this._getDownloadDir = getDownloadDir;
     this._log = log;
-    this.behavior = null; // { behavior, downloadPath }
+    this.behavior = defaultDownloadPath
+      ? { behavior: "allowAndName", downloadPath: String(defaultDownloadPath) }
+      : null;
     this._active = new Map(); // guid -> record
-    this._claimedPaths = new Set();
-    this._baselineByDir = new Map(); // dir -> Set<string> captured at Browser.setDownloadBehavior
+    this._stageChain = Promise.resolve();
+    this._tccCooldownUntil = 0;
   }
 
   configure({ behavior = "default", downloadPath = "" } = {}) {
+    // Pure in-memory state update: NEVER touch ~/Downloads synchronously on connect/configure,
+    // which on macOS triggers a Chrome TCC permission prompt and freezes the Native Messaging host!
     this.behavior = {
       behavior: String(behavior || "default"),
       downloadPath: String(downloadPath || ""),
     };
-    const dlDir = this._getDownloadDir();
-    if (dlDir) {
-      this._baselineByDir.set(dlDir, snapshotDirEntries(dlDir));
-    }
   }
 
   onWillBegin(params) {
     const guid = String(params?.guid || "");
     if (!guid) return;
-    const chromeDlDir = this._getDownloadDir();
-    // Use baseline captured at Browser.setDownloadBehavior when available so fast (<1ms) localhost/blob
-    // downloads that hit disk before Page.downloadWillBegin traverses Native Messaging are still detected;
-    // combine with minMtimeMs guard to avoid touching older pre-existing files.
-    const nowSnap = snapshotDirEntries(chromeDlDir);
-    const baseline = this._baselineByDir.get(chromeDlDir);
-    const preExisting = baseline ? new Set([...baseline].filter((f) => nowSnap.has(f))) : nowSnap;
+    // Pure in-memory registration so Browser.downloadWillBegin is forwarded immediately with 0 fs I/O.
     this._active.set(guid, {
       guid,
       suggestedFilename: String(params?.suggestedFilename || ""),
-      chromeDlDir,
-      preExisting,
+      chromeDlDir: this._getDownloadDir(),
       startedAt: Date.now(),
     });
   }
@@ -725,13 +809,20 @@ class DownloadStager {
 
   clear() {
     this._active.clear();
-    this._claimedPaths.clear();
   }
 
-  async finalizeCompleted(guid, params, isDisposed) {
+  finalizeCompleted(guid, params, isDisposed) {
     const rec = this._active.get(guid) || null;
     if (guid) this._active.delete(guid);
-    if (!rec) return;
+    if (!rec) return Promise.resolve();
+
+    const job = this._stageChain.then(() => this._runStage(rec, params, isDisposed));
+    this._stageChain = job.catch(() => {});
+    return job;
+  }
+
+  async _runStage(rec, params, isDisposed) {
+    if (isDisposed()) return;
 
     const behavior = this.behavior?.behavior || "";
     const downloadPath = this.behavior?.downloadPath || "";
@@ -741,40 +832,35 @@ class DownloadStager {
       isSafeArtifactLeaf(rec.guid);
     if (!shouldStage) return;
 
-    const expectedBytes = Number(params?.totalBytes || params?.receivedBytes || 0);
-    const minMtimeMs = rec.startedAt - 2000;
-    let found = null;
-    try {
-      for (const delayMs of [0, 30, 70, 150, 300, 500, 700, 750]) {
-        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-        if (isDisposed()) return;
-        found = findCompletedDownloadFile(rec.chromeDlDir, {
-          preExisting: rec.preExisting,
-          claimedPaths: this._claimedPaths,
-          suggestedFilename: rec.suggestedFilename,
-          expectedBytes,
-          minMtimeMs,
-        });
-        if (found) break;
-      }
-      if (!found) {
+    if (this._tccCooldownUntil > Date.now()) return;
+
+    // Run directory scan + move in a hard-timeout subprocess so macOS TCC Downloads prompts or
+    // slow/hung mounts can NEVER block native-host's main event loop.
+    const res = await runStageWorkerOutOfProcess(
+      {
+        chromeDlDir: rec.chromeDlDir,
+        downloadPath,
+        behavior,
+        guid: rec.guid,
+        suggestedFilename: rec.suggestedFilename,
+        expectedBytes: Number(params?.totalBytes || params?.receivedBytes || 0),
+        minMtimeMs: rec.startedAt - 1500,
+      },
+      3000
+    );
+    if (res.timedOut) {
+      this._tccCooldownUntil = Date.now() + 60_000;
+      this._log(
+        `download stage timed out for guid=${rec.guid} (on macOS grant Google Chrome access to ~/Downloads in System Settings -> Privacy & Security -> Files and Folders, or read directly from ${rec.chromeDlDir})`
+      );
+      return;
+    }
+    if (!res.ok) {
+      if (res.missed) {
         this._log(`download stage missed file for guid=${rec.guid} suggested=${rec.suggestedFilename}`);
-        return;
+      } else {
+        this._log(`download stage error guid=${rec.guid}: ${res.error || "unknown error"}`);
       }
-      this._claimedPaths.add(found);
-      const leaf =
-        behavior === "allowAndName"
-          ? rec.guid
-          : path.basename(rec.suggestedFilename || path.basename(found));
-      if (isSafeArtifactLeaf(leaf)) {
-        moveFileSync(found, path.join(downloadPath, leaf));
-        // Refresh baseline after staging so subsequent downloads see current directory contents cleanly.
-        this._baselineByDir.set(rec.chromeDlDir, snapshotDirEntries(rec.chromeDlDir));
-      }
-    } catch (err) {
-      this._log(`download stage error guid=${rec.guid}: ${err?.message || err}`);
-    } finally {
-      if (found) this._claimedPaths.delete(found);
     }
   }
 }
@@ -1153,6 +1239,7 @@ export class BridgeServer extends EventEmitter {
     if (opts.background) qs.set("background", "1");
     if (opts.color) qs.set("color", String(opts.color));
     if (opts.tabGroup === false) qs.set("tabGroup", "0");
+    if (opts.downloadPath) qs.set("downloadPath", String(opts.downloadPath));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return `ws://127.0.0.1:${this._proxyPort}/cdp/${this.proxyToken}/${encodeURIComponent(String(tabId))}${suffix}`;
   }
@@ -1256,6 +1343,7 @@ export class BridgeServer extends EventEmitter {
       background: parsed.searchParams.get("background") === "1",
       color: parsed.searchParams.get("color") || "",
       tabGroup: parsed.searchParams.get("tabGroup") !== "0",
+      downloadPath: parsed.searchParams.get("downloadPath") || "",
     });
     this._proxyClients.add(proxy);
 
@@ -1400,6 +1488,7 @@ export class BridgeServer extends EventEmitter {
         background,
         color,
         tabGroup,
+        downloadPath: typeof jsonBody.downloadPath === "string" ? jsonBody.downloadPath : "",
       }),
     };
   }
@@ -1762,6 +1851,7 @@ class BridgeSingleTabProxy {
       background = true,
       color = "",
       tabGroup = true,
+      downloadPath = "",
     } = {}
   ) {
     this.server = server;
@@ -1785,6 +1875,7 @@ class BridgeSingleTabProxy {
     this._downloads = new DownloadStager({
       getDownloadDir: () => resolveProfileDownloadDir(this.server.userDataDir, this.server.binding?.profileDir),
       log: (line) => this.server.log(line),
+      defaultDownloadPath: downloadPath,
     });
 
     this.autoAttached = false;
@@ -2619,6 +2710,11 @@ if (isExecutedDirectly(import.meta.url)) {
   if (sub === "serve") {
     runServe(rest).catch((err) => {
       process.stderr.write(`pw-chrome native-host error: ${err?.message || err}\n`);
+      process.exit(1);
+    });
+  } else if (sub === "stage-download") {
+    runStageDownloadWorker().catch((err) => {
+      process.stdout.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + "\n");
       process.exit(1);
     });
   } else {
