@@ -657,6 +657,25 @@ export class BridgeServer extends EventEmitter {
       }
       return;
     }
+
+    if (msg.type === "session.tabCreated") {
+      const sname = String(msg.session || "");
+      const tabId = Number(msg.tabId);
+      if (!sname || !Number.isFinite(tabId)) return;
+      const meta = this._sessionMeta.get(sname);
+      if (meta && meta.mode !== "existing-tab") {
+        const ids = new Set(Array.isArray(meta.tabIds) ? meta.tabIds : []);
+        ids.add(tabId);
+        meta.tabIds = [...ids];
+        meta.lastActivityAt = Date.now();
+      }
+      for (const p of [...this._proxyClients]) {
+        if (p.sessionName === sname && p.mode !== "existing-tab") {
+          void p.handleSessionChildTabCreated(tabId);
+        }
+      }
+      return;
+    }
   }
 
   _resolveBinding(existing) {
@@ -1080,17 +1099,27 @@ export class BridgeServer extends EventEmitter {
           });
           if (session) {
             const now = Date.now();
+            const prev = this._sessionMeta.get(session) || null;
             const ttlMs = Number.isFinite(Number(callerMeta.ttlMs)) ? Math.max(0, Number(callerMeta.ttlMs)) : 0;
+            const tabIds = new Set(Array.isArray(prev?.tabIds) ? prev.tabIds : []);
+            tabIds.add(created.tabId);
             const metaPayload = {
+              ...prev,
               ...callerMeta,
+              agent: String(callerMeta.agent || prev?.agent || "cli"),
+              conversationId: String(callerMeta.conversationId || prev?.conversationId || ""),
+              rootConversationId: String(callerMeta.rootConversationId || prev?.rootConversationId || ""),
+              workspace: String(callerMeta.workspace || prev?.workspace || ""),
+              cwd: String(callerMeta.cwd || prev?.cwd || ""),
+              label: String(callerMeta.label || prev?.label || ""),
               session,
               mode,
-              color: jsonBody.color || "",
+              color: jsonBody.color || prev?.color || "",
               tabGroup: jsonBody.tabGroup !== false,
               closeOnDisconnect,
               tabId: created.tabId,
-              tabIds: [created.tabId],
-              createdAt: now,
+              tabIds: [...tabIds],
+              createdAt: prev?.createdAt || now,
               lastActivityAt: now,
               expiresAt: ttlMs > 0 ? now + ttlMs : null,
             };
@@ -1134,17 +1163,27 @@ export class BridgeServer extends EventEmitter {
         }
         if (session) {
           const now = Date.now();
+          const prev = this._sessionMeta.get(session) || null;
           const ttlMs = Number.isFinite(Number(callerMeta.ttlMs)) ? Math.max(0, Number(callerMeta.ttlMs)) : 0;
+          const tabIds = new Set(Array.isArray(prev?.tabIds) ? prev.tabIds : []);
+          tabIds.add(target.tabId);
           const metaPayload = {
+            ...prev,
             ...callerMeta,
+            agent: String(callerMeta.agent || prev?.agent || "cli"),
+            conversationId: String(callerMeta.conversationId || prev?.conversationId || ""),
+            rootConversationId: String(callerMeta.rootConversationId || prev?.rootConversationId || ""),
+            workspace: String(callerMeta.workspace || prev?.workspace || ""),
+            cwd: String(callerMeta.cwd || prev?.cwd || ""),
+            label: String(callerMeta.label || prev?.label || ""),
             session,
             mode: "existing-tab",
             color: "",
             tabGroup: false,
             closeOnDisconnect: false,
             tabId: target.tabId,
-            tabIds: [target.tabId],
-            createdAt: now,
+            tabIds: [...tabIds],
+            createdAt: prev?.createdAt || now,
             lastActivityAt: now,
             expiresAt: ttlMs > 0 ? now + ttlMs : null,
           };
@@ -1162,6 +1201,7 @@ export class BridgeServer extends EventEmitter {
             mode: "existing-tab",
             closeOnDisconnect: false,
             background: jsonBody.background !== false,
+            tabGroup: false,
           }),
         });
         return;
@@ -1367,6 +1407,8 @@ class BridgeSingleTabProxy {
     this.targetIdToTab = new Map();
     // childCdpSessionId -> tabId
     this.childSessionToTab = new Map();
+    // tabId -> Promise<{ sessionId, targetInfo }> (deduplicates concurrent attaches)
+    this._attachingTabs = new Map();
 
     this.autoAttached = false;
     this.disposed = false;
@@ -1397,12 +1439,16 @@ class BridgeSingleTabProxy {
     });
   }
 
-  handleExtensionDetached(tabId, _reason) {
+  handleExtensionDetached(tabId, reason) {
     if (this.disposed) return;
+    if (reason === "target_closed") {
+      this.allowedTabIds.delete(tabId);
+    }
     const root = this.tabToRootSession.get(tabId);
     if (!root) return;
     this.tabToRootSession.delete(tabId);
     this.rootSessionToTab.delete(root.sessionId);
+    if (root.targetInfo?.targetId) this.targetIdToTab.delete(root.targetInfo.targetId);
     for (const [csid, tid] of this.childSessionToTab.entries()) {
       if (tid === tabId) this.childSessionToTab.delete(csid);
     }
@@ -1415,32 +1461,66 @@ class BridgeSingleTabProxy {
     });
   }
 
+  async handleSessionChildTabCreated(tabId) {
+    const id = Number(tabId);
+    if (this.disposed || !this.autoAttached || this.mode === "existing-tab") return;
+    if (!Number.isFinite(id) || this.allowedTabIds.has(id) || this.tabToRootSession.has(id)) return;
+    this.allowedTabIds.add(id);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await this._attachAllowedTab(id);
+        return;
+      } catch {
+        if (attempt === 0 && !this.disposed) {
+          await new Promise((r) => setTimeout(r, 120));
+          continue;
+        }
+        this.allowedTabIds.delete(id);
+      }
+    }
+  }
+
   async _attachAllowedTab(tabId) {
     const id = Number(tabId);
     const existing = this.tabToRootSession.get(id);
     if (existing) return existing;
+    const inflight = this._attachingTabs.get(id);
+    if (inflight) return inflight;
 
-    const entry = await this.server.ensureTabAttached(id, this);
-    const sessionId = `pw-tab-${id}`;
-    const targetInfo = {
-      ...entry.targetInfo,
-      browserContextId: entry.targetInfo?.browserContextId || "default",
-      attached: true,
-    };
-    const rec = { sessionId, targetInfo };
-    this.tabToRootSession.set(id, rec);
-    this.rootSessionToTab.set(sessionId, id);
-    if (targetInfo.targetId) this.targetIdToTab.set(targetInfo.targetId, id);
+    const promise = (async () => {
+      const entry = await this.server.ensureTabAttached(id, this);
+      if (this.disposed) {
+        await this.server.releaseTabAttach(id, this).catch(() => {});
+        throw new Error("bridge proxy disposed during attach");
+      }
+      const sessionId = `pw-tab-${id}`;
+      const targetInfo = {
+        ...entry.targetInfo,
+        browserContextId: entry.targetInfo?.browserContextId || "default",
+        attached: true,
+      };
+      const rec = { sessionId, targetInfo };
+      this.tabToRootSession.set(id, rec);
+      this.rootSessionToTab.set(sessionId, id);
+      if (targetInfo.targetId) this.targetIdToTab.set(targetInfo.targetId, id);
 
-    this._send({
-      method: "Target.attachedToTarget",
-      params: {
-        sessionId,
-        targetInfo,
-        waitingForDebugger: false,
-      },
-    });
-    return rec;
+      this._send({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId,
+          targetInfo,
+          waitingForDebugger: false,
+        },
+      });
+      return rec;
+    })();
+
+    this._attachingTabs.set(id, promise);
+    try {
+      return await promise;
+    } finally {
+      this._attachingTabs.delete(id);
+    }
   }
 
   async _onClientMessage(raw) {
@@ -1575,12 +1655,13 @@ class BridgeSingleTabProxy {
           return;
         }
         case "Target.createTarget": {
+          const isExisting = this.mode === "existing-tab";
           const created = await this.server.requestExtension("tabs.create", {
             url: params?.url || "about:blank",
             active: !this.background && !params?.background,
-            session: this.sessionName,
-            color: this.color,
-            tabGroup: this.tabGroup,
+            session: isExisting ? "" : this.sessionName,
+            color: isExisting ? "" : this.color,
+            tabGroup: isExisting ? false : this.tabGroup,
           });
           const newTabId = Number(created.tabId);
           this.allowedTabIds.add(newTabId);

@@ -511,15 +511,57 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     assert.equal(harness.tabs.get(createdTabId).groupTitle, "temp-check");
 
     const ws2 = await brokerMod.wsConnect(sessProxy.wsUrl);
+    const ws2Events = [];
+    ws2.on("message", (raw) => {
+      const m = JSON.parse(String(raw));
+      if (!m.id) ws2Events.push(m);
+    });
     await wsRpc(ws2, { id: 10, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
     // Create a second tab inside the same session via Target.createTarget
     await wsRpc(ws2, { id: 11, method: "Target.createTarget", params: { url: "https://example.com" } });
     assert.equal(harness.tabs.size, 202);
 
+    // Simulate a <a target="_blank"> / window.open popup child tab reported by extension (session.tabCreated):
+    // BridgeSingleTabProxy must auto-attach it and emit Target.attachedToTarget so Playwright waitForEvent('page') resolves!
+    const popupTabId = 5099;
+    harness.tabs.set(popupTabId, {
+      tabId: popupTabId,
+      windowId: 1,
+      windowIndex: harness.tabs.size,
+      active: true,
+      title: "Popup Child",
+      url: "https://example.com/popup",
+      discarded: false,
+      groupId: harness.tabs.get(createdTabId).groupId,
+      groupTitle: "temp-check",
+      groupColor: "blue",
+    });
+    harness.ownedBySession.set(popupTabId, "temp-check");
+    await server.handleExtensionMessage({
+      type: "session.tabCreated",
+      session: "temp-check",
+      tabId: popupTabId,
+      openerTabId: createdTabId,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(harness.attached.has(popupTabId), "popup/target=_blank child tab must auto-attach via debugger");
+    const popupAttachEv = ws2Events.find(
+      (e) => e.method === "Target.attachedToTarget" && e.params?.targetInfo?.targetId === `TGT_${popupTabId}`
+    );
+    assert.ok(popupAttachEv, "WS proxy must push Target.attachedToTarget for popup child tab");
+    const popupEval = await wsRpc(ws2, {
+      id: 12,
+      sessionId: popupAttachEv.params.sessionId,
+      method: "Runtime.evaluate",
+      params: { expression: "location.href" },
+    });
+    assert.equal(popupEval.result.value, `tab=${popupTabId};sid=root;expr=location.href`);
+
     ws2.close(1000, "session done");
     await new Promise((r) => setTimeout(r, 80));
-    assert.equal(harness.tabs.size, 200, "both session-created tabs must auto-close on disconnect");
+    assert.equal(harness.tabs.size, 200, "all session-created tabs (including popup child) must auto-close on disconnect");
     assert.ok(!harness.tabs.has(createdTabId));
+    assert.ok(!harness.tabs.has(popupTabId));
     assert.ok(harness.tabs.has(1077), "pre-existing tabs remain untouched");
 
     // Verify /session-policy override: attach with closeOnDisconnect=true, flip to false -> preserves tab as grey
@@ -581,16 +623,30 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     await hostMod.bridgeRpc(live[0], "POST", "/session-close", { session: "temp-extended", closeTabs: true });
     assert.ok(!harness.tabs.has(sessProxy4.target.tabId));
 
-    // Existing-tab protection at /session-policy and /session-close
+    // Existing-tab protection, tabGroup=0, and label preservation across subsequent /proxy-url calls without --label
     const existProxy = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
       tab: 1077,
       session: "bridge-tab-test-1077",
       background: true,
-      meta: { agent: "codex", conversationId: "conv-ex-1", workspace: "myconfig", ttlMs: 1800000 },
+      meta: { agent: "codex", conversationId: "conv-ex-1", workspace: "myconfig", label: "单Tab静默接管测试", ttlMs: 1800000 },
     });
     assert.equal(existProxy.mode, "existing-tab");
+    assert.match(existProxy.wsUrl, /tabGroup=0/, "existing-tab WS URL must disable tabGroup");
+
+    // Second call with empty label must preserve previous label
+    await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      tab: 1077,
+      session: "bridge-tab-test-1077",
+      background: true,
+      meta: { agent: "codex", conversationId: "conv-ex-1", workspace: "myconfig", label: "", ttlMs: 1800000 },
+    });
     const sessSnap = await hostMod.bridgeRpc(live[0], "GET", "/sessions");
-    assert.ok(sessSnap.sessions.some((s) => s.session === "bridge-tab-test-1077" && s.agent === "codex"));
+    assert.ok(
+      sessSnap.sessions.some(
+        (s) => s.session === "bridge-tab-test-1077" && s.agent === "codex" && s.label === "单Tab静默接管测试"
+      ),
+      "subsequent /proxy-url without label must preserve original label"
+    );
     await assert.rejects(
       hostMod.bridgeRpc(live[0], "POST", "/session-policy", { session: "bridge-tab-test-1077", closeOnDisconnect: true }),
       /refusing closeOnDisconnect=true/i
@@ -615,17 +671,20 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   const localStore = {};
   const sessionStore = {};
   const tabs = new Map([
-    [101, { id: 101, windowId: 1, index: 0, active: true, title: "User Inbox", url: "https://mail.example.test/", groupId: -1 }],
+    [101, { id: 101, windowId: 1, index: 0, active: true, title: "User Inbox", url: "https://mail.example.test/", groupId: -1, discarded: false, status: "complete" }],
+    [102, { id: 102, windowId: 1, index: 1, active: false, title: "Sleeping Tab", url: "https://sleep.example.test/", groupId: -1, discarded: true, status: "unloaded" }],
   ]);
   const groups = new Map();
   const alarms = new Map();
   const attached = new Set();
+  const reloadedTabs = [];
   const hostOutbox = [];
   let nextTabId = 200;
   let nextGroupId = 50;
 
   let onMessageHandler = null;
   let onAlarmHandler = null;
+  let onTabCreatedHandler = null;
   let portMessageHandler = null;
 
   const mockChrome = {
@@ -694,6 +753,14 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
         Object.assign(t, patch);
         return t;
       },
+      reload: async (id) => {
+        reloadedTabs.push(id);
+        const t = tabs.get(id);
+        if (t) {
+          t.discarded = false;
+          t.status = "complete";
+        }
+      },
       remove: async (id) => { tabs.delete(id); },
       group: async ({ groupId, tabIds }) => {
         const gid = groupId ?? nextGroupId++;
@@ -704,7 +771,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
         }
         return gid;
       },
-      onCreated: { addListener: () => {} },
+      onCreated: { addListener: (fn) => { onTabCreatedHandler = fn; } },
       onRemoved: { addListener: () => {} },
     },
     tabGroups: {
@@ -792,7 +859,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   await hostReq("cdp.attach", { tabId: created.tabId, session: "temp-ui" });
   await hostReq("cdp.send", { tabId: created.tabId, method: "Page.navigate", params: { url: "https://example.com" } });
 
-  // 2. Register existing-tab session on tab 101 slightly after temp-ui, then send CDP activity on it
+  // 2. Register existing-tab session on tab 101 slightly after temp-ui, then upsert again with empty label (must preserve!)
   await new Promise((r) => setTimeout(r, 15));
   await hostReq("session.upsert", {
     session: "bridge-tab-test-101",
@@ -801,11 +868,40 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     agent: "claude",
     conversationId: "claude-abc123",
     workspace: "wallet",
+    label: "Preserve Me",
+    ttlMs: 1800000,
+    tabId: 101,
+  });
+  await hostReq("session.upsert", {
+    session: "bridge-tab-test-101",
+    mode: "existing-tab",
+    closeOnDisconnect: false,
+    agent: "claude",
+    conversationId: "",
+    workspace: "",
+    label: "",
     ttlMs: 1800000,
     tabId: 101,
   });
   await hostReq("cdp.attach", { tabId: 101, session: "bridge-tab-test-101" });
   await hostReq("cdp.send", { tabId: 101, method: "Runtime.evaluate", params: { expression: "1+1" } });
+
+  // 2b. Simulate window.open / <a target="_blank"> child tab created from temp-ui -> notifies host via session.tabCreated!
+  const popupChild = { id: 301, windowId: 1, index: 3, active: true, title: "Popup", url: "https://example.com/child", openerTabId: created.tabId, groupId: -1, discarded: false, status: "complete" };
+  tabs.set(301, popupChild);
+  onTabCreatedHandler(popupChild);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    hostOutbox.some((m) => m.type === "session.tabCreated" && m.session === "temp-ui" && m.tabId === 301),
+    "tabs.onCreated for popup child must emit session.tabCreated to host"
+  );
+
+  // 2c. cdp.attach on discarded/sleeping tab 102 wakes ONLY that tab via chrome.tabs.reload before attaching
+  await hostReq("cdp.attach", { tabId: 102, session: "bridge-tab-test-102" });
+  assert.ok(reloadedTabs.includes(102), "discarded tab must be reloaded in background before debugger attach");
+  assert.equal(tabs.get(102).discarded, false);
+  assert.ok(attached.has(102));
+  await hostReq("cdp.detach", { tabId: 102 });
 
   // 3. Popup state contains both sessions in stable createdAt ascending order (temp-ui stays first despite later activity on bridge-tab-test-101!)
   let state = await popupReq({ type: "popup.getState" });
@@ -815,6 +911,9 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   assert.equal(state.sessions[1].session, "bridge-tab-test-101");
   const sTemp = state.sessions[0];
   const sExist = state.sessions[1];
+  assert.equal(sExist.label, "Preserve Me", "empty subsequent label must not clobber existing label");
+  assert.equal(sExist.conversationId, "claude-abc123");
+  assert.ok(sTemp.tabIds.includes(301), "popup child tab must be tracked in parent session");
   assert.equal(sTemp.agent, "antigravity");
   assert.equal(sTemp.subagent, true);
   assert.equal(sTemp.conversationId, "9deea060-1234");

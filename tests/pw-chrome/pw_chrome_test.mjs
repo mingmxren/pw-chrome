@@ -475,7 +475,7 @@ process.exit(0);
   assert.notEqual(r.code, 0);
 
   clearCliLogs();
-  r = await runCli(["run", "@default", "--tab-match=GitHub PR #7", "eval", "document.title"], {
+  r = await runCli(["run", "@default", "--tab-match=GitHub PR #7", "--label=单Tab静默接管测试", "eval", "document.title"], {
     env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },
   });
   assert.equal(r.code, 0, r.stderr);
@@ -483,7 +483,23 @@ process.exit(0);
   assert.ok(tabAttach);
   const cdpArg = tabAttach.args.find((a) => a.startsWith("--cdp="));
   assert.match(cdpArg, /\/701\?.*mode=existing-tab/);
+  assert.match(cdpArg, /tabGroup=0/);
   assert.ok(tabAttach.args.includes("--idle-timeout=1800000"), "existing-tab defaults to 30m idle detach");
+
+  // Subsequent run on same existing tab WITHOUT --label must preserve initial label (via both --tab fast-path and --tab-match)!
+  const evBeforeExistingWarm = workHarness.events.length;
+  r = await runCli(["run", "@default", "--tab=701", "snapshot"], {
+    env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(workHarness.events.length, evBeforeExistingWarm, "warm --tab=<tabId> without --label must hit fast-path");
+  r = await runCli(["run", "@default", "--tab-match=GitHub PR #7", "snapshot"], {
+    env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  const existingSessions = JSON.parse((await runCli(["sessions", "--json"])).stdout).sessions;
+  const exRec = existingSessions.find((s) => s.tabId === 701 || (s.tabIds || []).includes(701));
+  assert.equal(exRec?.label, "单Tab静默接管测试", "existing-tab label must survive subsequent commands without --label");
 
   const epTab = JSON.parse((await runCli(["endpoint", "Work", "--tab=701", "--json"], {
     env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },

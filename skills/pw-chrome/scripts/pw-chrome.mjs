@@ -1131,6 +1131,21 @@ async function cmdRun(argv) {
     if (opts.keepOpen === false) {
       die("refusing --no-keep-open/--close-on-stop when attaching an existing tab (existing user tabs are never auto-closed)");
     }
+    // Optimistic warm fast-path when exact numeric tabId or explicit --session is provided without updating --label.
+    const canFastPathExisting =
+      !opts.label && (Boolean(opts.session) || (Boolean(opts.tab) && /^\d+$/.test(String(opts.tab).trim()) && Number(opts.tab) >= 100));
+    if (canFastPathExisting) {
+      const fastSession =
+        opts.session ||
+        defaultBridgeTabSessionName(profile, Number(opts.tab), { sharedSession: opts.sharedSession });
+      const fast = runPwCli(cfg, [`-s=${fastSession}`, ...opts.commandArgs]);
+      if (fast.status === 0 || !/is not open|not running/i.test(fast.stdout + fast.stderr)) {
+        if (fast.stdout) process.stdout.write(fast.stdout);
+        if (fast.stderr) process.stderr.write(fast.stderr);
+        process.exitCode = fast.status;
+        return;
+      }
+    }
     const ttlMs = resolveSessionTtlMs(cfg, opts, "existing-tab");
     const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch });
     const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {

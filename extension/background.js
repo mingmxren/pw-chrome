@@ -274,15 +274,15 @@ function upsertSessionMeta(params = {}) {
     closeOnDisconnect,
     agent: String(params.agent || prev?.agent || "cli"),
     subagent: params.subagent !== undefined ? Boolean(params.subagent) : Boolean(prev?.subagent),
-    conversationId: String(params.conversationId ?? prev?.conversationId ?? ""),
-    rootConversationId: String(params.rootConversationId ?? prev?.rootConversationId ?? ""),
-    workspace: String(params.workspace ?? prev?.workspace ?? ""),
-    cwd: String(params.cwd ?? prev?.cwd ?? ""),
-    label: String(params.label ?? prev?.label ?? ""),
+    conversationId: String(params.conversationId || prev?.conversationId || ""),
+    rootConversationId: String(params.rootConversationId || prev?.rootConversationId || ""),
+    workspace: String(params.workspace || prev?.workspace || ""),
+    cwd: String(params.cwd || prev?.cwd || ""),
+    label: String(params.label || prev?.label || ""),
     ttlMs,
     createdAt: prev?.createdAt || now,
     lastActivityAt: now,
-    lastMethod: String(params.lastMethod ?? prev?.lastMethod ?? ""),
+    lastMethod: String(params.lastMethod || prev?.lastMethod || ""),
     expiresAt,
     deferredClose: params.deferredClose !== undefined ? Boolean(params.deferredClose) : false,
     userExtendedUntil,
@@ -1053,9 +1053,25 @@ async function dispatchRequest(method, params) {
 
     case "cdp.attach": {
       const tabId = Number(params.tabId);
-      const tab = await chrome.tabs.get(tabId);
+      let tab = await chrome.tabs.get(tabId);
       if (!isDebuggableUrl(tab.url || tab.pendingUrl || "")) {
         throw new Error(`cannot attach debugger to restricted browser page: ${tab.url || tab.pendingUrl}`);
+      }
+      // If the user explicitly targeted a discarded/sleeping tab, wake ONLY that single tab
+      // in the background before attaching chrome.debugger so Playwright sees a live renderer
+      // instead of falling back to a blank page.
+      if (tab.discarded && typeof chrome.tabs.reload === "function") {
+        await chrome.tabs.reload(tabId).catch(() => {});
+        const wakeDeadline = Date.now() + 5000;
+        let sawUndiscardedAt = 0;
+        while (Date.now() < wakeDeadline) {
+          await new Promise((r) => setTimeout(r, 100));
+          tab = await chrome.tabs.get(tabId);
+          if (!tab.discarded) {
+            if (!sawUndiscardedAt) sawUndiscardedAt = Date.now();
+            if (tab.status === "complete" || Date.now() - sawUndiscardedAt >= 1200) break;
+          }
+        }
       }
       if (!attachedTabs.has(tabId)) {
         await chrome.debugger.attach({ tabId }, "1.3");
@@ -1150,8 +1166,9 @@ chrome.tabs.onCreated.addListener((tab) => {
       owner = findSessionByGroupId(tab.groupId);
     }
     if (!owner) return;
-    ownedTabSession.set(tab.id, owner);
     const meta = sessionMeta.get(owner);
+    if (meta?.mode === "existing-tab") return;
+    ownedTabSession.set(tab.id, owner);
     if (meta && !meta.tabIds.includes(tab.id)) {
       meta.tabIds.push(tab.id);
       meta.lastActivityAt = Date.now();
@@ -1161,6 +1178,13 @@ chrome.tabs.onCreated.addListener((tab) => {
     if (grp && tab.groupId !== grp.groupId) {
       void moveTabIntoSessionGroup(tab.id, owner, grp.color).catch(() => {});
     }
+    // Notify local host so active temp-group/keep-open CDP proxies auto-attach popup/target=_blank child tabs.
+    sendToHost({
+      type: "session.tabCreated",
+      session: owner,
+      tabId: tab.id,
+      openerTabId: tab.openerTabId ?? null,
+    });
   })();
 });
 
