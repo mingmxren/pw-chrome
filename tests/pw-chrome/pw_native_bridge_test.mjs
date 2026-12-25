@@ -1019,12 +1019,19 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   let onAlarmHandler = null;
   let onTabCreatedHandler = null;
   let onTabActivatedHandler = null;
+  const onTabRemovedListeners = new Set();
+  const fireTabRemoved = (id) => {
+    attached.delete(id);
+    for (const fn of [...onTabRemovedListeners]) fn(id);
+  };
   let onDebuggerEventHandler = null;
   let portMessageHandler = null;
   const tabUpdateCalls = [];
   const beforeUnloadAttachedTabs = new Map(); // tabId -> { resolveRemove }
   const beforeUnloadDetachedTabs = new Map(); // tabId -> removeAttempts
+  const debuggerAttachBlockedTabs = new Set();
   const dialogAcceptCalls = [];
+  const pageCloseCalls = [];
   const alarmCreateCalls = [];
 
   const mockChrome = {
@@ -1117,6 +1124,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
             onDebuggerEventHandler?.({ tabId: id }, "Page.javascriptDialogOpening", { type: "beforeunload", message: "unsaved" });
           });
           tabs.delete(id);
+          fireTabRemoved(id);
           return;
         }
         if (beforeUnloadDetachedTabs.has(id)) {
@@ -1129,9 +1137,11 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
           // Second chrome.tabs.remove() force-closes the tab cleanly.
           beforeUnloadDetachedTabs.delete(id);
           tabs.delete(id);
+          fireTabRemoved(id);
           return;
         }
         tabs.delete(id);
+        fireTabRemoved(id);
       },
       group: async ({ groupId, tabIds }) => {
         const gid = groupId ?? nextGroupId++;
@@ -1144,7 +1154,10 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
       },
       onCreated: { addListener: (fn) => { onTabCreatedHandler = fn; } },
       onActivated: { addListener: (fn) => { onTabActivatedHandler = fn; } },
-      onRemoved: { addListener: () => {} },
+      onRemoved: {
+        addListener: (fn) => { onTabRemovedListeners.add(fn); },
+        removeListener: (fn) => { onTabRemovedListeners.delete(fn); },
+      },
     },
     tabGroups: {
       get: async (id) => groups.get(id),
@@ -1162,16 +1175,35 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     },
     debugger: {
       getTargets: async () => [],
-      attach: async ({ tabId }) => { attached.add(tabId); },
+      attach: async ({ tabId }) => {
+        if (debuggerAttachBlockedTabs.has(tabId)) throw new Error("Another debugger is already attached");
+        attached.add(tabId);
+      },
       detach: async ({ tabId }) => { attached.delete(tabId); },
       sendCommand: async ({ tabId }, method, params) => {
         if (method === "Target.getTargetInfo") return { targetInfo: { targetId: `T-${tabId}`, type: "page" } };
+        if (method === "Page.close") {
+          pageCloseCalls.push(tabId);
+          if (beforeUnloadAttachedTabs.has(tabId)) {
+            setTimeout(() => {
+              onDebuggerEventHandler?.({ tabId }, "Page.javascriptDialogOpening", { type: "beforeunload", message: "unsaved" });
+            }, 5);
+            return {};
+          }
+          setTimeout(() => {
+            tabs.delete(tabId);
+            fireTabRemoved(tabId);
+          }, 5);
+          return {};
+        }
         if (method === "Page.handleJavaScriptDialog" && params?.accept) {
           dialogAcceptCalls.push(tabId);
           const pending = beforeUnloadAttachedTabs.get(tabId);
-          if (pending?.resolveRemove) {
+          if (pending) {
             beforeUnloadAttachedTabs.delete(tabId);
-            pending.resolveRemove();
+            if (pending.resolveRemove) pending.resolveRemove();
+            tabs.delete(tabId);
+            fireTabRemoved(tabId);
           }
           return {};
         }
@@ -1505,12 +1537,14 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   const tPreMs = Date.now() - tPre0;
   assert.ok(!tabs.has(buPreAttachTab.tabId), "detached debuggable beforeunload tab must close via pre-attach dialog accept");
   assert.ok(dialogAcceptCalls.includes(buPreAttachTab.tabId), "TabCloser must pre-attach and auto-accept beforeunload");
+  assert.ok(pageCloseCalls.includes(buPreAttachTab.tabId), "TabCloser must invoke CDP Page.close() on debuggable tabs");
   assert.ok(tPreMs < 300, `pre-attached beforeunload close should complete quickly, took ${tPreMs}ms`);
   assert.ok(!attached.has(buPreAttachTab.tabId), "temporary debugger attach must be cleaned up after close");
 
-  // 10. P1: Detached beforeunload tab must NOT block unrelated sessions (per-session queue) AND must self-force-close on 2nd remove!
+  // 10. P1: Detached beforeunload tab where debugger attach is blocked must NOT block unrelated sessions AND must self-force-close!
   const buDetachedTab = await hostReq("tabs.create", { url: "https://bu-detached.test", session: "bu-detached", color: "red" });
   await hostReq("session.upsert", { session: "bu-detached", mode: "temp-group", closeOnDisconnect: true, tabId: buDetachedTab.tabId });
+  debuggerAttachBlockedTabs.add(buDetachedTab.tabId);
   beforeUnloadDetachedTabs.set(buDetachedTab.tabId, 0);
 
   // Start closing bu-detached (its 1st chrome.tabs.remove hangs on the modal for ~450ms)

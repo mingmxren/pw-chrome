@@ -1087,32 +1087,65 @@ class TabCloser {
           }),
         ]);
         if (pageEnableTimer) clearTimeout(pageEnableTimer);
+
+        // Prefer CDP Page.close() over chrome.tabs.remove() on attached debuggable tabs:
+        // Chromium's PageHandler::Close() ALWAYS routes beforeunload through Page.javascriptDialogOpening
+        // (auto-accepted by handleDebuggerEvent with 0 native OS modal on Linux, macOS, and Windows),
+        // whereas chrome.tabs.remove() can trigger a blocking native OS modal on Linux Chrome.
+        const pageCloseWait = this._waitUntilRemoved(id, forceBeforeUnloadMs);
+        let pageCloseTimer = null;
+        let pageCloseOk = false;
+        try {
+          const res = await Promise.race([
+            chrome.debugger
+              .sendCommand({ tabId: id }, "Page.close", {})
+              .then(() => "ok")
+              .catch(() => "err"),
+            new Promise((r) => {
+              pageCloseTimer = setTimeout(() => r("timeout"), 500);
+            }),
+          ]);
+          pageCloseOk = res === "ok";
+        } finally {
+          if (pageCloseTimer) clearTimeout(pageCloseTimer);
+        }
+
+        if (pageCloseOk) {
+          if (await pageCloseWait) {
+            closed = true;
+          } else {
+            closed = !(await this._tabExists(id));
+          }
+        }
       }
 
-      // Attempt 1: remove tab (retrying transient tab-drag errors before starting beforeunload timer).
-      let firstTimer = null;
-      const firstRemove = retryOnTabDrag(() => chrome.tabs.remove(id));
-      firstRemove.catch(() => {});
+      if (!closed) {
+        // Fallback for non-debuggable/discarded tabs, failed debugger attach, or crashed renderers:
+        // remove tab via chrome.tabs.remove (retrying transient tab-drag errors).
+        let firstTimer = null;
+        const firstRemove = retryOnTabDrag(() => chrome.tabs.remove(id));
+        firstRemove.catch(() => {});
 
-      const firstOutcome = await Promise.race([
-        firstRemove.then(() => "resolved").catch((err) => ({ err })),
-        this._waitUntilRemoved(id, forceBeforeUnloadMs).then((removed) => (removed ? "removed" : "pending")),
-        new Promise((r) => {
-          firstTimer = setTimeout(() => r("pending"), forceBeforeUnloadMs);
-        }),
-      ]);
-      if (firstTimer) clearTimeout(firstTimer);
+        const firstOutcome = await Promise.race([
+          firstRemove.then(() => "resolved").catch((err) => ({ err })),
+          this._waitUntilRemoved(id, forceBeforeUnloadMs).then((removed) => (removed ? "removed" : "pending")),
+          new Promise((r) => {
+            firstTimer = setTimeout(() => r("pending"), forceBeforeUnloadMs);
+          }),
+        ]);
+        if (firstTimer) clearTimeout(firstTimer);
 
-      if (firstOutcome === "removed") {
-        closed = true;
-      } else if (firstOutcome === "resolved") {
-        // Confirm removal (in Chromium chrome.tabs.remove can resolve while beforeunload is still open).
-        closed = !(await this._tabExists(id));
-      } else if (typeof firstOutcome === "object" && firstOutcome.err) {
-        if (/no tab with id/i.test(String(firstOutcome.err?.message || ""))) {
+        if (firstOutcome === "removed") {
           closed = true;
-        } else {
-          throw firstOutcome.err;
+        } else if (firstOutcome === "resolved") {
+          // Confirm removal (in Chromium chrome.tabs.remove can resolve while beforeunload is still open).
+          closed = !(await this._tabExists(id));
+        } else if (typeof firstOutcome === "object" && firstOutcome.err) {
+          if (/no tab with id/i.test(String(firstOutcome.err?.message || ""))) {
+            closed = true;
+          } else {
+            throw firstOutcome.err;
+          }
         }
       }
 
