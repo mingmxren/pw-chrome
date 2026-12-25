@@ -497,8 +497,12 @@ process.exit(0);
   const tabAttach = readCliLogs().find((l) => l.args.includes("attach"));
   assert.ok(tabAttach);
   const cdpArg = tabAttach.args.find((a) => a.startsWith("--cdp="));
-  assert.match(cdpArg, /\/701\?.*mode=existing-tab/);
-  assert.match(cdpArg, /tabGroup=0/);
+  assert.match(cdpArg, /^--cdp=ws:\/\/127\.0\.0\.1:\d+\/cdp\/[0-9a-f]{64}$/, "existing-tab --cdp must use opaque capability URL");
+  const tabGrant = workServer._lookupGrant(cdpArg.split("/cdp/")[1]);
+  assert.equal(tabGrant?.tabId, 701);
+  assert.equal(tabGrant?.mode, "existing-tab");
+  assert.equal(tabGrant?.tabGroup, false);
+  assert.equal(tabGrant?.closeOnDisconnect, false);
   assert.ok(tabAttach.args.includes("--idle-timeout=1800000"), "existing-tab defaults to 30m idle detach");
 
   // Subsequent run on same existing tab WITHOUT --label must preserve initial label (via both --tab fast-path and --tab-match)!
@@ -557,7 +561,11 @@ process.exit(0);
   assert.doesNotMatch(r.stderr, /Stop hook not configured/i, "must never nag about Stop hooks");
   assert.equal(fs.existsSync(path.join(stateDir, "conversations")), false, "must not write legacy disk conversations/");
   const sessAttach = readCliLogs().find((l) => l.args.includes("attach"));
-  assert.match(sessAttach.args.find((a) => a.startsWith("--cdp=")), /closeOnDisconnect=1/);
+  const sessCdpArg = sessAttach.args.find((a) => a.startsWith("--cdp="));
+  assert.match(sessCdpArg, /^--cdp=ws:\/\/127\.0\.0\.1:\d+\/cdp\/[0-9a-f]{64}$/, "temp-group --cdp must use opaque capability URL");
+  const sessGrant = workServer._lookupGrant(sessCdpArg.split("/cdp/")[1]);
+  assert.equal(sessGrant?.mode, "temp-group");
+  assert.equal(sessGrant?.closeOnDisconnect, true);
   assert.ok(sessAttach.args.includes("--idle-timeout=1200000"), "--ttl=20m must map to 1200000ms");
 
   // Verify provenance reached extension via session.upsert & is visible via `pw-chrome sessions --json`
