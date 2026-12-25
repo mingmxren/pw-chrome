@@ -307,6 +307,16 @@ await test("stripUrlQuery and parseDurationMs handle edge cases cleanly", async 
   assert.equal(brokerMod.stripUrlQuery("about:blank#frag"), "about:blank");
   assert.equal(brokerMod.stripUrlQuery("data:text/html,<h1>hi</h1>"), "data:text/html,<h1>hi</h1>");
 
+  assert.equal(brokerMod.isDebuggableUrl("https://example.com/"), true);
+  assert.equal(brokerMod.isDebuggableUrl("file:///Users/ming/demo.html"), true);
+  assert.equal(brokerMod.isDebuggableUrl("about:blank"), true);
+  assert.equal(brokerMod.isDebuggableUrl(""), true);
+  assert.equal(brokerMod.isDebuggableUrl("chrome://newtab/"), false);
+  assert.equal(brokerMod.isDebuggableUrl("chrome-extension://abcdef/popup.html"), false);
+  assert.equal(brokerMod.isDebuggableUrl("devtools://devtools/bundled/inspector.html"), false);
+  assert.equal(brokerMod.isDebuggableUrl("https://chromewebstore.google.com/detail/abc"), false);
+  assert.equal(brokerMod.isDebuggableUrl("https://chrome.google.com/webstore/detail/abc"), false);
+
   assert.equal(brokerMod.parseDurationMs("0"), 0);
   assert.equal(brokerMod.parseDurationMs("900000"), 900000);
   assert.equal(brokerMod.parseDurationMs("15m"), 900000);
@@ -528,6 +538,80 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
       params: { expression: "1+1" },
     });
     assert.equal(childEval.result.value, "tab=1077;sid=oopif-child-1;expr=1+1");
+
+    // Download protocol translation & snapshot-diffed artifact staging:
+    // Page.downloadWillBegin / Page.downloadProgress on tab -> root-level Browser.download* (no sessionId),
+    // staging only the newly-created file to downloadPath/<guid> without touching pre-existing user files.
+    const fakeChromeDl = path.join(tmpRoot, "chrome-downloads");
+    const fakePwDl = path.join(tmpRoot, "pw-downloads");
+    fs.mkdirSync(fakeChromeDl, { recursive: true });
+    fs.mkdirSync(fakePwDl, { recursive: true });
+    fs.writeFileSync(path.join(fakeChromeDl, "report.txt"), "PRE_EXISTING_USER_FILE");
+    const p14PrefsPath = path.join(userDataDir, "Profile 14", "Preferences");
+    const p14Prefs = JSON.parse(fs.readFileSync(p14PrefsPath, "utf8"));
+    p14Prefs.download = { default_directory: fakeChromeDl };
+    fs.writeFileSync(p14PrefsPath, JSON.stringify(p14Prefs));
+
+    await wsRpc(ws, {
+      id: 5,
+      method: "Browser.setDownloadBehavior",
+      params: { behavior: "allowAndName", downloadPath: fakePwDl, eventsEnabled: true },
+    });
+    const dlEventsBefore = events.length;
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 1077,
+      cdpSessionId: "",
+      method: "Page.downloadWillBegin",
+      params: { frameId: "F-1077", guid: "dl-guid-777", url: "https://example.test/report.txt", suggestedFilename: "report.txt" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const dlBeginEv = events.slice(dlEventsBefore).find((e) => e.method === "Browser.downloadWillBegin");
+    assert.ok(dlBeginEv, "Page.downloadWillBegin must translate to root Browser.downloadWillBegin");
+    assert.equal(dlBeginEv.sessionId, undefined, "Browser.downloadWillBegin must be emitted on root session (no sessionId)");
+    assert.equal(dlBeginEv.params.guid, "dl-guid-777");
+
+    // Chrome writes deduplicated "report (1).txt" alongside pre-existing "report.txt"
+    fs.writeFileSync(path.join(fakeChromeDl, "report (1).txt"), "FRESH_DOWNLOAD_PAYLOAD");
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 1077,
+      cdpSessionId: "",
+      method: "Page.downloadProgress",
+      params: { guid: "dl-guid-777", totalBytes: 22, receivedBytes: 22, state: "completed" },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const dlDoneEv = events.slice(dlEventsBefore).find((e) => e.method === "Browser.downloadProgress" && e.params?.state === "completed");
+    assert.ok(dlDoneEv, "Page.downloadProgress(completed) must translate to root Browser.downloadProgress");
+    assert.equal(dlDoneEv.sessionId, undefined, "Browser.downloadProgress must be emitted on root session (no sessionId)");
+    assert.equal(fs.readFileSync(path.join(fakePwDl, "dl-guid-777"), "utf8"), "FRESH_DOWNLOAD_PAYLOAD");
+    assert.equal(fs.existsSync(path.join(fakeChromeDl, "report (1).txt")), false, "staged download must be moved out of Chrome Downloads");
+    assert.equal(fs.readFileSync(path.join(fakeChromeDl, "report.txt"), "utf8"), "PRE_EXISTING_USER_FILE", "pre-existing user file must stay untouched");
+
+    // Restricted URL fail-fast guard in /proxy-url: rejects chrome:// tabs before creating any session metadata!
+    harness.tabs.set(1999, {
+      tabId: 1999,
+      windowId: 1,
+      windowIndex: 200,
+      active: false,
+      title: "Settings",
+      url: "chrome://settings/",
+      discarded: false,
+      groupId: null,
+      groupTitle: "",
+      groupColor: "",
+    });
+    await assert.rejects(
+      hostMod.bridgeRpc(live[0], "POST", "/proxy-url", { tab: 1999, session: "restricted-fail-fast" }),
+      /restricted browser page/i
+    );
+    const sessionsAfterRestricted = await hostMod.bridgeRpc(live[0], "GET", "/sessions");
+    assert.equal(
+      sessionsAfterRestricted.sessions.some((s) => s.session === "restricted-fail-fast"),
+      false,
+      "restricted /proxy-url refusal must not register stale session metadata"
+    );
+    harness.tabs.delete(1999);
 
     // Disconnect WS -> detaches debugger, NEVER closes existing user tab 1077!
     ws.close(1000, "done");
@@ -773,8 +857,12 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   let onAlarmHandler = null;
   let onTabCreatedHandler = null;
   let onTabActivatedHandler = null;
+  let onDebuggerEventHandler = null;
   let portMessageHandler = null;
   const tabUpdateCalls = [];
+  const beforeUnloadAttachedTabs = new Map(); // tabId -> { resolveRemove }
+  const beforeUnloadDetachedTabs = new Map(); // tabId -> removeAttempts
+  const dialogAcceptCalls = [];
 
   const mockChrome = {
     runtime: {
@@ -856,7 +944,29 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
           t.status = "complete";
         }
       },
-      remove: async (id) => { tabs.delete(id); },
+      remove: async (id) => {
+        if (beforeUnloadAttachedTabs.has(id) && attached.has(id)) {
+          await new Promise((resolve) => {
+            beforeUnloadAttachedTabs.get(id).resolveRemove = resolve;
+            onDebuggerEventHandler?.({ tabId: id }, "Page.javascriptDialogOpening", { type: "beforeunload", message: "unsaved" });
+          });
+          tabs.delete(id);
+          return;
+        }
+        if (beforeUnloadDetachedTabs.has(id)) {
+          const attempts = beforeUnloadDetachedTabs.get(id) + 1;
+          beforeUnloadDetachedTabs.set(id, attempts);
+          if (attempts === 1) {
+            // Simulate Chrome's first chrome.tabs.remove() hanging on the "Leave site?" modal.
+            await new Promise(() => {});
+          }
+          // Second chrome.tabs.remove() force-closes the tab cleanly.
+          beforeUnloadDetachedTabs.delete(id);
+          tabs.delete(id);
+          return;
+        }
+        tabs.delete(id);
+      },
       group: async ({ groupId, tabIds }) => {
         const gid = groupId ?? nextGroupId++;
         if (!groups.has(gid)) groups.set(gid, { id: gid, windowId: 1, title: "", color: "blue" });
@@ -888,11 +998,20 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
       getTargets: async () => [],
       attach: async ({ tabId }) => { attached.add(tabId); },
       detach: async ({ tabId }) => { attached.delete(tabId); },
-      sendCommand: async ({ tabId }, method) => {
+      sendCommand: async ({ tabId }, method, params) => {
         if (method === "Target.getTargetInfo") return { targetInfo: { targetId: `T-${tabId}`, type: "page" } };
+        if (method === "Page.handleJavaScriptDialog" && params?.accept) {
+          dialogAcceptCalls.push(tabId);
+          const pending = beforeUnloadAttachedTabs.get(tabId);
+          if (pending?.resolveRemove) {
+            beforeUnloadAttachedTabs.delete(tabId);
+            pending.resolveRemove();
+          }
+          return {};
+        }
         return {};
       },
-      onEvent: { addListener: () => {} },
+      onEvent: { addListener: (fn) => { onDebuggerEventHandler = fn; } },
       onDetach: { addListener: () => {} },
     },
   };
@@ -925,7 +1044,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     const id = reqId++;
     const before = hostOutbox.length;
     portMessageHandler({ type: "req", id, method, params });
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 300; i++) {
       const hit = hostOutbox.slice(before).find((m) => m.type === "res" && m.id === id);
       if (hit) {
         if (!hit.ok) throw new Error(hit.error?.message || "err");
@@ -1197,6 +1316,39 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   await new Promise((r) => setTimeout(r, 40));
   assert.ok(!attached.has(101), "expired existing-tab must detach debugger");
   assert.ok(tabs.has(101), "expired existing-tab must NEVER close user tab");
+
+  // 9. P1: Attached beforeunload tab auto-accepts via Page.handleJavaScriptDialog with zero force-wait!
+  const buAttachedTab = await hostReq("tabs.create", { url: "https://bu-attached.test", session: "bu-attached", color: "orange" });
+  await hostReq("session.upsert", { session: "bu-attached", mode: "temp-group", closeOnDisconnect: true, tabId: buAttachedTab.tabId });
+  await hostReq("cdp.attach", { tabId: buAttachedTab.tabId, session: "bu-attached" });
+  beforeUnloadAttachedTabs.set(buAttachedTab.tabId, {});
+  const tBu0 = Date.now();
+  await hostReq("session.closeTabs", { session: "bu-attached" });
+  const tBuMs = Date.now() - tBu0;
+  assert.ok(!tabs.has(buAttachedTab.tabId), "attached beforeunload tab must close cleanly");
+  assert.ok(dialogAcceptCalls.includes(buAttachedTab.tabId), "closeTabSafely must auto-accept beforeunload via Page.handleJavaScriptDialog");
+  assert.ok(tBuMs < 300, `attached beforeunload close should complete immediately via CDP dialog accept, took ${tBuMs}ms`);
+  assert.ok(!attached.has(buAttachedTab.tabId), "debugger must be detached/cleaned up after close");
+
+  // 10. P1: Detached beforeunload tab must NOT block unrelated sessions (per-session queue) AND must self-force-close on 2nd remove!
+  const buDetachedTab = await hostReq("tabs.create", { url: "https://bu-detached.test", session: "bu-detached", color: "red" });
+  await hostReq("session.upsert", { session: "bu-detached", mode: "temp-group", closeOnDisconnect: true, tabId: buDetachedTab.tabId });
+  beforeUnloadDetachedTabs.set(buDetachedTab.tabId, 0);
+
+  // Start closing bu-detached (its 1st chrome.tabs.remove hangs on the modal for ~450ms)
+  const slowClosePromise = hostReq("session.closeTabs", { session: "bu-detached" });
+  await new Promise((r) => setTimeout(r, 30));
+  // Meanwhile, an unrelated session MUST NOT be blocked by bu-detached!
+  const tUnrel0 = Date.now();
+  const unrelTab = await hostReq("tabs.create", { url: "https://unrelated.test", session: "unrel-fast", color: "green" });
+  const tUnrelMs = Date.now() - tUnrel0;
+  assert.ok(tUnrelMs < 250, `unrelated session tabs.create must NOT block behind another session's beforeunload close (took ${tUnrelMs}ms)`);
+  assert.ok(tabs.has(unrelTab.tabId));
+  await hostReq("session.closeTabs", { session: "unrel-fast" });
+
+  // bu-detached's closeTabSafely triggers the 2nd force chrome.tabs.remove and completes cleanly!
+  await slowClosePromise;
+  assert.ok(!tabs.has(buDetachedTab.tabId), "detached beforeunload tab must close via force fallback");
 
   // Clean up remaining timer
   await popupReq({ type: "popup.closeSession", session: "temp-ui" });

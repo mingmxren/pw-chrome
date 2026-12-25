@@ -25,6 +25,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   filterPages,
+  isDebuggableUrl,
   resolveSingleTarget,
   stripUrlQuery,
   unixRequest,
@@ -860,7 +861,7 @@ export class BridgeServer extends EventEmitter {
     return entry;
   }
 
-  async releaseTabAttach(tabId, proxy) {
+  async releaseTabAttach(tabId, proxy, { skipRemoteDetach = false } = {}) {
     const id = Number(tabId);
     const set = this._proxiesByTab.get(id);
     if (set) {
@@ -870,7 +871,9 @@ export class BridgeServer extends EventEmitter {
     }
     if (this._attachedTabs.has(id)) {
       this._attachedTabs.delete(id);
-      await this.requestExtension("cdp.detach", { tabId: id }).catch(() => {});
+      if (!skipRemoteDetach) {
+        await this.requestExtension("cdp.detach", { tabId: id }).catch(() => {});
+      }
     }
   }
 
@@ -1088,6 +1091,11 @@ export class BridgeServer extends EventEmitter {
       if (req.method === "POST" && parsed.pathname === "/proxy-url") {
         const callerMeta = jsonBody.meta && typeof jsonBody.meta === "object" ? jsonBody.meta : {};
         if (jsonBody.create) {
+          const requestedUrl = String(jsonBody.url || "about:blank");
+          if (!isDebuggableUrl(requestedUrl)) {
+            reply(400, { ok: false, error: `cannot attach debugger to restricted browser page: ${requestedUrl}` });
+            return;
+          }
           const session = String(jsonBody.session || "");
           const closeOnDisconnect = Boolean(jsonBody.closeOnDisconnect);
           const mode = closeOnDisconnect ? "temp-group" : "keep-open";
@@ -1156,6 +1164,14 @@ export class BridgeServer extends EventEmitter {
         }
         const allTabs = await this.listNormalizedTabs({ keepQuery: false });
         const target = resolveBridgeTarget(allTabs, jsonBody);
+        const targetRawUrl = target.rawUrl || target.url || "";
+        if (!isDebuggableUrl(targetRawUrl)) {
+          reply(400, {
+            ok: false,
+            error: `cannot attach debugger to restricted browser page: ${target.url || targetRawUrl}`,
+          });
+          return;
+        }
         const { rawUrl: _r, ...clean } = target;
         let session = String(jsonBody.session || "");
         if (!session && jsonBody.sessionBase) {
@@ -1353,6 +1369,105 @@ export class BridgeServer extends EventEmitter {
   }
 }
 
+export function resolveProfileDownloadDir(userDataDir, profileDir) {
+  const fallback = path.join(os.homedir(), "Downloads");
+  if (!userDataDir || !profileDir) return fallback;
+  try {
+    const prefsPath = path.join(userDataDir, profileDir, "Preferences");
+    const prefs = JSON.parse(fs.readFileSync(prefsPath, "utf8"));
+    const configured = prefs?.download?.default_directory;
+    if (typeof configured === "string" && configured.trim()) {
+      return configured.trim();
+    }
+  } catch {}
+  return fallback;
+}
+
+function snapshotDirEntries(dir) {
+  try {
+    return new Set(fs.readdirSync(dir));
+  } catch {
+    return new Set();
+  }
+}
+
+function isTempDownloadName(name) {
+  const low = String(name || "").toLowerCase();
+  return low.endsWith(".crdownload") || low.endsWith(".tmp") || low.endsWith(".part") || low.startsWith(".");
+}
+
+function matchesSuggestedOrDedup(name, suggestedFilename) {
+  if (!suggestedFilename) return false;
+  const target = path.basename(String(suggestedFilename));
+  if (name === target) return true;
+  // Chrome deduplicates collisions by inserting " (N)" before the extension (e.g. "a (1).txt", "a (1).tar.gz").
+  const m = String(name).match(/^(.*) \(\d+\)(.*)$/);
+  return Boolean(m && `${m[1]}${m[2]}` === target);
+}
+
+export function findCompletedDownloadFile(
+  dir,
+  { preExisting = new Set(), suggestedFilename = "", expectedBytes = 0 } = {}
+) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+  const fresh = entries.filter((name) => !preExisting.has(name) && !isTempDownloadName(name));
+  if (fresh.length === 0) return null;
+
+  const named = fresh.filter((name) => matchesSuggestedOrDedup(name, suggestedFilename));
+  if (named.length > 0) {
+    named.sort((a, b) => {
+      const ma = (() => {
+        try {
+          return fs.statSync(path.join(dir, a)).mtimeMs;
+        } catch {
+          return 0;
+        }
+      })();
+      const mb = (() => {
+        try {
+          return fs.statSync(path.join(dir, b)).mtimeMs;
+        } catch {
+          return 0;
+        }
+      })();
+      return mb - ma;
+    });
+    return path.join(dir, named[0]);
+  }
+
+  if (fresh.length === 1) {
+    const candidate = path.join(dir, fresh[0]);
+    try {
+      const st = fs.statSync(candidate);
+      if (st.isFile() && (expectedBytes <= 0 || st.size === expectedBytes)) {
+        return candidate;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function moveFileSync(src, dst) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  try {
+    fs.renameSync(src, dst);
+  } catch (err) {
+    if (err?.code !== "EXDEV") throw err;
+    fs.copyFileSync(src, dst);
+    fs.unlinkSync(src);
+  }
+}
+
+function isSafeArtifactLeaf(name) {
+  const s = String(name || "");
+  return Boolean(s) && s !== "." && s !== ".." && !s.includes("/") && !s.includes("\\");
+}
+
 /**
  * Resolve a single tab from extension tabs. Supports:
  *   - exact Chrome numeric tabId (e.g., 1425891023)
@@ -1413,6 +1528,9 @@ class BridgeSingleTabProxy {
     this._attachingTabs = new Map();
     // cdpSessionId -> Promise<void> (holds post-Page.getFrameTree init commands until Page.getFrameTree replies)
     this._pendingFrameTreeBySession = new Map();
+    // Playwright Browser.setDownloadBehavior config & in-flight download snapshots (guid -> record)
+    this.downloadBehavior = null;
+    this._activeDownloads = new Map();
 
     this.autoAttached = false;
     this.disposed = false;
@@ -1425,10 +1543,83 @@ class BridgeSingleTabProxy {
     this.ws.send(JSON.stringify(obj));
   }
 
+  async _finalizeCompletedDownload(rec, params) {
+    try {
+      const behavior = this.downloadBehavior?.behavior || "";
+      const downloadPath = this.downloadBehavior?.downloadPath || "";
+      const shouldStage =
+        rec &&
+        downloadPath &&
+        (behavior === "allowAndName" || behavior === "allow") &&
+        isSafeArtifactLeaf(rec.guid);
+      if (shouldStage) {
+        const expectedBytes = Number(params?.totalBytes || params?.receivedBytes || 0);
+        let found = null;
+        for (const delayMs of [0, 30, 70, 150, 250]) {
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+          if (this.disposed) return;
+          found = findCompletedDownloadFile(rec.chromeDlDir, {
+            preExisting: rec.preExisting,
+            suggestedFilename: rec.suggestedFilename,
+            expectedBytes,
+          });
+          if (found) break;
+        }
+        if (found) {
+          const leaf =
+            behavior === "allowAndName"
+              ? rec.guid
+              : path.basename(rec.suggestedFilename || path.basename(found));
+          if (isSafeArtifactLeaf(leaf)) {
+            moveFileSync(found, path.join(downloadPath, leaf));
+          }
+        }
+      }
+    } catch {}
+    if (!this.disposed) {
+      this._send({ method: "Browser.downloadProgress", params });
+    }
+  }
+
   handleExtensionCdpEvent(tabId, cdpSessionId, method, params) {
     if (this.disposed) return;
     const root = this.tabToRootSession.get(tabId);
     if (!root) return;
+
+    // Chrome's tab-scoped chrome.debugger emits Page.downloadWillBegin / Page.downloadProgress,
+    // whereas Playwright's CRBrowser listens for Browser.downloadWillBegin / Browser.downloadProgress
+    // on the root browser session (no sessionId) and reads staged files from downloadPath/<guid>.
+    if (method === "Page.downloadWillBegin") {
+      const guid = String(params?.guid || "");
+      if (guid) {
+        const chromeDlDir = resolveProfileDownloadDir(this.server.userDataDir, this.server.binding?.profileDir);
+        this._activeDownloads.set(guid, {
+          guid,
+          url: String(params?.url || ""),
+          suggestedFilename: String(params?.suggestedFilename || ""),
+          chromeDlDir,
+          preExisting: snapshotDirEntries(chromeDlDir),
+          startedAt: Date.now(),
+        });
+      }
+      this._send({ method: "Browser.downloadWillBegin", params });
+      return;
+    }
+    if (method === "Page.downloadProgress") {
+      const guid = String(params?.guid || "");
+      const state = String(params?.state || "");
+      if (state === "completed") {
+        const rec = this._activeDownloads.get(guid) || null;
+        if (guid) this._activeDownloads.delete(guid);
+        void this._finalizeCompletedDownload(rec, params);
+        return;
+      }
+      if (state === "canceled" && guid) {
+        this._activeDownloads.delete(guid);
+      }
+      this._send({ method: "Browser.downloadProgress", params });
+      return;
+    }
 
     if (method === "Target.attachedToTarget" && params?.sessionId) {
       this.childSessionToTab.set(params.sessionId, tabId);
@@ -1576,7 +1767,20 @@ class BridgeSingleTabProxy {
             userAgent: "pw-chrome-bridge/1.0",
           });
           return;
-        case "Browser.setDownloadBehavior":
+        case "Browser.setDownloadBehavior": {
+          this.downloadBehavior = {
+            behavior: String(params?.behavior || "default"),
+            downloadPath: String(params?.downloadPath || ""),
+            eventsEnabled: Boolean(params?.eventsEnabled),
+          };
+          replyOk({});
+          return;
+        }
+        case "Browser.cancelDownload": {
+          if (params?.guid) this._activeDownloads.delete(String(params.guid));
+          replyOk({});
+          return;
+        }
         case "Target.setDiscoverTargets":
         case "Target.disposeBrowserContext":
           replyOk({});
@@ -1668,9 +1872,10 @@ class BridgeSingleTabProxy {
             return;
           }
           this.allowedTabIds.delete(tid);
-          await this.server.releaseTabAttach(tid, this);
-          await this.server.requestExtension("tabs.close", { tabIds: [tid] });
-          replyOk({ success: true });
+          const closeRes = await this.server.requestExtension("tabs.close", { tabIds: [tid] });
+          const closedOk = Boolean(closeRes?.closed?.some((c) => Number(c.tabId) === tid && c.success));
+          await this.server.releaseTabAttach(tid, this, { skipRemoteDetach: closedOk });
+          replyOk({ success: closedOk });
           return;
         }
         case "Target.activateTarget": {
@@ -1762,27 +1967,43 @@ class BridgeSingleTabProxy {
     this.rootSessionToTab.clear();
     this.childSessionToTab.clear();
     this._pendingFrameTreeBySession.clear();
+    this._activeDownloads.clear();
 
-    for (const tid of tabs) {
-      await this.server.releaseTabAttach(tid, this).catch(() => {});
-    }
+    const willCloseSessionTabs =
+      !this.closedByExtension &&
+      Boolean(this.sessionName) &&
+      this.mode !== "existing-tab" &&
+      this.closeOnDisconnect &&
+      !(this.userExtendedUntil > Date.now());
 
-    if (!this.closedByExtension && this.sessionName) {
-      if (this.mode === "existing-tab") {
-        // Existing user tabs are NEVER auto-closed; clear transient session metadata only.
-        this.server._sessionMeta.delete(this.sessionName);
-        await this.server.requestExtension("session.clearMeta", { session: this.sessionName }).catch(() => {});
-      } else if (this.closeOnDisconnect) {
-        if (this.userExtendedUntil > Date.now()) {
+    if (willCloseSessionTabs) {
+      // Close session tabs BEFORE detaching chrome.debugger so closeTabSafely() can auto-accept
+      // any beforeunload dialogs via Page.handleJavaScriptDialog with zero native modal flash.
+      this.server._sessionMeta.delete(this.sessionName);
+      const closeRes = await this.server
+        .requestExtension("session.closeTabs", { session: this.sessionName })
+        .catch(() => null);
+      const closedSet = new Set(Array.isArray(closeRes?.closed) ? closeRes.closed.map(Number) : []);
+      for (const tid of tabs) {
+        await this.server.releaseTabAttach(tid, this, { skipRemoteDetach: closedSet.has(tid) }).catch(() => {});
+      }
+    } else {
+      for (const tid of tabs) {
+        await this.server.releaseTabAttach(tid, this).catch(() => {});
+      }
+
+      if (!this.closedByExtension && this.sessionName) {
+        if (this.mode === "existing-tab") {
+          // Existing user tabs are NEVER auto-closed; clear transient session metadata only.
+          this.server._sessionMeta.delete(this.sessionName);
+          await this.server.requestExtension("session.clearMeta", { session: this.sessionName }).catch(() => {});
+        } else if (this.closeOnDisconnect && this.userExtendedUntil > Date.now()) {
           // User extended TTL (+15m) in Popup: detach debugger now and let Extension's alarm close at expiresAt.
           await this.server.requestExtension("session.markDetached", { session: this.sessionName }).catch(() => {});
         } else {
           this.server._sessionMeta.delete(this.sessionName);
-          await this.server.requestExtension("session.closeTabs", { session: this.sessionName }).catch(() => {});
+          await this.server.requestExtension("session.orphanGroup", { session: this.sessionName }).catch(() => {});
         }
-      } else {
-        this.server._sessionMeta.delete(this.sessionName);
-        await this.server.requestExtension("session.orphanGroup", { session: this.sessionName }).catch(() => {});
       }
     }
 

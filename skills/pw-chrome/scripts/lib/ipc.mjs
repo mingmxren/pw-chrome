@@ -413,6 +413,25 @@ export function unixRequest(socketPath, method, reqPath, body = null, timeoutMs 
   });
 }
 
+export const NON_DEBUGGABLE_URL_PREFIXES = [
+  "chrome:",
+  "chrome-extension:",
+  "chrome-search:",
+  "chrome-untrusted:",
+  "edge:",
+  "devtools:",
+  "view-source:",
+  "https://chrome.google.com/webstore",
+  "https://chromewebstore.google.com/",
+];
+
+export function isDebuggableUrl(url) {
+  if (!url) return true;
+  const s = String(url).trim().toLowerCase();
+  if (!s) return true;
+  return !NON_DEBUGGABLE_URL_PREFIXES.some((prefix) => s.startsWith(prefix));
+}
+
 export function stripUrlQuery(rawUrl, keepQuery = false) {
   if (!rawUrl || keepQuery) return rawUrl || "";
   try {

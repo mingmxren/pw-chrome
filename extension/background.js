@@ -20,7 +20,7 @@ const DEFAULT_TEMP_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_KEEP_TTL_MS = 30 * 60 * 1000;
 const EXTEND_STEP_MS = 15 * 60 * 1000;
 
-const NON_DEBUGGABLE_SCHEMES = [
+const NON_DEBUGGABLE_URL_PREFIXES = [
   "chrome:",
   "chrome-extension:",
   "chrome-search:",
@@ -28,6 +28,8 @@ const NON_DEBUGGABLE_SCHEMES = [
   "edge:",
   "devtools:",
   "view-source:",
+  "https://chrome.google.com/webstore",
+  "https://chromewebstore.google.com/",
 ];
 const MAX_TRANSIENT_RECONNECTS = 6;
 const GROUP_COLORS = new Set([
@@ -70,14 +72,19 @@ const lastActiveTabByWindow = new Map();
 const pendingBgRestore = new Map();
 // chunkId -> { total, received, parts }
 const incomingChunks = new Map();
+// sessionName -> Promise<void> (serializes group/lifecycle ops per session without cross-session blocking)
+const sessionQueues = new Map();
+// tabId currently being closed (lets chrome.debugger auto-accept beforeunload dialogs silently)
+const closingTabs = new Set();
 
-let groupQueue = Promise.resolve();
 let persistTimer = null;
 let expiryTimer = null;
 
 function isDebuggableUrl(url) {
   if (!url) return true;
-  return !NON_DEBUGGABLE_SCHEMES.some((scheme) => String(url).startsWith(scheme));
+  const s = String(url).trim().toLowerCase();
+  if (!s) return true;
+  return !NON_DEBUGGABLE_URL_PREFIXES.some((prefix) => s.startsWith(prefix));
 }
 
 function normalizeMode(raw, fallback = "temp-group") {
@@ -111,10 +118,73 @@ function findSessionForTab(tabId) {
   return "";
 }
 
-function enqueueGroupOp(fn) {
-  const next = groupQueue.then(() => retryOnTabDrag(fn));
-  groupQueue = next.catch(() => {});
+function enqueueSessionOp(session, fn) {
+  const key = String(session || "__default__");
+  const prev = sessionQueues.get(key) || Promise.resolve();
+  const next = prev.then(() => retryOnTabDrag(fn));
+  const settled = next.catch(() => {});
+  sessionQueues.set(key, settled);
+  settled.finally(() => {
+    if (sessionQueues.get(key) === settled) sessionQueues.delete(key);
+  });
   return next;
+}
+
+async function closeTabSafely(tabId, { forceBeforeUnloadMs = 450, timeoutMs = 2500 } = {}) {
+  const id = Number(tabId);
+  if (!Number.isFinite(id)) return false;
+  closingTabs.add(id);
+  const wasAttached = attachedTabs.has(id);
+  try {
+    // Keep chrome.debugger attached during the first chrome.tabs.remove() so any beforeunload
+    // handler emits Page.javascriptDialogOpening -> auto-accepted with zero modal flash.
+    const firstAttempt = retryOnTabDrag(() => chrome.tabs.remove(id));
+    firstAttempt.catch(() => {});
+
+    const firstOutcome = await Promise.race([
+      firstAttempt.then(() => "closed").catch((err) => ({ err })),
+      new Promise((r) => setTimeout(() => r("pending"), forceBeforeUnloadMs)),
+    ]);
+
+    if (firstOutcome === "closed") return true;
+    if (typeof firstOutcome === "object" && firstOutcome.err) {
+      if (/no tab with id/i.test(String(firstOutcome.err?.message || ""))) return true;
+      throw firstOutcome.err;
+    }
+
+    // Still pending after forceBeforeUnloadMs: usually paused on a detached beforeunload modal.
+    // Check whether the tab is already gone; if still present, issue a second chrome.tabs.remove()
+    // which Chromium's UnloadController honors as a forced close cancelling the pending dialog.
+    const stillOpen = await chrome.tabs
+      .get(id)
+      .then(() => true)
+      .catch(() => false);
+    if (!stillOpen) return true;
+
+    const forceAttempt = retryOnTabDrag(() => chrome.tabs.remove(id));
+    forceAttempt.catch(() => {});
+    const remainingMs = Math.max(250, timeoutMs - forceBeforeUnloadMs);
+    const forceOutcome = await Promise.race([
+      forceAttempt.then(() => "closed").catch((err) => ({ err })),
+      new Promise((r) => setTimeout(() => r("timeout"), remainingMs)),
+    ]);
+    if (forceOutcome === "closed") return true;
+    if (typeof forceOutcome === "object" && forceOutcome.err) {
+      return /no tab with id/i.test(String(forceOutcome.err?.message || ""));
+    }
+    return await chrome.tabs
+      .get(id)
+      .then(() => false)
+      .catch(() => true);
+  } finally {
+    closingTabs.delete(id);
+    if (wasAttached || attachedTabs.has(id)) {
+      attachedTabs.delete(id);
+      await chrome.debugger.detach({ tabId: id }).catch(() => {});
+      setTabBadge(id, false);
+    }
+    ownedTabSession.delete(id);
+  }
 }
 
 async function retryOnTabDrag(action) {
@@ -332,7 +402,7 @@ function sendSessionUpdated(meta) {
 
 async function closeSessionTabs(session, reason = "closed") {
   if (!session) return { closed: [] };
-  return await enqueueGroupOp(async () => {
+  return await enqueueSessionOp(session, async () => {
     const meta = sessionMeta.get(session);
     if (meta?.mode === "existing-tab") {
       throw new Error(`refusing to close existing-tab session '${session}'`);
@@ -357,16 +427,9 @@ async function closeSessionTabs(session, reason = "closed") {
 
     const closed = [];
     for (const tabId of toClose) {
-      if (attachedTabs.has(tabId)) {
-        await chrome.debugger.detach({ tabId }).catch(() => {});
-        attachedTabs.delete(tabId);
-        setTabBadge(tabId, false);
-      }
       try {
-        await retryOnTabDrag(() => chrome.tabs.remove(tabId));
-        closed.push(tabId);
+        if (await closeTabSafely(tabId)) closed.push(tabId);
       } catch {}
-      ownedTabSession.delete(tabId);
     }
     sessionGroups.delete(session);
     sessionMeta.delete(session);
@@ -379,7 +442,7 @@ async function closeSessionTabs(session, reason = "closed") {
 
 async function orphanSessionGroup(session, reason = "orphaned") {
   if (!session) return { ok: true };
-  return await enqueueGroupOp(async () => {
+  return await enqueueSessionOp(session, async () => {
     const meta = sessionMeta.get(session);
     const grp = sessionGroups.get(session);
     if (grp?.groupId !== undefined) {
@@ -850,7 +913,7 @@ function parseCdpError(err) {
 async function moveTabIntoSessionGroup(tabId, sessionName, color) {
   if (!sessionName) return null;
   const safeColor = GROUP_COLORS.has(color) ? color : "blue";
-  return await enqueueGroupOp(async () => {
+  return await enqueueSessionOp(sessionName, async () => {
     const tab = await chrome.tabs.get(tabId);
     const existing = sessionGroups.get(sessionName);
     let groupId = existing?.groupId;
@@ -998,14 +1061,8 @@ async function dispatchRequest(method, params) {
       const closed = [];
       for (const tabId of ids) {
         try {
-          if (attachedTabs.has(tabId)) {
-            await chrome.debugger.detach({ tabId }).catch(() => {});
-            attachedTabs.delete(tabId);
-            setTabBadge(tabId, false);
-          }
-          await chrome.tabs.remove(tabId);
-          ownedTabSession.delete(tabId);
-          closed.push({ tabId, success: true });
+          const ok = await closeTabSafely(tabId);
+          closed.push({ tabId, success: ok });
         } catch (err) {
           closed.push({ tabId, success: false, error: err?.message || String(err) });
         }
@@ -1151,6 +1208,17 @@ async function dispatchRequest(method, params) {
 // Forward debugger events and tab lifecycle events to the local native host.
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId === undefined) return;
+  // Auto-accept beforeunload dialogs triggered while closeTabSafely() is closing this tab.
+  if (
+    closingTabs.has(source.tabId) &&
+    method === "Page.javascriptDialogOpening" &&
+    params?.type === "beforeunload"
+  ) {
+    void chrome.debugger
+      .sendCommand({ tabId: source.tabId }, "Page.handleJavaScriptDialog", { accept: true })
+      .catch(() => {});
+    return;
+  }
   sendToHost({
     type: "cdp.event",
     tabId: source.tabId,

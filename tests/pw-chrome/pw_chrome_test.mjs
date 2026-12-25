@@ -474,6 +474,17 @@ process.exit(0);
   r = await runCli(["run", "Work", "--tab-match=GitHub PR #7", "--close-on-stop", "snapshot"]);
   assert.notEqual(r.code, 0);
 
+  // Restricted chrome:// tab fails fast in /proxy-url without spawning playwright-cli attach!
+  const restrictedCreated = JSON.parse(
+    (await runCli(["tab-new", "chrome://settings/", "--profile", "Work", "--json"])).stdout
+  );
+  clearCliLogs();
+  r = await runCli(["run", "Work", `--tab-match=chrome://settings/`, "eval", "1"]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /restricted browser page/i);
+  assert.equal(readCliLogs().length, 0, "restricted page must fail fast in /proxy-url before invoking playwright-cli");
+  await runCli(["tab-close", String(restrictedCreated.tabId), "--profile", "Work", "--json"]);
+
   clearCliLogs();
   r = await runCli(["run", "@default", "--tab-match=GitHub PR #7", "--label=单Tab静默接管测试", "eval", "document.title"], {
     env: { ANTIGRAVITY_CONVERSATION_ID: "convTab1" },
