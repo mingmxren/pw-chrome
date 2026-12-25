@@ -380,7 +380,7 @@ await test("extension lives at repo root (not inside skill), has v0.2.0 alarms +
   const manifestPath = path.join(repoRoot, "extension/manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "0.2.1");
+  assert.equal(manifest.version, "0.3.0");
   assert.ok(!manifest.host_permissions, "should not request host_permissions / <all_urls>");
   assert.ok(manifest.permissions.includes("debugger"));
   assert.ok(manifest.permissions.includes("nativeMessaging"));
@@ -535,9 +535,16 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     assert.equal(proxyRes.created, false);
     assert.equal(proxyRes.target.tabId, 1077);
 
+    // Opaque capability grant URL (64-hex token, no query params leaking policy/tabId)
+    assert.match(proxyRes.wsUrl, /^ws:\/\/127\.0\.0\.1:\d+\/cdp\/[0-9a-f]{64}$/);
+    assert.equal(proxyRes.cdpUrl, proxyRes.wsUrl);
     // Bad token must be rejected
     await assert.rejects(
-      brokerMod.wsConnect(proxyRes.wsUrl.replace(/\/cdp\/[^/]+\//, "/cdp/wrongtoken/")),
+      brokerMod.wsConnect(proxyRes.wsUrl.replace(/\/cdp\/[^/?]+/, "/cdp/wrongtoken")),
+      /403/
+    );
+    await assert.rejects(
+      brokerMod.wsConnect(proxyRes.wsUrl.replace(/\/cdp\/[^/?]+/, `/cdp/${"0".repeat(64)}`)),
       /403/
     );
 
@@ -628,8 +635,12 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
       method: "Page.downloadProgress",
       params: { guid: "dl-guid-777", totalBytes: 22, receivedBytes: 22, state: "completed" },
     });
-    await new Promise((r) => setTimeout(r, 80));
-    const dlDoneEv = events.slice(dlEventsBefore).find((e) => e.method === "Browser.downloadProgress" && e.params?.state === "completed");
+    let dlDoneEv = null;
+    for (let i = 0; i < 60; i++) {
+      dlDoneEv = events.slice(dlEventsBefore).find((e) => e.method === "Browser.downloadProgress" && e.params?.state === "completed");
+      if (dlDoneEv) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
     assert.ok(dlDoneEv, "Page.downloadProgress(completed) must translate to root Browser.downloadProgress");
     assert.equal(dlDoneEv.sessionId, undefined, "Browser.downloadProgress must be emitted on root session (no sessionId)");
     assert.equal(fs.readFileSync(path.join(fakePwDl, "dl-guid-777"), "utf8"), "FRESH_DOWNLOAD_PAYLOAD");
@@ -715,7 +726,7 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     const httpMod = await import("node:http");
     const badUrlStatus = await new Promise((resolve, reject) => {
       const req = httpMod.request(
-        { hostname: "127.0.0.1", port: live[0].proxyPort, path: `/cdp/${server.proxyToken}/%E0%A4%A/json/version`, method: "GET" },
+        { hostname: "127.0.0.1", port: live[0].proxyPort, path: `/cdp/%E0%A4%A/json/version`, method: "GET" },
         (res) => { res.resume(); resolve(res.statusCode); }
       );
       req.on("error", reject);
@@ -912,7 +923,11 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
       meta: { agent: "codex", conversationId: "conv-ex-1", workspace: "myconfig", label: "单Tab静默接管测试", ttlMs: 1800000 },
     });
     assert.equal(existProxy.mode, "existing-tab");
-    assert.match(existProxy.wsUrl, /tabGroup=0/, "existing-tab WS URL must disable tabGroup");
+    assert.match(existProxy.wsUrl, /^ws:\/\/127\.0\.0\.1:\d+\/cdp\/[0-9a-f]{64}$/, "existing-tab WS URL must be an opaque capability token");
+    assert.equal(existProxy.wsUrl.includes("?"), false, "opaque capability URL must not leak policy in query params");
+    const existGrant = server._lookupGrant(existProxy.grantToken);
+    assert.equal(existGrant?.tabGroup, false, "existing-tab server-side grant must disable tabGroup");
+    assert.equal(existGrant?.mode, "existing-tab");
 
     // Second call with empty label must preserve previous label
     await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
@@ -1038,7 +1053,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     runtime: {
       id: hostMod.BRIDGE_EXT_ID,
       lastError: null,
-      getManifest: () => ({ version: "0.2.1" }),
+      getManifest: () => ({ version: "0.3.0" }),
       connectNative: () => ({
         postMessage: (m) => hostOutbox.push(m),
         disconnect: () => {},

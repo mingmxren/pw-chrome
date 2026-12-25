@@ -5,7 +5,9 @@
 
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD_BYTES = 256 * 1024 * 1024;
@@ -268,6 +270,10 @@ export class RawWebSocket extends EventEmitter {
       const hdr2 = this._buf.peekBytes(2);
       const b0 = hdr2[0];
       const b1 = hdr2[1];
+      if ((b0 & 0x70) !== 0) {
+        this.close(1002, "unexpected reserved bits");
+        return;
+      }
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
@@ -341,6 +347,10 @@ export class RawWebSocket extends EventEmitter {
       }
 
       if (opcode === 0x1 || opcode === 0x2) {
+        if (this._fragOpcode !== 0) {
+          this.close(1002, "interleaved data frame during fragmentation");
+          return;
+        }
         if (fin) {
           this.emit("message", opcode === 0x1 ? payload.toString("utf8") : payload);
         } else {
@@ -348,7 +358,11 @@ export class RawWebSocket extends EventEmitter {
           this._fragParts = [payload];
           this._fragBytes = payload.length;
         }
-      } else if (opcode === 0x0 && this._fragOpcode !== 0) {
+      } else if (opcode === 0x0) {
+        if (this._fragOpcode === 0) {
+          this.close(1002, "unexpected continuation frame");
+          return;
+        }
         this._fragBytes += payload.length;
         if (this._fragBytes > MAX_WS_PAYLOAD_BYTES) {
           this.close(1009, "message too large");
@@ -363,6 +377,9 @@ export class RawWebSocket extends EventEmitter {
           this._fragBytes = 0;
           this.emit("message", origOp === 0x1 ? full.toString("utf8") : full);
         }
+      } else {
+        this.close(1002, `unsupported opcode 0x${opcode.toString(16)}`);
+        return;
       }
     }
   }
@@ -477,8 +494,69 @@ export function wsAcceptUpgrade(req, socket, head) {
 // HTTP-over-Unix-Socket RPC & URL / Tab Helpers
 // ---------------------------------------------------------------------------
 
+export function validateSocketSecurity(socketPath) {
+  if (process.platform === "win32") return;
+  const sockPath = String(socketPath || "");
+  if (!sockPath || sockPath.startsWith("\\\\.\\pipe\\")) return;
+
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+  const parentDir = path.dirname(sockPath);
+
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(parentDir);
+  } catch (err) {
+    throw new Error(`socket security check failed: cannot lstat parent directory '${parentDir}': ${err.message}`);
+  }
+  if (dirStat.isSymbolicLink()) {
+    throw new Error(`socket security check failed: parent directory '${parentDir}' must not be a symlink`);
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(`socket security check failed: parent path '${parentDir}' is not a directory`);
+  }
+  if (expectedUid !== null && dirStat.uid !== expectedUid) {
+    throw new Error(
+      `socket security check failed: parent directory '${parentDir}' is owned by uid ${dirStat.uid} (expected ${expectedUid})`
+    );
+  }
+  if ((dirStat.mode & 0o077) !== 0) {
+    throw new Error(
+      `socket security check failed: parent directory '${parentDir}' has insecure permissions 0${(dirStat.mode & 0o777).toString(8)} (expected 0700)`
+    );
+  }
+
+  let sockStat;
+  try {
+    sockStat = fs.lstatSync(sockPath);
+  } catch (err) {
+    throw new Error(`socket security check failed: cannot lstat socket '${sockPath}': ${err.message}`);
+  }
+  if (sockStat.isSymbolicLink()) {
+    throw new Error(`socket security check failed: socket '${sockPath}' must not be a symlink`);
+  }
+  if (!sockStat.isSocket()) {
+    throw new Error(`socket security check failed: '${sockPath}' is not a Unix domain socket`);
+  }
+  if (expectedUid !== null && sockStat.uid !== expectedUid) {
+    throw new Error(
+      `socket security check failed: socket '${sockPath}' is owned by uid ${sockStat.uid} (expected ${expectedUid})`
+    );
+  }
+  if ((sockStat.mode & 0o077) !== 0) {
+    throw new Error(
+      `socket security check failed: socket '${sockPath}' has insecure permissions 0${(sockStat.mode & 0o777).toString(8)} (expected 0600)`
+    );
+  }
+}
+
 export function unixRequest(socketPath, method, reqPath, body = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
+    try {
+      validateSocketSecurity(socketPath);
+    } catch (err) {
+      reject(err);
+      return;
+    }
     const payload = body !== null ? JSON.stringify(body) : null;
     let settled = false;
     let req = null;

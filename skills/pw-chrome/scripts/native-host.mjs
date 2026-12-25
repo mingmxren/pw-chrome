@@ -21,6 +21,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -69,6 +70,122 @@ const HOST_RAW_CHUNK_BYTES = 450_000;
 const MAX_NATIVE_MESSAGE_BYTES = 64 * 1024 * 1024;
 const MAX_CONTROL_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WAL_PROBE_FILE_BYTES = 4 * 1024 * 1024;
+
+const GRANT_TOKEN_RE = /^[0-9a-f]{64}$/;
+const GRANT_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_GRANTS = 512;
+const CLAIMED_DOWNLOAD_TTL_MS = 5 * 60 * 1000;
+const MAX_CHROME_DOWNLOADS = 256;
+const DEFAULT_SOCKET_WATCH_INTERVAL_MS = 15_000;
+
+export const ALWAYS_BLOCKED_CDP_METHODS = new Set([
+  "Target.exposeDevToolsProtocol",
+]);
+
+export const BROWSER_STATE_MUTATION_CDP_METHODS = new Set([
+  "Storage.clearCookies",
+  "Network.clearBrowserCookies",
+  "Network.clearBrowserCache",
+  "Browser.resetPermissions",
+]);
+
+export const UNSUPPORTED_BROWSER_CDP_METHODS = new Set([
+  "Target.createBrowserContext",
+  "Target.attachToBrowserTarget",
+]);
+
+export const PIPELINE_BARRIER_BYPASS_METHODS = new Set([
+  "Page.handleJavaScriptDialog",
+  "Fetch.continueRequest",
+  "Fetch.fulfillRequest",
+  "Fetch.failRequest",
+  "Fetch.continueWithAuth",
+  "Fetch.continueResponse",
+  "Debugger.resume",
+  "Debugger.stepOver",
+  "Debugger.stepInto",
+  "Debugger.stepOut",
+  "Network.continueInterceptedRequest",
+]);
+
+export function checkCdpMethodPolicy(method, { allowBrowserStateMutation = false, isRootSession = false } = {}) {
+  const m = String(method || "");
+  if (ALWAYS_BLOCKED_CDP_METHODS.has(m)) {
+    return {
+      allowed: false,
+      cdpError: {
+        code: -32601,
+        message: `CDP method ${m} is blocked by pw-chrome security policy`,
+      },
+    };
+  }
+  if (BROWSER_STATE_MUTATION_CDP_METHODS.has(m) && !allowBrowserStateMutation) {
+    return {
+      allowed: false,
+      cdpError: {
+        code: -32601,
+        message: `CDP method ${m} is blocked by pw-chrome profile-safety policy (pass --allow-browser-state-mutation to override)`,
+      },
+    };
+  }
+  if (UNSUPPORTED_BROWSER_CDP_METHODS.has(m)) {
+    return {
+      allowed: false,
+      cdpError: {
+        code: -32601,
+        message: `${m} is not supported in single-tab bridge proxy`,
+      },
+    };
+  }
+  return { allowed: true };
+}
+
+function defaultFallbackUserAgent() {
+  if (process.platform === "darwin") {
+    return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+  }
+  if (process.platform === "win32") {
+    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+  }
+  return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+}
+
+export function parseBrowserVersionInfo(rawUserAgent = "") {
+  const ua = String(rawUserAgent || "").trim();
+  const edgeMatch = /\bEdg\/(\d+(?:\.\d+)*)/.exec(ua);
+  const chromeMatch = edgeMatch ? null : /\bChrome\/(\d+(?:\.\d+)*)/.exec(ua);
+  const product = edgeMatch
+    ? `Edg/${edgeMatch[1]}`
+    : chromeMatch
+      ? `Chrome/${chromeMatch[1]}`
+      : "Chrome/130.0.0.0";
+  return {
+    protocolVersion: "1.3",
+    product,
+    userAgent: ua || defaultFallbackUserAgent(),
+  };
+}
+
+function hasNonEmptyOriginHeader(req) {
+  const raw = req?.headers?.origin;
+  if (Array.isArray(raw)) return raw.some((v) => String(v || "").trim() !== "");
+  return typeof raw === "string" && raw.trim() !== "";
+}
+
+function ensurePrivateDirSync(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32") return;
+  const st = fs.lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`refusing unsafe bridge directory (symlink or non-directory): ${dirPath}`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error(`refusing bridge directory owned by uid ${st.uid}: ${dirPath}`);
+  }
+  if ((st.mode & 0o077) !== 0) {
+    fs.chmodSync(dirPath, 0o700);
+  }
+}
 
 const SCRIPT_PATH = fs.realpathSync(fileURLToPath(import.meta.url));
 // Only exists inside a full git clone of mingmxren/pw-chrome (not bundled inside skills/pw-chrome/).
@@ -125,7 +242,10 @@ export class NativeMessageDecoder extends EventEmitter {
       const len = this._buf.peekBytes(4).readUInt32LE(0);
       if (len === 0 || len > MAX_NATIVE_MESSAGE_BYTES) {
         this._buf.clear();
-        this.emit("error", new Error(`invalid native message length: ${len}`));
+        const err = new Error(`invalid native message length: ${len}`);
+        err.code = "ERR_NATIVE_FRAMING";
+        err.fatal = true;
+        this.emit("error", err);
         return;
       }
       if (this._buf.length < 4 + len) return;
@@ -164,7 +284,7 @@ export function bridgePaths(stateDir, key) {
       .digest("hex")
       .slice(0, 16);
     const shortDir = path.join(os.tmpdir(), `pwcb-${uid}`);
-    fs.mkdirSync(shortDir, { recursive: true, mode: 0o700 });
+    ensurePrivateDirSync(shortDir);
     socketPath = path.join(shortDir, `${hash}.sock`);
   }
   return {
@@ -187,9 +307,9 @@ function pidAlive(pid) {
 
 export function isBridgeExtInstalledInProfile(profilePath, extIds = knownBridgeExtIds()) {
   const ids = Array.isArray(extIds) && extIds.length > 0 ? extIds : knownBridgeExtIds();
-  for (const id of ids) {
-    if (fs.existsSync(path.join(profilePath, "Extensions", id))) return true;
-  }
+  const prefState = new Map();
+  // Inspect Preferences / Secure Preferences FIRST so explicitly disabled extensions (state === 0)
+  // are never mistaken for installed-and-active simply because Extensions/<id> remains on disk.
   for (const prefName of ["Preferences", "Secure Preferences"]) {
     try {
       const parsed = JSON.parse(fs.readFileSync(path.join(profilePath, prefName), "utf8"));
@@ -197,11 +317,18 @@ export function isBridgeExtInstalledInProfile(profilePath, extIds = knownBridgeE
       if (!settings || typeof settings !== "object") continue;
       for (const id of ids) {
         const rec = settings[id];
-        if (rec && typeof rec === "object" && Object.keys(rec).length > 0 && rec.state !== 0) {
-          return true;
+        if (rec && typeof rec === "object" && Object.keys(rec).length > 0) {
+          prefState.set(id, rec.state === 0 ? "disabled" : "enabled");
         }
       }
     } catch {}
+  }
+  for (const id of ids) {
+    if (prefState.get(id) === "enabled") return true;
+  }
+  for (const id of ids) {
+    if (prefState.get(id) === "disabled") continue;
+    if (fs.existsSync(path.join(profilePath, "Extensions", id))) return true;
   }
   return false;
 }
@@ -386,7 +513,7 @@ export function formatBridgeTabTable(tabs) {
 // TabAttachmentRegistry (Per-Tab State Machine & Leak-Free Refcounting)
 // ---------------------------------------------------------------------------
 
-class TabAttachmentRegistry {
+export class TabAttachmentRegistry {
   constructor({ requestExtension }) {
     this._requestExtension = requestExtension;
     // tabId -> { state: "attaching"|"attached"|"detaching", clients: Set, targetInfo, inflight }
@@ -454,14 +581,14 @@ class TabAttachmentRegistry {
           attached: true,
           browserContextId: "default",
         };
-        if (this._tabs.get(id) === entry) {
+        if (this._tabs.get(id) === entry && entry.state === "attaching") {
           entry.targetInfo = targetInfo;
           entry.state = "attached";
           entry.inflight = null;
         }
         return { tabId: id, targetInfo };
       } catch (err) {
-        if (this._tabs.get(id) === entry) {
+        if (this._tabs.get(id) === entry && entry.state === "attaching") {
           this._tabs.delete(id);
         }
         throw err;
@@ -483,10 +610,23 @@ class TabAttachmentRegistry {
       return;
     }
 
-    const wasRemote = rec.state === "attached" || rec.state === "attaching";
+    const wasAttaching = rec.state === "attaching";
+    const wasAttached = rec.state === "attached";
+    const pendingAttach = wasAttaching ? rec.inflight : null;
     rec.state = "detaching";
+
     const detachJob = (async () => {
-      if (wasRemote && !skipRemoteDetach) {
+      let attachSucceeded = wasAttached;
+      if (wasAttaching && pendingAttach) {
+        try {
+          await pendingAttach;
+          attachSucceeded = true;
+        } catch {
+          // Attach itself failed and never attached remotely -> skip remote cdp.detach.
+          attachSucceeded = false;
+        }
+      }
+      if (attachSucceeded && !skipRemoteDetach && this._tabs.get(id) === rec) {
         await this._requestExtension("cdp.detach", { tabId: id }).catch(() => {});
       }
     })().finally(() => {
@@ -531,36 +671,49 @@ class TabAttachmentRegistry {
  *   - Regular commands (Runtime.evaluate, Page.handleJavaScriptDialog, Fetch.*, Debugger.*)
  *     remain fully re-entrant once no barrier is in-flight, avoiding CDP deadlocks.
  */
-class CdpSessionPipeline {
+export class CdpSessionPipeline {
   constructor() {
-    // sessionId -> Promise<void> (tail of active Page.getFrameTree barrier chain)
+    // sessionId -> { promise: Promise<void>, release: () => void, prev: object | null }
     this._barriers = new Map();
   }
 
   async run(sessionId, method, executeAndReply) {
+    // Unblock commands (JS dialogs, Fetch interception, Debugger resume) MUST bypass any active
+    // Page.getFrameTree barrier to avoid deadlocking a paused renderer.
+    if (PIPELINE_BARRIER_BYPASS_METHODS.has(method)) {
+      return await executeAndReply();
+    }
+
     if (method !== "Page.getFrameTree") {
       const barrier = this._barriers.get(sessionId);
       if (barrier) {
-        await barrier.catch(() => {});
+        await barrier.promise.catch(() => {});
         await new Promise((r) => setImmediate(r));
       }
       return await executeAndReply();
     }
 
     const prevBarrier = this._barriers.get(sessionId) || null;
-    let releaseBarrier;
-    const myBarrier = new Promise((r) => {
-      releaseBarrier = r;
+    let released = false;
+    let resolveBarrier;
+    const promise = new Promise((r) => {
+      resolveBarrier = r;
     });
+    const release = () => {
+      if (released) return;
+      released = true;
+      resolveBarrier();
+    };
+    const myBarrier = { promise, release, prev: prevBarrier };
     this._barriers.set(sessionId, myBarrier);
 
     try {
       if (prevBarrier) {
-        await prevBarrier.catch(() => {});
+        await prevBarrier.promise.catch(() => {});
       }
       return await executeAndReply();
     } finally {
-      releaseBarrier();
+      release();
       if (this._barriers.get(sessionId) === myBarrier) {
         this._barriers.delete(sessionId);
       }
@@ -568,10 +721,20 @@ class CdpSessionPipeline {
   }
 
   clearSession(sessionId) {
+    const tail = this._barriers.get(sessionId);
+    if (!tail) return;
     this._barriers.delete(sessionId);
+    for (let cur = tail; cur; cur = cur.prev) {
+      cur.release();
+    }
   }
 
   clearAll() {
+    for (const tail of this._barriers.values()) {
+      for (let cur = tail; cur; cur = cur.prev) {
+        cur.release();
+      }
+    }
     this._barriers.clear();
   }
 }
@@ -627,8 +790,8 @@ export function findCompletedDownloadFile(
   const statOf = (name) => {
     try {
       const full = path.join(dir, name);
-      const st = fs.statSync(full);
-      return st.isFile() ? { name, full, size: st.size, mtimeMs: st.mtimeMs } : null;
+      const st = fs.lstatSync(full);
+      return !st.isSymbolicLink() && st.isFile() ? { name, full, size: st.size, mtimeMs: st.mtimeMs } : null;
     } catch {
       return null;
     }
@@ -677,9 +840,9 @@ function isSafeArtifactLeaf(name) {
 
 const NATIVE_HOST_SELF_PATH = fileURLToPath(import.meta.url);
 
-function runStageWorkerOutOfProcess(spec, timeoutMs = 3000) {
+function runDownloadWorkerOutOfProcess(subcommand, spec, timeoutMs = 3000) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [NATIVE_HOST_SELF_PATH, "stage-download"], {
+    const child = spawn(process.execPath, [NATIVE_HOST_SELF_PATH, subcommand], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -721,37 +884,95 @@ function runStageWorkerOutOfProcess(spec, timeoutMs = 3000) {
   });
 }
 
+function runStageWorkerOutOfProcess(spec, timeoutMs = 3000) {
+  return runDownloadWorkerOutOfProcess("stage-download", spec, timeoutMs);
+}
+
+async function runSnapshotDownloadsWorker() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const spec = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const { chromeDlDir, beforeMs = 0 } = spec;
+  if (!chromeDlDir) {
+    process.stdout.write(JSON.stringify({ ok: false, entries: [] }) + "\n");
+    return;
+  }
+  let names;
+  try {
+    names = fs.readdirSync(chromeDlDir);
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ ok: false, entries: [], error: err?.code || err?.message }) + "\n");
+    return;
+  }
+  const cutoff = Number(beforeMs || 0);
+  const entries = [];
+  for (const name of names) {
+    if (isTempDownloadName(name)) continue;
+    try {
+      const st = fs.lstatSync(path.join(chromeDlDir, name));
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (cutoff > 0) {
+        const isPreExisting =
+          st.mtimeMs < cutoff && !(Number.isInteger(st.mtimeMs) && st.mtimeMs === Math.floor(cutoff));
+        if (!isPreExisting) continue;
+      }
+      entries.push(name);
+    } catch {}
+  }
+  process.stdout.write(JSON.stringify({ ok: true, entries }) + "\n");
+}
+
 async function runStageDownloadWorker() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const spec = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   const {
-    chromeDlDir,
-    downloadPath,
-    behavior,
-    guid,
+    chromeDlDir = "",
+    exactSourcePath = "",
+    downloadPath = "",
+    behavior = "",
+    guid = "",
     suggestedFilename = "",
     expectedBytes = 0,
     minMtimeMs = 0,
+    preExisting = [],
     claimedPaths = [],
   } = spec;
 
-  if (!chromeDlDir || !downloadPath || !isSafeArtifactLeaf(guid)) {
+  if (!downloadPath || !isSafeArtifactLeaf(guid) || (!exactSourcePath && !chromeDlDir)) {
     process.stdout.write(JSON.stringify({ ok: false, error: "invalid stage spec" }) + "\n");
     return;
   }
 
   const claimed = new Set(Array.isArray(claimedPaths) ? claimedPaths : []);
   let found = null;
-  for (const delayMs of [0, 30, 70, 150, 300, 500, 700]) {
-    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-    found = findCompletedDownloadFile(chromeDlDir, {
-      claimedPaths: claimed,
-      suggestedFilename,
-      expectedBytes: Number(expectedBytes || 0),
-      minMtimeMs: Number(minMtimeMs || 0),
-    });
-    if (found) break;
+
+  if (exactSourcePath) {
+    // Exact source path supplied by extension chrome.downloads correlation: zero directory scanning!
+    for (const delayMs of [0, 30, 70, 150, 300]) {
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+      if (claimed.has(exactSourcePath)) break;
+      try {
+        const st = fs.lstatSync(exactSourcePath);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          found = exactSourcePath;
+          break;
+        }
+      } catch {}
+    }
+  } else {
+    const preSet = new Set(Array.isArray(preExisting) ? preExisting : []);
+    for (const delayMs of [0, 30, 70, 150, 300, 500, 700]) {
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+      found = findCompletedDownloadFile(chromeDlDir, {
+        preExisting: preSet,
+        claimedPaths: claimed,
+        suggestedFilename,
+        expectedBytes: Number(expectedBytes || 0),
+        minMtimeMs: Number(minMtimeMs || 0),
+      });
+      if (found) break;
+    }
   }
 
   if (!found) {
@@ -767,19 +988,138 @@ async function runStageDownloadWorker() {
   }
   const dst = path.join(downloadPath, leaf);
   moveFileSync(found, dst);
-  process.stdout.write(JSON.stringify({ ok: true, src: found, dst }) + "\n");
+  process.stdout.write(JSON.stringify({ ok: true, src: found, dst, exact: Boolean(exactSourcePath) }) + "\n");
 }
 
-class DownloadStager {
-  constructor({ getDownloadDir, log, defaultDownloadPath = "" }) {
+export class DownloadStager {
+  constructor({
+    getDownloadDir,
+    log = () => {},
+    defaultDownloadPath = "",
+    claimedPaths = null,
+    hasDownloadsPermission = () => false,
+    getChromeDownloads = () => [],
+    cancelChromeDownload = async () => ({ ok: false, supported: false }),
+    denyOnTab = async () => {},
+  }) {
     this._getDownloadDir = getDownloadDir;
     this._log = log;
+    this._claimedPaths = claimedPaths || new Map(); // path -> claimedAtMs (pruned after 5m)
+    this._hasDownloadsPermission = hasDownloadsPermission;
+    this._getChromeDownloads = getChromeDownloads;
+    this._cancelChromeDownload = cancelChromeDownload;
+    this._denyOnTab = denyOnTab;
     this.behavior = defaultDownloadPath
       ? { behavior: "allowAndName", downloadPath: String(defaultDownloadPath) }
       : null;
     this._active = new Map(); // guid -> record
+    this._claimedDownloadIds = new Set();
+    this._cancelledGuids = new Map(); // guid -> timestamp
+    this._pendingCancels = new Map(); // guid -> { rec, timer }
+    this._completionWaiters = new Map(); // guid -> { rec, resolve, timer }
     this._stageChain = Promise.resolve();
     this._tccCooldownUntil = 0;
+  }
+
+  get claimedPaths() {
+    this._pruneClaimedPaths();
+    return new Set(this._claimedPaths.keys());
+  }
+
+  isDenied() {
+    return this.behavior?.behavior === "deny";
+  }
+
+  _pruneClaimedPaths(now = Date.now()) {
+    for (const [p, ts] of this._claimedPaths.entries()) {
+      if (now - ts > CLAIMED_DOWNLOAD_TTL_MS) this._claimedPaths.delete(p);
+    }
+    for (const [g, ts] of this._cancelledGuids.entries()) {
+      if (now - ts > CLAIMED_DOWNLOAD_TTL_MS) this._cancelledGuids.delete(g);
+    }
+  }
+
+  _claimPath(filePath) {
+    if (!filePath) return;
+    const now = Date.now();
+    this._pruneClaimedPaths(now);
+    this._claimedPaths.set(String(filePath), now);
+  }
+
+  _activeClaimedPathsList() {
+    this._pruneClaimedPaths();
+    return [...this._claimedPaths.keys()];
+  }
+
+  _shouldStageCurrentBehavior() {
+    const behavior = this.behavior?.behavior || "";
+    const downloadPath = this.behavior?.downloadPath || "";
+    return Boolean(downloadPath && (behavior === "allowAndName" || behavior === "allow"));
+  }
+
+  _scoreChromeDownloadCandidate(rec, item) {
+    if (!item || !Number.isFinite(Number(item.id))) return -1;
+    const id = Number(item.id);
+    if (rec.chromeDownloadId !== null && rec.chromeDownloadId === id) return 1000;
+    if (this._claimedDownloadIds.has(id)) return -1;
+    const refTime = Number(item.startTimeMs || item.updatedAt || 0);
+    if (refTime > 0 && Math.abs(refTime - rec.startedAt) > 15_000) return -1;
+
+    let score = 0;
+    const urlMatch = Boolean(rec.url && (item.url === rec.url || item.finalUrl === rec.url));
+    if (urlMatch) score += 10;
+    const fileMatch = Boolean(
+      rec.suggestedFilename &&
+        item.filename &&
+        matchesSuggestedOrDedup(path.basename(item.filename), rec.suggestedFilename)
+    );
+    if (fileMatch) score += 8;
+    if (score === 0) return -1;
+    return score;
+  }
+
+  _correlateChromeDownload(rec) {
+    if (!this._hasDownloadsPermission()) return null;
+    const list = this._getChromeDownloads();
+    if (!Array.isArray(list) || list.length === 0) return null;
+
+    let best = null;
+    let bestScore = -1;
+    let bestDelta = Infinity;
+    for (const item of list) {
+      const score = this._scoreChromeDownloadCandidate(rec, item);
+      if (score < 0) continue;
+      const delta = Math.abs(Number(item.startTimeMs || item.updatedAt || rec.startedAt) - rec.startedAt);
+      if (score > bestScore || (score === bestScore && delta < bestDelta)) {
+        best = item;
+        bestScore = score;
+        bestDelta = delta;
+      }
+    }
+    if (best) {
+      rec.chromeDownloadId = Number(best.id);
+      this._claimedDownloadIds.add(rec.chromeDownloadId);
+      if (best.filename) rec.exactSourcePath = String(best.filename);
+      if (best.state) rec.chromeDownloadState = String(best.state);
+    }
+    return best;
+  }
+
+  _armPendingCancel(rec) {
+    if (!rec?.guid || !this._hasDownloadsPermission()) return;
+    if (this._pendingCancels.has(rec.guid)) return;
+    const timer = setTimeout(() => {
+      this._pendingCancels.delete(rec.guid);
+    }, 5000);
+    timer.unref?.();
+    this._pendingCancels.set(rec.guid, { rec, timer });
+  }
+
+  _clearPendingCancel(guid) {
+    const entry = this._pendingCancels.get(guid);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this._pendingCancels.delete(guid);
   }
 
   configure({ behavior = "default", downloadPath = "" } = {}) {
@@ -791,38 +1131,191 @@ class DownloadStager {
     };
   }
 
-  onWillBegin(params) {
+  onWillBegin(params, { tabId = null } = {}) {
     const guid = String(params?.guid || "");
     if (!guid) return;
-    // Pure in-memory registration so Browser.downloadWillBegin is forwarded immediately with 0 fs I/O.
-    this._active.set(guid, {
+    const now = Date.now();
+    this._pruneClaimedPaths(now);
+    const startedAtPrecise = performance.timeOrigin + performance.now();
+    const rec = {
       guid,
+      tabId,
+      url: String(params?.url || ""),
       suggestedFilename: String(params?.suggestedFilename || ""),
       chromeDlDir: this._getDownloadDir(),
-      startedAt: Date.now(),
-    });
+      startedAt: now,
+      startedAtPrecise,
+      denied: false,
+      cancelled: this._cancelledGuids.has(guid),
+      chromeDownloadId: null,
+      chromeDownloadState: "",
+      exactSourcePath: "",
+      preExisting: new Set(),
+      snapshotPromise: null,
+    };
+
+    if (this._hasDownloadsPermission()) {
+      this._correlateChromeDownload(rec);
+    }
+
+    if (this.isDenied() || rec.cancelled) {
+      rec.denied = true;
+      this._active.set(guid, rec);
+      if (this.isDenied() && tabId !== null && tabId !== undefined) {
+        void this._denyOnTab(tabId).catch(() => {});
+      }
+      if (this._hasDownloadsPermission()) {
+        if (rec.chromeDownloadId !== null) {
+          void this._cancelChromeDownload(rec.chromeDownloadId).catch(() => {});
+        } else {
+          this._armPendingCancel(rec);
+        }
+      }
+      return;
+    }
+
+    // Pure in-memory registration so Browser.downloadWillBegin is forwarded immediately with 0 sync fs I/O.
+    this._active.set(guid, rec);
+
+    // When chrome.downloads permission is NOT granted, launch a fast non-blocking out-of-process
+    // snapshot of pre-existing files so stage-download can never steal pre-existing user files.
+    if (!this._hasDownloadsPermission() && this._shouldStageCurrentBehavior() && this._tccCooldownUntil <= now) {
+      rec.snapshotPromise = runDownloadWorkerOutOfProcess(
+        "snapshot-downloads",
+        {
+          chromeDlDir: rec.chromeDlDir,
+          suggestedFilename: rec.suggestedFilename,
+          beforeMs: rec.startedAtPrecise,
+        },
+        600
+      )
+        .then((res) => {
+          if (res?.timedOut) {
+            this._tccCooldownUntil = Date.now() + 60_000;
+            return;
+          }
+          if (res?.ok && Array.isArray(res.entries)) {
+            for (const name of res.entries) rec.preExisting.add(name);
+          }
+        })
+        .catch(() => {});
+    }
   }
 
-  cancel(guid) {
-    if (guid) this._active.delete(String(guid));
+  onChromeDownloadEvent(item, _eventType = "") {
+    if (!item || !Number.isFinite(Number(item.id))) return;
+    const id = Number(item.id);
+
+    // 1. Check denied / cancelled downloads awaiting chrome.downloads correlation.
+    for (const [guid, pending] of [...this._pendingCancels.entries()]) {
+      if (this._scoreChromeDownloadCandidate(pending.rec, item) >= 0) {
+        pending.rec.chromeDownloadId = id;
+        this._claimedDownloadIds.add(id);
+        this._clearPendingCancel(guid);
+        void this._cancelChromeDownload(id).catch(() => {});
+        return;
+      }
+    }
+
+    // 2. Correlate with active downloads or active completion waiters.
+    const recordsToCheck = [...this._active.values()];
+    for (const waiter of this._completionWaiters.values()) {
+      if (!this._active.has(waiter.rec.guid)) recordsToCheck.push(waiter.rec);
+    }
+    for (const rec of recordsToCheck) {
+      if (rec.chromeDownloadId === id || (rec.chromeDownloadId === null && this._scoreChromeDownloadCandidate(rec, item) >= 0)) {
+        rec.chromeDownloadId = id;
+        this._claimedDownloadIds.add(id);
+        if (item.filename) rec.exactSourcePath = String(item.filename);
+        if (item.state) rec.chromeDownloadState = String(item.state);
+
+        if (rec.denied || rec.cancelled) {
+          void this._cancelChromeDownload(id).catch(() => {});
+          return;
+        }
+
+        const waiter = this._completionWaiters.get(rec.guid);
+        if (
+          waiter &&
+          ((item.state === "complete" && item.filename) || item.state === "interrupted")
+        ) {
+          clearTimeout(waiter.timer);
+          this._completionWaiters.delete(rec.guid);
+          waiter.resolve(item);
+        }
+        return;
+      }
+    }
+  }
+
+  async cancel(guid) {
+    const g = String(guid || "");
+    if (!g) return;
+    this._cancelledGuids.set(g, Date.now());
+    const rec = this._active.get(g) || null;
+    this._active.delete(g);
+
+    const waiter = this._completionWaiters.get(g);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this._completionWaiters.delete(g);
+      waiter.resolve(null);
+    }
+
+    if (rec) {
+      rec.cancelled = true;
+      if (this._hasDownloadsPermission()) {
+        const matched = rec.chromeDownloadId !== null ? { id: rec.chromeDownloadId } : this._correlateChromeDownload(rec);
+        if (matched && Number.isFinite(Number(matched.id))) {
+          await this._cancelChromeDownload(Number(matched.id)).catch(() => {});
+        } else {
+          this._armPendingCancel(rec);
+        }
+      }
+    }
   }
 
   clear() {
     this._active.clear();
+    for (const entry of this._pendingCancels.values()) clearTimeout(entry.timer);
+    this._pendingCancels.clear();
+    for (const waiter of this._completionWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
+    this._completionWaiters.clear();
   }
 
   finalizeCompleted(guid, params, isDisposed) {
-    const rec = this._active.get(guid) || null;
-    if (guid) this._active.delete(guid);
-    if (!rec) return Promise.resolve();
+    const g = String(guid || "");
+    const rec = this._active.get(g) || null;
+    if (g) this._active.delete(g);
+    if (!rec || rec.denied || rec.cancelled || this._cancelledGuids.has(g) || this.isDenied()) {
+      return Promise.resolve();
+    }
 
     const job = this._stageChain.then(() => this._runStage(rec, params, isDisposed));
     this._stageChain = job.catch(() => {});
     return job;
   }
 
+  _waitForChromeDownloadComplete(rec, timeoutMs = 1000) {
+    const existing = this._correlateChromeDownload(rec);
+    if (existing && ((existing.state === "complete" && existing.filename) || existing.state === "interrupted")) {
+      return Promise.resolve(existing);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this._completionWaiters.delete(rec.guid);
+        resolve(this._correlateChromeDownload(rec));
+      }, timeoutMs);
+      timer.unref?.();
+      this._completionWaiters.set(rec.guid, { rec, resolve, timer });
+    });
+  }
+
   async _runStage(rec, params, isDisposed) {
-    if (isDisposed()) return;
+    if (isDisposed() || rec.denied || rec.cancelled || this._cancelledGuids.has(rec.guid) || this.isDenied()) return;
 
     const behavior = this.behavior?.behavior || "";
     const downloadPath = this.behavior?.downloadPath || "";
@@ -832,6 +1325,48 @@ class DownloadStager {
       isSafeArtifactLeaf(rec.guid);
     if (!shouldStage) return;
 
+    // Path 1: Exact file staging via extension optional `downloads` permission (zero directory scan!).
+    if (this._hasDownloadsPermission()) {
+      const dlItem = await this._waitForChromeDownloadComplete(rec, 1000);
+      if (isDisposed() || rec.denied || rec.cancelled || this._cancelledGuids.has(rec.guid)) return;
+      if (dlItem?.state === "interrupted") {
+        this._log(`download stage skipped interrupted chrome download id=${dlItem.id} guid=${rec.guid}`);
+        return;
+      }
+      const exactPath = String(dlItem?.filename || rec.exactSourcePath || "");
+      if (exactPath) {
+        if (this._tccCooldownUntil > Date.now()) return;
+        const res = await runStageWorkerOutOfProcess(
+          {
+            exactSourcePath: exactPath,
+            downloadPath,
+            behavior,
+            guid: rec.guid,
+            suggestedFilename: rec.suggestedFilename,
+            claimedPaths: this._activeClaimedPathsList(),
+          },
+          3000
+        );
+        if (res.timedOut) {
+          this._tccCooldownUntil = Date.now() + 60_000;
+          this._log(`download stage (exact) timed out for guid=${rec.guid}`);
+          return;
+        }
+        if (res.ok) {
+          this._claimPath(res.src || exactPath);
+          return;
+        }
+        this._log(`download stage (exact) error guid=${rec.guid}: ${res.error || "missed exact source"}`);
+        return;
+      }
+    }
+
+    // Path 2: Hardened out-of-process directory scan with preExisting snapshot, claimedPaths, and tight minMtimeMs.
+    if (this._tccCooldownUntil > Date.now()) return;
+    if (rec.snapshotPromise) {
+      await rec.snapshotPromise.catch(() => {});
+    }
+    if (isDisposed() || rec.denied || rec.cancelled || this._cancelledGuids.has(rec.guid)) return;
     if (this._tccCooldownUntil > Date.now()) return;
 
     // Run directory scan + move in a hard-timeout subprocess so macOS TCC Downloads prompts or
@@ -844,7 +1379,9 @@ class DownloadStager {
         guid: rec.guid,
         suggestedFilename: rec.suggestedFilename,
         expectedBytes: Number(params?.totalBytes || params?.receivedBytes || 0),
-        minMtimeMs: rec.startedAt - 1500,
+        minMtimeMs: rec.startedAt - 250,
+        preExisting: [...rec.preExisting],
+        claimedPaths: this._activeClaimedPathsList(),
       },
       3000
     );
@@ -855,12 +1392,12 @@ class DownloadStager {
       );
       return;
     }
-    if (!res.ok) {
-      if (res.missed) {
-        this._log(`download stage missed file for guid=${rec.guid} suggested=${rec.suggestedFilename}`);
-      } else {
-        this._log(`download stage error guid=${rec.guid}: ${res.error || "unknown error"}`);
-      }
+    if (res.ok) {
+      this._claimPath(res.src);
+    } else if (res.missed) {
+      this._log(`download stage missed file for guid=${rec.guid} suggested=${rec.suggestedFilename}`);
+    } else {
+      this._log(`download stage error guid=${rec.guid}: ${res.error || "unknown error"}`);
     }
   }
 }
@@ -876,6 +1413,8 @@ export class BridgeServer extends EventEmitter {
     browser = "chrome",
     userDataDir = "",
     extraExtensionIds = [],
+    allowBrowserStateMutation = false,
+    socketWatchIntervalMs = DEFAULT_SOCKET_WATCH_INTERVAL_MS,
     log = () => {},
   }) {
     super();
@@ -884,13 +1423,16 @@ export class BridgeServer extends EventEmitter {
     this.browser = browser;
     this.userDataDir = userDataDir;
     this.extIds = knownBridgeExtIds(extraExtensionIds);
+    this.allowBrowserStateMutation = Boolean(allowBrowserStateMutation);
+    this._socketWatchIntervalMs = Number(socketWatchIntervalMs) > 0 ? Number(socketWatchIntervalMs) : DEFAULT_SOCKET_WATCH_INTERVAL_MS;
     this.log = log;
 
     this.startedAt = Date.now();
-    this.proxyToken = crypto.randomBytes(24).toString("hex");
     this.instanceId = "";
     this.probeNonce = "";
     this.extVersion = "";
+    this._userAgent = "";
+    this._downloadsPermission = false;
     this.binding = null; // { profileDir, profileName }
     this.paused = false;
 
@@ -900,8 +1442,18 @@ export class BridgeServer extends EventEmitter {
     this._proxyPort = 0;
     this._controlServer = null;
     this._paths = null;
+    this._ownSocketIno = null;
+    this._socketWatchTimer = null;
+    this._socketReplaced = false;
     this._closed = false;
     this._closePromise = null;
+
+    // Map<grantToken, Readonly<GrantSpec>> — opaque per-grant capability tokens (capped & TTL-pruned)
+    this._grants = new Map();
+    // Bounded cache of Chrome downloads pushed from extension when optional `downloads` permission is granted
+    this._chromeDownloads = new Map();
+    // Shared claimed file paths across proxies so concurrent downloads never claim the same file
+    this._claimedDownloadPaths = new Map();
 
     this._proxyClients = new Set();
     this.attachments = new TabAttachmentRegistry({
@@ -910,6 +1462,129 @@ export class BridgeServer extends EventEmitter {
     // Read-only projection of extension sessions (synced from hello, session.upsert, session.updated, session.closed)
     this._sessionMeta = new Map();
     this._autoBindTimers = [];
+  }
+
+  _browserVersionInfo() {
+    return parseBrowserVersionInfo(this._userAgent);
+  }
+
+  _pruneGrants(now = Date.now()) {
+    for (const [token, grant] of this._grants.entries()) {
+      if (now - grant.createdAt > GRANT_TTL_MS) {
+        this._grants.delete(token);
+      }
+    }
+    while (this._grants.size >= MAX_GRANTS) {
+      const oldest = this._grants.keys().next().value;
+      if (oldest === undefined) break;
+      this._grants.delete(oldest);
+    }
+  }
+
+  _issueGrant(spec) {
+    const now = Date.now();
+    this._pruneGrants(now);
+    const token = crypto.randomBytes(32).toString("hex");
+    const mode = normalizeSessionMode(
+      spec.mode,
+      spec.closeOnDisconnect ? "temp-group" : spec.sessionName ? "keep-open" : "existing-tab"
+    );
+    const grant = Object.freeze({
+      token,
+      tabId: Number(spec.tabId),
+      sessionName: String(spec.sessionName || ""),
+      mode,
+      closeOnDisconnect: isProtectedTabMode(mode) ? false : Boolean(spec.closeOnDisconnect),
+      background: spec.background !== false,
+      color: String(spec.color || ""),
+      tabGroup: spec.tabGroup !== false,
+      downloadPath: String(spec.downloadPath || ""),
+      allowBrowserStateMutation: Boolean(spec.allowBrowserStateMutation),
+      createdAt: now,
+    });
+    this._grants.set(token, grant);
+    return grant;
+  }
+
+  _lookupGrant(candidate) {
+    const raw = String(candidate || "");
+    if (!GRANT_TOKEN_RE.test(raw)) return null;
+    const grant = this._grants.get(raw);
+    if (!grant) return null;
+    const a = Buffer.from(raw, "utf8");
+    const b = Buffer.from(grant.token, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    if (Date.now() - grant.createdAt > GRANT_TTL_MS) {
+      this._grants.delete(raw);
+      return null;
+    }
+    return grant;
+  }
+
+  _revokeGrantsForSession(sessionName) {
+    if (!sessionName) return;
+    for (const [token, grant] of this._grants.entries()) {
+      if (grant.sessionName === sessionName) {
+        this._grants.delete(token);
+      }
+    }
+  }
+
+  proxyWsUrlForGrant(grantToken) {
+    return `ws://127.0.0.1:${this._proxyPort}/cdp/${grantToken}`;
+  }
+
+  proxyHttpBaseForGrant(grantToken) {
+    return `http://127.0.0.1:${this._proxyPort}/cdp/${grantToken}`;
+  }
+
+  _recordChromeDownload(item, eventType = "") {
+    if (!item || !Number.isFinite(Number(item.id))) return;
+    const id = Number(item.id);
+    const prev = this._chromeDownloads.get(id) || {};
+    const parsedStart =
+      typeof item.startTime === "number"
+        ? item.startTime
+        : item.startTime
+          ? Date.parse(String(item.startTime))
+          : NaN;
+    const next = {
+      ...prev,
+      ...item,
+      id,
+      url: String(item.url || prev.url || ""),
+      finalUrl: String(item.finalUrl || prev.finalUrl || ""),
+      filename: String(item.filename || prev.filename || ""),
+      state: String(item.state || prev.state || "in_progress"),
+      totalBytes: Number(item.totalBytes ?? prev.totalBytes ?? 0),
+      bytesReceived: Number(item.bytesReceived ?? prev.bytesReceived ?? 0),
+      startTimeMs: Number.isFinite(parsedStart) ? parsedStart : prev.startTimeMs || Date.now(),
+      updatedAt: Date.now(),
+    };
+    this._chromeDownloads.delete(id);
+    this._chromeDownloads.set(id, next);
+    while (this._chromeDownloads.size > MAX_CHROME_DOWNLOADS) {
+      const oldest = this._chromeDownloads.keys().next().value;
+      if (oldest === undefined) break;
+      this._chromeDownloads.delete(oldest);
+    }
+    for (const p of this._proxyClients) {
+      if (!p.disposed) p._downloads.onChromeDownloadEvent(next, eventType);
+    }
+  }
+
+  _checkOwnSocketInode() {
+    if (this._closed || this._ownSocketIno === null || !this._paths?.socketPath) return;
+    try {
+      const st = fs.lstatSync(this._paths.socketPath);
+      if (st.isSocket() && st.ino === this._ownSocketIno) return;
+      this.log(`control socket replaced (expected ino=${this._ownSocketIno}, got ino=${st.ino}); shutting down`);
+    } catch (err) {
+      this.log(`control socket disappeared (${err?.code || err?.message}); shutting down`);
+    }
+    this._socketReplaced = true;
+    this.emit("socket-lost");
+    void this.close({ pipeAlive: false });
   }
 
   get socketPath() {
@@ -993,6 +1668,8 @@ export class BridgeServer extends EventEmitter {
       this.instanceId = String(msg.instanceId || crypto.randomUUID());
       this.probeNonce = String(msg.probeNonce || "");
       this.extVersion = String(msg.extVersion || "");
+      this._userAgent = String(msg.userAgent || "");
+      this._downloadsPermission = Boolean(msg.downloadsPermission);
       this.paused = Boolean(msg.paused);
       if (Array.isArray(msg.sessions)) {
         this._sessionMeta.clear();
@@ -1011,6 +1688,17 @@ export class BridgeServer extends EventEmitter {
       this._writeMeta();
       if (!this.binding && this.userDataDir) this._scheduleAutoBindRetry();
       this.emit("ready", this.statusSummary());
+      return;
+    }
+
+    if (msg.type === "permissions.changed") {
+      this._downloadsPermission = Boolean(msg.downloadsPermission);
+      this._writeMeta();
+      return;
+    }
+
+    if (msg.type === "download.created" || msg.type === "download.changed") {
+      this._recordChromeDownload(msg.download, msg.type);
       return;
     }
 
@@ -1049,8 +1737,21 @@ export class BridgeServer extends EventEmitter {
       return;
     }
 
+    if (msg.type === "cdp.reattached") {
+      const tabId = Number(msg.tabId);
+      const reason = String(msg.reason || "reattached");
+      this.log(`cdp.reattached tabId=${tabId} reason=${reason}`);
+      // Intentionally preserve TabAttachmentRegistry and BridgeSingleTabProxy.allowedTabIds.
+      return;
+    }
+
     if (msg.type === "cdp.detached") {
-      this.attachments.handleExternalDetach(Number(msg.tabId), msg.reason || "canceled_by_user");
+      const tabId = Number(msg.tabId);
+      const reason = msg.reason || "canceled_by_user";
+      if (msg.hint) {
+        this.log(`cdp.detached tabId=${tabId} reason=${reason} hint=${String(msg.hint)}`);
+      }
+      this.attachments.handleExternalDetach(tabId, reason);
       return;
     }
 
@@ -1066,6 +1767,8 @@ export class BridgeServer extends EventEmitter {
       if (msg.mode) patch.mode = String(msg.mode);
       if (typeof msg.closeOnDisconnect === "boolean") patch.closeOnDisconnect = msg.closeOnDisconnect;
       if (typeof msg.closeOnExpire === "boolean") patch.closeOnExpire = msg.closeOnExpire;
+      if (typeof msg.background === "boolean") patch.background = msg.background;
+      if (typeof msg.label === "string") patch.label = msg.label;
       if (msg.expiresAt !== undefined) patch.expiresAt = msg.expiresAt;
       const extUntil = parseOptionalFiniteNumber(msg.userExtendedUntil);
       if (extUntil !== null) patch.userExtendedUntil = extUntil;
@@ -1077,6 +1780,7 @@ export class BridgeServer extends EventEmitter {
       const sname = String(msg.session || "");
       if (!sname) return;
       this._sessionMeta.delete(sname);
+      this._revokeGrantsForSession(sname);
       for (const p of [...this._proxyClients]) {
         if (p.sessionName === sname) {
           p.closedByExtension = true;
@@ -1182,6 +1886,7 @@ export class BridgeServer extends EventEmitter {
       proxyPort: this._proxyPort,
       activeProxies: this._proxyClients.size,
       attachedTabs: this.attachments.attachedCount,
+      downloadsPermission: this._downloadsPermission,
       paused: this.paused,
       startedAt: new Date(this.startedAt).toISOString(),
       uptimeMs: Date.now() - this.startedAt,
@@ -1208,7 +1913,8 @@ export class BridgeServer extends EventEmitter {
 
     const key = `${this.browser}-${this.instanceId.slice(0, 12)}`;
     this._paths = bridgePaths(this.stateDir, key);
-    fs.mkdirSync(this._paths.dir, { recursive: true, mode: 0o700 });
+    ensurePrivateDirSync(this._paths.dir);
+    ensurePrivateDirSync(path.dirname(this._paths.socketPath));
     try {
       fs.unlinkSync(this._paths.socketPath);
     } catch {}
@@ -1217,31 +1923,38 @@ export class BridgeServer extends EventEmitter {
     await new Promise((resolve, reject) => {
       this._controlServer.once("error", reject);
       this._controlServer.listen(this._paths.socketPath, () => {
-        try {
-          fs.chmodSync(this._paths.socketPath, 0o600);
-        } catch {}
+        if (process.platform !== "win32") {
+          try {
+            fs.chmodSync(this._paths.socketPath, 0o600);
+          } catch {}
+          try {
+            this._ownSocketIno = fs.lstatSync(this._paths.socketPath).ino;
+          } catch {
+            this._ownSocketIno = null;
+          }
+          if (this._ownSocketIno !== null && !this._socketWatchTimer) {
+            this._socketWatchTimer = setInterval(() => this._checkOwnSocketInode(), this._socketWatchIntervalMs);
+            this._socketWatchTimer.unref?.();
+          }
+        }
         resolve();
       });
     });
   }
 
-  _verifyToken(candidate) {
-    const a = Buffer.from(String(candidate || ""), "utf8");
-    const b = Buffer.from(this.proxyToken, "utf8");
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
-  }
-
   proxyWsUrlForTab(tabId, opts = {}) {
-    const qs = new URLSearchParams();
-    if (opts.session) qs.set("session", String(opts.session));
-    if (opts.mode) qs.set("mode", String(opts.mode));
-    if (opts.closeOnDisconnect) qs.set("closeOnDisconnect", "1");
-    if (opts.background) qs.set("background", "1");
-    if (opts.color) qs.set("color", String(opts.color));
-    if (opts.tabGroup === false) qs.set("tabGroup", "0");
-    if (opts.downloadPath) qs.set("downloadPath", String(opts.downloadPath));
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return `ws://127.0.0.1:${this._proxyPort}/cdp/${this.proxyToken}/${encodeURIComponent(String(tabId))}${suffix}`;
+    const grant = this._issueGrant({
+      tabId,
+      sessionName: opts.session || "",
+      mode: opts.mode,
+      closeOnDisconnect: Boolean(opts.closeOnDisconnect),
+      background: opts.background !== false,
+      color: opts.color || "",
+      tabGroup: opts.tabGroup !== false,
+      downloadPath: opts.downloadPath || "",
+      allowBrowserStateMutation: Boolean(opts.allowBrowserStateMutation),
+    });
+    return this.proxyWsUrlForGrant(grant.token);
   }
 
   async ensureTabAttached(tabId, proxy, { waitForCommit = false } = {}) {
@@ -1262,26 +1975,32 @@ export class BridgeServer extends EventEmitter {
   }
 
   _handleProxyHttp(req, res) {
+    if (hasNonEmptyOriginHeader(req)) {
+      res.writeHead(403, { Connection: "close" });
+      res.end("forbidden");
+      return;
+    }
     let parsed;
-    let tabId;
+    let token;
     try {
       parsed = new URL(req.url || "/", "http://127.0.0.1");
       const parts = parsed.pathname.split("/").filter(Boolean);
-      if (
-        parts.length === 5 &&
-        parts[0] === "cdp" &&
-        this._verifyToken(parts[1]) &&
-        parts[3] === "json" &&
-        parts[4] === "version"
-      ) {
-        tabId = decodeURIComponent(parts[2]);
-        const qs = parsed.search || "";
+      if (parts.length === 4 && parts[0] === "cdp" && parts[2] === "json" && parts[3] === "version") {
+        token = decodeURIComponent(parts[1]);
+        const grant = this._lookupGrant(token);
+        if (!grant) {
+          res.writeHead(403, { Connection: "close" });
+          res.end("forbidden");
+          return;
+        }
+        const ver = this._browserVersionInfo();
         res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
         res.end(
           JSON.stringify({
-            Browser: "Chrome/pw-chrome-bridge",
-            "Protocol-Version": "1.3",
-            webSocketDebuggerUrl: `ws://127.0.0.1:${this._proxyPort}/cdp/${this.proxyToken}/${encodeURIComponent(tabId)}${qs}`,
+            Browser: ver.product,
+            "Protocol-Version": ver.protocolVersion,
+            "User-Agent": ver.userAgent,
+            webSocketDebuggerUrl: this.proxyWsUrlForGrant(grant.token),
           })
         );
         return;
@@ -1296,23 +2015,34 @@ export class BridgeServer extends EventEmitter {
   }
 
   _handleProxyUpgrade(req, socket, head) {
-    let parsed;
-    let tabId;
+    if (hasNonEmptyOriginHeader(req)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    let grant = null;
     try {
-      parsed = new URL(req.url || "/", "http://127.0.0.1");
+      const parsed = new URL(req.url || "/", "http://127.0.0.1");
       const parts = parsed.pathname.split("/").filter(Boolean);
-      if (parts.length !== 3 || parts[0] !== "cdp" || !this._verifyToken(parts[1])) {
+      if (parts.length !== 2 || parts[0] !== "cdp") {
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;
       }
-      tabId = Number.parseInt(decodeURIComponent(parts[2]), 10);
+      const token = decodeURIComponent(parts[1]);
+      grant = this._lookupGrant(token);
+      if (!grant) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
     } catch {
       socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
       socket.destroy();
       return;
     }
-    if (!Number.isFinite(tabId)) {
+
+    if (!Number.isFinite(grant.tabId)) {
       socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
       socket.destroy();
       return;
@@ -1321,34 +2051,33 @@ export class BridgeServer extends EventEmitter {
     const ws = wsAcceptUpgrade(req, socket, head);
     if (!ws) return;
 
-    const sessionName = parsed.searchParams.get("session") || "";
-    const qsClose = parsed.searchParams.get("closeOnDisconnect") === "1";
-    const qsMode = normalizeSessionMode(
-      parsed.searchParams.get("mode"),
-      qsClose ? "temp-group" : sessionName ? "keep-open" : "existing-tab"
-    );
+    // Construct proxy strictly from immutable server-side GrantSpec merged with authoritative _sessionMeta.
+    const sessionName = grant.sessionName;
     const knownMeta = sessionName ? this._sessionMeta.get(sessionName) : null;
-    const mode = knownMeta?.mode || qsMode;
+    const mode = knownMeta?.mode ? normalizeSessionMode(knownMeta.mode, grant.mode) : grant.mode;
     const closeOnDisconnect = isProtectedTabMode(mode)
       ? false
       : typeof knownMeta?.closeOnDisconnect === "boolean"
         ? knownMeta.closeOnDisconnect
-        : qsClose;
+        : grant.closeOnDisconnect;
+    const background =
+      typeof knownMeta?.background === "boolean" ? knownMeta.background : grant.background;
 
-    const proxy = new BridgeSingleTabProxy(this, ws, tabId, {
+    const proxy = new BridgeSingleTabProxy(this, ws, grant.tabId, {
       sessionName,
       mode,
       closeOnDisconnect,
       userExtendedUntil: Number(knownMeta?.userExtendedUntil || 0),
-      background: parsed.searchParams.get("background") === "1",
-      color: parsed.searchParams.get("color") || "",
-      tabGroup: parsed.searchParams.get("tabGroup") !== "0",
-      downloadPath: parsed.searchParams.get("downloadPath") || "",
+      background,
+      color: grant.color,
+      tabGroup: grant.tabGroup,
+      downloadPath: grant.downloadPath,
+      allowBrowserStateMutation: grant.allowBrowserStateMutation,
     });
     this._proxyClients.add(proxy);
 
     ws.on("error", (err) => {
-      this.log(`proxy ws error session=${sessionName || tabId}: ${err?.message || err}`);
+      this.log(`proxy ws error session=${sessionName || grant.tabId}: ${err?.message || err}`);
     });
     ws.on("close", () => {
       this._proxyClients.delete(proxy);
@@ -1397,7 +2126,15 @@ export class BridgeServer extends EventEmitter {
 
   async _handleProxyUrlRequest(jsonBody) {
     const callerMeta = jsonBody.meta && typeof jsonBody.meta === "object" ? jsonBody.meta : {};
-    const background = jsonBody.background !== false;
+    const allowBrowserStateMutation = Boolean(jsonBody.allowBrowserStateMutation);
+    const hasExplicitTabId =
+      jsonBody.tabId !== undefined && jsonBody.tabId !== null && String(jsonBody.tabId).trim() !== "";
+    const hasTabSelector =
+      hasExplicitTabId ||
+      (jsonBody.tab !== undefined && jsonBody.tab !== null && String(jsonBody.tab).trim() !== "") ||
+      Boolean(jsonBody.match || jsonBody.url || jsonBody.title);
+
+    let background = jsonBody.background !== false;
     let created = false;
     let target;
     let session = String(jsonBody.session || "");
@@ -1405,8 +2142,9 @@ export class BridgeServer extends EventEmitter {
     let closeOnDisconnect;
     let color = "";
     let tabGroup = false;
+    let syncedMeta = null;
 
-    if (jsonBody.create) {
+    if (jsonBody.create && !hasExplicitTabId) {
       const requestedUrl = String(jsonBody.url || "about:blank");
       if (!isDebuggableUrl(requestedUrl)) {
         throw new Error(`cannot attach debugger to restricted browser page: ${requestedUrl}`);
@@ -1438,59 +2176,204 @@ export class BridgeServer extends EventEmitter {
       };
     } else {
       const allTabs = await this.listNormalizedTabs({ keepQuery: false });
-      const resolved = resolveBridgeTarget(allTabs, jsonBody);
+      let existingMeta = session ? this._sessionMeta.get(session) || null : null;
+      if (session && (hasExplicitTabId || !hasTabSelector)) {
+        try {
+          const out = await this.requestExtension("session.list", {});
+          if (Array.isArray(out?.sessions)) {
+            for (const s of out.sessions) this._applySessionProjection(s);
+            existingMeta = this._sessionMeta.get(session) || existingMeta;
+          }
+        } catch {}
+      }
+
+      let resolved;
+      if (hasExplicitTabId) {
+        const wantedTabId = Number(jsonBody.tabId);
+        if (!Number.isFinite(wantedTabId)) {
+          throw new Error(`invalid tabId '${jsonBody.tabId}'`);
+        }
+        resolved = allTabs.find((t) => t.tabId === wantedTabId) || null;
+        if (!resolved) {
+          throw new Error(`tabId '${wantedTabId}' not found (found ${allTabs.length} tab(s) in profile)`);
+        }
+      } else if (hasTabSelector) {
+        resolved = resolveBridgeTarget(allTabs, jsonBody);
+      } else if (session) {
+        const candidateIds = new Set();
+        if (Array.isArray(existingMeta?.tabIds)) {
+          for (const tid of existingMeta.tabIds) {
+            const n = Number(tid);
+            if (Number.isFinite(n)) candidateIds.add(n);
+          }
+        }
+        if (Number.isFinite(Number(existingMeta?.tabId))) {
+          candidateIds.add(Number(existingMeta.tabId));
+        }
+        for (const p of this._proxyClients) {
+          if (!p.disposed && p.sessionName === session) {
+            for (const tid of p.allowedTabIds) candidateIds.add(tid);
+          }
+        }
+        const sessionTabs = allTabs.filter(
+          (t) => t.ownedBySession === session || candidateIds.has(t.tabId)
+        );
+        resolved = sessionTabs.find((t) => t.active) || sessionTabs[0] || null;
+        if (!resolved) {
+          throw new Error(`no open tab found for session '${session}'`);
+        }
+      } else {
+        resolved = resolveBridgeTarget(allTabs, jsonBody);
+      }
+
       const targetRawUrl = resolved.rawUrl || resolved.url || "";
       if (!isDebuggableUrl(targetRawUrl)) {
         throw new Error(`cannot attach debugger to restricted browser page: ${resolved.url || targetRawUrl}`);
       }
       const { rawUrl: _r, ...clean } = resolved;
       target = clean;
-      mode = "existing-tab";
-      closeOnDisconnect = false;
-      if (!session && jsonBody.sessionBase) {
-        session = defaultBridgeTabSessionName(String(jsonBody.sessionBase), target.tabId, {
-          conversationScope: String(jsonBody.conversationScope || ""),
-          sharedSession: !jsonBody.conversationScope,
-        });
+
+      const reusingManagedSession = Boolean(existingMeta && !isProtectedTabMode(existingMeta.mode));
+      if (reusingManagedSession) {
+        mode = normalizeSessionMode(existingMeta.mode, "temp-group");
+        closeOnDisconnect = Boolean(existingMeta.closeOnDisconnect);
+        background =
+          typeof existingMeta.background === "boolean"
+            ? existingMeta.background
+            : jsonBody.background !== false;
+        color = String(existingMeta.color || jsonBody.color || "");
+        tabGroup = existingMeta.tabGroup !== false;
+      } else {
+        mode = "existing-tab";
+        closeOnDisconnect = false;
+        tabGroup = false;
+        if (existingMeta && typeof existingMeta.background === "boolean" && jsonBody.background === undefined) {
+          background = existingMeta.background;
+        }
+        if (!session && jsonBody.sessionBase) {
+          session = defaultBridgeTabSessionName(String(jsonBody.sessionBase), target.tabId, {
+            conversationScope: String(jsonBody.conversationScope || ""),
+            sharedSession: !jsonBody.conversationScope,
+          });
+        }
       }
     }
 
     if (session) {
       const prev = this._sessionMeta.get(session) || null;
       const tabIds = new Set(Array.isArray(prev?.tabIds) ? prev.tabIds : []);
-      tabIds.add(target.tabId);
-      const synced = await this._upsertAndProjectSession(session, {
-        ...callerMeta,
-        mode,
-        color: color || prev?.color || "",
-        tabGroup,
-        background,
-        closeOnDisconnect,
-        tabId: target.tabId,
-        tabIds: [...tabIds],
-      });
-      if (synced?.mode) {
-        mode = synced.mode;
-        closeOnDisconnect = isProtectedTabMode(mode) ? false : Boolean(synced.closeOnDisconnect);
+      const alreadyTracked = Boolean(
+        prev && (tabIds.has(target.tabId) || Number(prev.tabId) === target.tabId)
+      );
+      const preserveExisting = Boolean(!created && alreadyTracked && jsonBody.preserveExistingPolicy === true);
+      if (preserveExisting) {
+        if (typeof prev.background === "boolean") background = prev.background;
+        if (!isProtectedTabMode(prev.mode)) {
+          mode = normalizeSessionMode(prev.mode, mode);
+          closeOnDisconnect = Boolean(prev.closeOnDisconnect);
+        }
+      }
+      const hasCallerMeta = Object.keys(callerMeta).length > 0;
+      const hasNewProvenance =
+        hasCallerMeta &&
+        ["agent", "conversationId", "rootConversationId", "workspace", "cwd", "label"].some((field) => {
+          const incoming = String(callerMeta[field] || "").trim();
+          if (!incoming) return false;
+          const kept = String(prev?.[field] || "").trim();
+          if (field === "agent" && incoming === "cli" && kept) return false;
+          return incoming !== kept;
+        });
+
+      if (!created && alreadyTracked && (!hasCallerMeta || (preserveExisting && !hasNewProvenance))) {
+        syncedMeta = prev;
+      } else {
+        tabIds.add(target.tabId);
+        const upsertCallerMeta = preserveExisting
+          ? (({ ttlMs: _omitTtl, ...rest }) => rest)(callerMeta)
+          : callerMeta;
+        syncedMeta = await this._upsertAndProjectSession(session, {
+          ...upsertCallerMeta,
+          mode,
+          color: color || prev?.color || "",
+          tabGroup,
+          background,
+          closeOnDisconnect,
+          tabId: target.tabId,
+          tabIds: [...tabIds],
+        });
+      }
+      if (syncedMeta?.mode) {
+        mode = normalizeSessionMode(syncedMeta.mode, mode);
+        closeOnDisconnect = isProtectedTabMode(mode) ? false : Boolean(syncedMeta.closeOnDisconnect);
       }
     }
+
+    const downloadPath = typeof jsonBody.downloadPath === "string" ? jsonBody.downloadPath : "";
+    const grant = this._issueGrant({
+      tabId: target.tabId,
+      sessionName: session,
+      mode,
+      closeOnDisconnect,
+      background,
+      color,
+      tabGroup,
+      downloadPath,
+      allowBrowserStateMutation,
+    });
+    const cdpUrl = this.proxyWsUrlForGrant(grant.token);
+    const httpBase = this.proxyHttpBaseForGrant(grant.token);
 
     return {
       ok: true,
       created,
       session,
+      tabId: target.tabId,
       mode,
+      closeOnDisconnect,
+      ttlMs: syncedMeta?.ttlMs ?? null,
+      expiresAt: syncedMeta?.expiresAt ?? null,
       target,
-      wsUrl: this.proxyWsUrlForTab(target.tabId, {
-        session,
-        mode,
-        closeOnDisconnect,
-        background,
-        color,
-        tabGroup,
-        downloadPath: typeof jsonBody.downloadPath === "string" ? jsonBody.downloadPath : "",
-      }),
+      grantToken: grant.token,
+      wsUrl: cdpUrl,
+      cdpUrl,
+      httpBase,
     };
+  }
+
+  async _focusSessionTab(session) {
+    const meta = this._sessionMeta.get(session) || null;
+    const candidateIds = new Set();
+    if (Array.isArray(meta?.tabIds)) {
+      for (const tid of meta.tabIds) {
+        const n = Number(tid);
+        if (Number.isFinite(n)) candidateIds.add(n);
+      }
+    }
+    if (Number.isFinite(Number(meta?.tabId))) {
+      candidateIds.add(Number(meta.tabId));
+    }
+    for (const proxy of this._proxyClients) {
+      if (!proxy.disposed && proxy.sessionName === session) {
+        for (const tid of proxy.allowedTabIds) candidateIds.add(tid);
+      }
+    }
+
+    if (candidateIds.size === 1) {
+      const [onlyTabId] = candidateIds;
+      try {
+        await this.requestExtension("tabs.focus", { tabId: onlyTabId });
+        return onlyTabId;
+      } catch {}
+    }
+
+    const allTabs = await this.listNormalizedTabs({ keepQuery: false });
+    const sessionTabs = allTabs.filter(
+      (t) => t.ownedBySession === session || candidateIds.has(t.tabId)
+    );
+    const chosen = sessionTabs.find((t) => t.active) || sessionTabs[0] || null;
+    if (!chosen) return null;
+    await this.requestExtension("tabs.focus", { tabId: chosen.tabId });
+    return chosen.tabId;
   }
 
   async _handleControlHttp(req, res) {
@@ -1625,6 +2508,17 @@ export class BridgeServer extends EventEmitter {
           color: jsonBody.color || "",
           tabGroup: jsonBody.tabGroup !== false,
         });
+        const grant = this._issueGrant({
+          tabId: created.tabId,
+          sessionName: jsonBody.session || "",
+          mode: jsonBody.closeOnDisconnect ? "temp-group" : jsonBody.session ? "keep-open" : "existing-tab",
+          closeOnDisconnect: Boolean(jsonBody.closeOnDisconnect),
+          background: jsonBody.background !== false,
+          color: jsonBody.color || "",
+          tabGroup: jsonBody.tabGroup !== false,
+          allowBrowserStateMutation: Boolean(jsonBody.allowBrowserStateMutation),
+        });
+        const cdpUrl = this.proxyWsUrlForGrant(grant.token);
         reply(200, {
           ok: true,
           tabId: created.tabId,
@@ -1632,13 +2526,10 @@ export class BridgeServer extends EventEmitter {
           shortId: String(created.tabId),
           url: stripUrlQuery(created.url || requestedUrl, false),
           groupId: created.groupId ?? null,
-          wsUrl: this.proxyWsUrlForTab(created.tabId, {
-            session: jsonBody.session || "",
-            closeOnDisconnect: Boolean(jsonBody.closeOnDisconnect),
-            background: Boolean(jsonBody.background),
-            color: jsonBody.color || "",
-            tabGroup: jsonBody.tabGroup !== false,
-          }),
+          grantToken: grant.token,
+          wsUrl: cdpUrl,
+          cdpUrl,
+          httpBase: this.proxyHttpBaseForGrant(grant.token),
         });
         return;
       }
@@ -1660,23 +2551,31 @@ export class BridgeServer extends EventEmitter {
           reply(400, { ok: false, error: `refusing closeOnDisconnect=true on existing-tab session '${session}'` });
           return;
         }
-        const extRes = await this.requestExtension("session.setPolicy", {
+        const extParams = {
           session,
           closeOnDisconnect: jsonBody.closeOnDisconnect,
           ttlMs: jsonBody.ttlMs,
           forceClose: Boolean(jsonBody.forceClose),
-        });
-        if (extRes?.session) {
-          this._applySessionProjection(extRes.session);
-        } else {
-          const patch = { session };
-          if (typeof jsonBody.closeOnDisconnect === "boolean") {
-            patch.closeOnDisconnect = jsonBody.closeOnDisconnect;
-            patch.mode = jsonBody.closeOnDisconnect ? "temp-group" : "keep-open";
-          }
-          if (jsonBody.forceClose) patch.userExtendedUntil = 0;
-          this._applySessionProjection(patch);
+        };
+        if (typeof jsonBody.label === "string") extParams.label = jsonBody.label;
+        if (typeof jsonBody.background === "boolean") extParams.background = jsonBody.background;
+
+        const extRes = await this.requestExtension("session.setPolicy", extParams);
+        const patch = {
+          ...(extRes?.session && typeof extRes.session === "object" ? extRes.session : {}),
+          session,
+        };
+        const isProtected =
+          isProtectedTabMode(patch.mode) || Boolean(known && isProtectedTabMode(known.mode));
+        if (typeof jsonBody.closeOnDisconnect === "boolean" && !isProtected) {
+          patch.closeOnDisconnect = jsonBody.closeOnDisconnect;
+          patch.mode = jsonBody.closeOnDisconnect ? "temp-group" : "keep-open";
         }
+        if (typeof jsonBody.label === "string") patch.label = jsonBody.label;
+        if (typeof jsonBody.background === "boolean") patch.background = jsonBody.background;
+        if (jsonBody.forceClose) patch.userExtendedUntil = 0;
+        this._applySessionProjection(patch);
+
         let updated = 0;
         for (const proxy of this._proxyClients) {
           if (proxy.sessionName === session) {
@@ -1684,7 +2583,18 @@ export class BridgeServer extends EventEmitter {
             updated++;
           }
         }
-        reply(200, { ok: true, updated });
+
+        let focusedTabId = null;
+        if (jsonBody.focus === true) {
+          focusedTabId = await this._focusSessionTab(session);
+        }
+
+        reply(200, {
+          ok: true,
+          updated,
+          focusedTabId,
+          session: this._sessionMeta.get(session) || null,
+        });
         return;
       }
 
@@ -1702,6 +2612,7 @@ export class BridgeServer extends EventEmitter {
             return;
           }
           this._sessionMeta.delete(session);
+          this._revokeGrantsForSession(session);
           await this.requestExtension("session.clearMeta", { session }).catch(() => {});
           reply(200, { ok: true, closed: [] });
           return;
@@ -1710,6 +2621,7 @@ export class BridgeServer extends EventEmitter {
           if (proxy.sessionName === session) proxy.userExtendedUntil = 0;
         }
         this._sessionMeta.delete(session);
+        this._revokeGrantsForSession(session);
         if (jsonBody.closeTabs !== false) {
           const out = await this.requestExtension("session.closeTabs", { session });
           reply(200, { ok: true, closed: out.closed || [] });
@@ -1749,6 +2661,10 @@ export class BridgeServer extends EventEmitter {
   async _doClose({ pipeAlive = true } = {}) {
     for (const t of this._autoBindTimers) clearTimeout(t);
     this._autoBindTimers = [];
+    if (this._socketWatchTimer) {
+      clearInterval(this._socketWatchTimer);
+      this._socketWatchTimer = null;
+    }
 
     const clients = [...this._proxyClients];
     this._proxyClients.clear();
@@ -1799,16 +2715,38 @@ export class BridgeServer extends EventEmitter {
     if (this._controlServer) {
       const srv = this._controlServer;
       this._controlServer = null;
-      await closeHttp(srv);
+      if (this._socketReplaced) {
+        // libuv uv_pipe_close() unconditionally unlinks the bound Unix socket path; when another
+        // process replaced our socket, drop connections and unref instead of calling srv.close().
+        try {
+          srv.closeIdleConnections?.();
+          srv.closeAllConnections?.();
+          srv.unref?.();
+        } catch {}
+      } else {
+        await closeHttp(srv);
+      }
     }
     if (this._paths) {
-      try {
-        fs.unlinkSync(this._paths.socketPath);
-      } catch {}
-      try {
-        fs.unlinkSync(this._paths.metaPath);
-      } catch {}
+      if (!this._socketReplaced) {
+        try {
+          if (process.platform === "win32" || this._ownSocketIno === null) {
+            fs.unlinkSync(this._paths.socketPath);
+          } else {
+            const st = fs.lstatSync(this._paths.socketPath);
+            if (st.ino === this._ownSocketIno) {
+              fs.unlinkSync(this._paths.socketPath);
+            }
+          }
+        } catch {}
+      }
+      if (!this._socketReplaced) {
+        try {
+          fs.unlinkSync(this._paths.metaPath);
+        } catch {}
+      }
     }
+    this._grants.clear();
     this.emit("closed");
   }
 }
@@ -1838,7 +2776,7 @@ export function resolveBridgeTarget(tabs, { tab, match, url, title }) {
 // Single-Tab Filtered CDP Proxy
 // ---------------------------------------------------------------------------
 
-class BridgeSingleTabProxy {
+export class BridgeSingleTabProxy {
   constructor(
     server,
     ws,
@@ -1852,6 +2790,7 @@ class BridgeSingleTabProxy {
       color = "",
       tabGroup = true,
       downloadPath = "",
+      allowBrowserStateMutation = false,
     } = {}
   ) {
     this.server = server;
@@ -1863,6 +2802,7 @@ class BridgeSingleTabProxy {
     this.background = background;
     this.color = color;
     this.tabGroup = tabGroup;
+    this.allowBrowserStateMutation = Boolean(allowBrowserStateMutation);
     this.closedByExtension = false;
 
     this.allowedTabIds = new Set([Number(initialTabId)]);
@@ -1871,11 +2811,24 @@ class BridgeSingleTabProxy {
     this.targetIdToTab = new Map();
     this.childSessionToTab = new Map();
     this._attachingTabs = new Map();
+    this._activeDialogs = new Map(); // tabId -> { type, message, url, openedAt }
     this._pipeline = new CdpSessionPipeline();
     this._downloads = new DownloadStager({
       getDownloadDir: () => resolveProfileDownloadDir(this.server.userDataDir, this.server.binding?.profileDir),
       log: (line) => this.server.log(line),
       defaultDownloadPath: downloadPath,
+      claimedPaths: this.server._claimedDownloadPaths,
+      hasDownloadsPermission: () => Boolean(this.server._downloadsPermission),
+      getChromeDownloads: () => [...this.server._chromeDownloads.values()],
+      cancelChromeDownload: (downloadId) =>
+        this.server.requestExtension("downloads.cancel", { downloadId }),
+      denyOnTab: (tabId) =>
+        this.server.requestExtension("cdp.send", {
+          tabId: Number(tabId),
+          cdpSessionId: "",
+          method: "Page.setDownloadBehavior",
+          params: { behavior: "deny" },
+        }),
     });
 
     this.autoAttached = false;
@@ -1891,6 +2844,9 @@ class BridgeSingleTabProxy {
       this.closeOnDisconnect = false;
     } else if (typeof meta.closeOnDisconnect === "boolean") {
       this.closeOnDisconnect = meta.closeOnDisconnect;
+    }
+    if (typeof meta.background === "boolean") {
+      this.background = meta.background;
     }
     const ext = parseOptionalFiniteNumber(meta.userExtendedUntil);
     if (ext !== null) this.userExtendedUntil = ext;
@@ -1916,6 +2872,7 @@ class BridgeSingleTabProxy {
 
   _forgetTab(tabId) {
     const id = Number(tabId);
+    this._activeDialogs.delete(id);
     const root = this.tabToRootSession.get(id);
     if (!root) return null;
     this.tabToRootSession.delete(id);
@@ -1939,7 +2896,7 @@ class BridgeSingleTabProxy {
     // Chrome's tab-scoped chrome.debugger emits Page.downloadWillBegin / Page.downloadProgress,
     // whereas Playwright's CRBrowser listens on the root session (no sessionId) for Browser.download*.
     if (method === "Page.downloadWillBegin") {
-      this._downloads.onWillBegin(params);
+      this._downloads.onWillBegin(params, { tabId });
       this._send({ method: "Browser.downloadWillBegin", params });
       return;
     }
@@ -1954,9 +2911,33 @@ class BridgeSingleTabProxy {
           });
         return;
       }
-      if (state === "canceled") this._downloads.cancel(guid);
+      if (state === "canceled") void this._downloads.cancel(guid);
       this._send({ method: "Browser.downloadProgress", params });
       return;
+    }
+
+    // Track active non-beforeunload JS dialogs per tab for actionable CDP error enrichment.
+    if (method === "Page.javascriptDialogOpening") {
+      const dialogType = String(params?.type || "alert");
+      if (dialogType !== "beforeunload") {
+        this._activeDialogs.set(Number(tabId), {
+          type: dialogType,
+          message: String(params?.message || ""),
+          url: String(params?.url || ""),
+          openedAt: Date.now(),
+        });
+      }
+    } else if (method === "Page.javascriptDialogClosed") {
+      this._activeDialogs.delete(Number(tabId));
+    } else if (method === "Inspector.targetCrashed") {
+      const targetSid = cdpSessionId || root.sessionId;
+      this._pipeline.clearSession(targetSid);
+      if (!cdpSessionId) {
+        this._activeDialogs.delete(Number(tabId));
+        for (const [csid, tid] of this.childSessionToTab.entries()) {
+          if (tid === tabId) this._pipeline.clearSession(csid);
+        }
+      }
     }
 
     if (method === "Target.attachedToTarget" && params?.sessionId) {
@@ -2075,6 +3056,18 @@ class BridgeSingleTabProxy {
     };
 
     try {
+      const policy = checkCdpMethodPolicy(method, {
+        allowBrowserStateMutation: Boolean(
+          this.allowBrowserStateMutation || this.server.allowBrowserStateMutation
+        ),
+        isRootSession: !sessionId,
+      });
+      if (!policy.allowed) {
+        const err = new Error(policy.cdpError.message);
+        err.cdpError = policy.cdpError;
+        throw err;
+      }
+
       if (sessionId) {
         if (this.background && (method === "Page.bringToFront" || method === "Target.activateTarget")) {
           replyOk({});
@@ -2095,21 +3088,20 @@ class BridgeSingleTabProxy {
 
       switch (method) {
         case "Browser.getVersion":
-          replyOk({
-            protocolVersion: "1.3",
-            product: "Chrome/pw-chrome-bridge",
-            userAgent: "pw-chrome-bridge/1.0",
-          });
+          replyOk(this.server._browserVersionInfo());
           return;
         case "Browser.setDownloadBehavior":
           this._downloads.configure({
             behavior: params?.behavior,
             downloadPath: params?.downloadPath,
           });
+          if (String(params?.behavior || "") === "deny") {
+            await this._applyDenyDownloadBehaviorToTabs();
+          }
           replyOk({});
           return;
         case "Browser.cancelDownload":
-          this._downloads.cancel(params?.guid);
+          await this._downloads.cancel(params?.guid);
           replyOk({});
           return;
         case "Target.setDiscoverTargets":
@@ -2244,8 +3236,9 @@ class BridgeSingleTabProxy {
         default: {
           const [firstTabId] = this.tabToRootSession.keys();
           if (firstTabId === undefined) {
-            replyOk({});
-            return;
+            const err = new Error(`No attached tab to forward browser-level command: ${method}`);
+            err.cdpError = { code: -32000, message: err.message };
+            throw err;
           }
           const res = await this.server.requestExtension("cdp.send", {
             tabId: firstTabId,
@@ -2262,16 +3255,59 @@ class BridgeSingleTabProxy {
     }
   }
 
+  async _applyDenyDownloadBehaviorToTabs() {
+    const tabIds = [...this.tabToRootSession.keys()];
+    await Promise.all(
+      tabIds.map((tid) =>
+        this.server
+          .requestExtension("cdp.send", {
+            tabId: tid,
+            cdpSessionId: "",
+            method: "Page.setDownloadBehavior",
+            params: { behavior: "deny" },
+          })
+          .catch(() => {})
+      )
+    );
+  }
+
+  _enrichSessionCdpError(tabId, method, err) {
+    let message = String(err?.cdpError?.message || err?.message || err || "CDP command failed");
+    let enriched = false;
+    if (method === "DOM.setFileInputFiles" && /Not allowed/i.test(message)) {
+      message += ' (Hint: enable "Allow access to file URLs" in chrome://extensions -> PW Browser Bridge -> Details)';
+      enriched = true;
+    }
+    const activeDialog = this._activeDialogs.get(Number(tabId));
+    if (activeDialog && method !== "Page.handleJavaScriptDialog") {
+      const preview = activeDialog.message ? `: ${JSON.stringify(activeDialog.message.slice(0, 120))}` : "";
+      message += ` (Active JS ${activeDialog.type} dialog on tab ${tabId}${preview} may be blocking CDP)`;
+      enriched = true;
+    }
+    if (!enriched) return err;
+    const wrapped = new Error(message);
+    if (err?.code !== undefined) wrapped.code = err.code;
+    wrapped.cdpError = {
+      ...(err?.cdpError && typeof err.cdpError === "object" ? err.cdpError : {}),
+      message,
+    };
+    return wrapped;
+  }
+
   async _forwardSessionCdpCommand(tabId, cdpSessionId, sessionId, method, params, replyOk) {
     await this._pipeline.run(sessionId, method, async () => {
       if (this.disposed) return;
-      const res = await this.server.requestExtension("cdp.send", {
-        tabId,
-        cdpSessionId,
-        method,
-        params: params || {},
-      });
-      replyOk(res);
+      try {
+        const res = await this.server.requestExtension("cdp.send", {
+          tabId,
+          cdpSessionId,
+          method,
+          params: params || {},
+        });
+        replyOk(res);
+      } catch (err) {
+        throw this._enrichSessionCdpError(tabId, method, err);
+      }
     });
   }
 
@@ -2282,6 +3318,7 @@ class BridgeSingleTabProxy {
     this.rootSessionToTab.clear();
     this.targetIdToTab.clear();
     this.childSessionToTab.clear();
+    this._activeDialogs.clear();
     this._pipeline.clearAll();
     this._downloads.clear();
 
@@ -2636,6 +3673,77 @@ export function uninstallBridge({ browser = "chrome", dataDir = defaultDataDir()
 }
 
 // ---------------------------------------------------------------------------
+// Programmatic & Testable Native Messaging Wiring Helpers
+// ---------------------------------------------------------------------------
+
+export function createBridgeServer(options) {
+  return new BridgeServer(options);
+}
+
+/**
+ * Wires a real `BridgeServer` to an in-memory `chrome.runtime.connectNative`-compatible `Port`
+ * using the exact 4-byte length-prefixed binary framing (`encodeNativeMessage` / `NativeMessageDecoder`).
+ * Enables full-stack integration tests directly connecting `native-host.mjs` <-> `extension/background.js`.
+ */
+export function createNativeMessagingBridge(serverOptions = {}) {
+  const extMessageListeners = new Set();
+  const extDisconnectListeners = new Set();
+  let connected = true;
+
+  const hostDecoder = new NativeMessageDecoder();
+  const extDecoder = new NativeMessageDecoder();
+
+  const server = new BridgeServer({
+    ...serverOptions,
+    sendExtensionMessage: (obj) => {
+      if (!connected) return;
+      const frame = encodeNativeMessage(obj);
+      queueMicrotask(() => {
+        if (connected) extDecoder.push(frame);
+      });
+    },
+  });
+
+  hostDecoder.on("message", (msg) => {
+    void server.handleExtensionMessage(msg).catch((err) => {
+      server.log(`handleExtensionMessage error: ${err?.message || err}`);
+    });
+  });
+
+  extDecoder.on("message", (msg) => {
+    for (const fn of [...extMessageListeners]) fn(msg);
+  });
+
+  const disconnect = () => {
+    if (!connected) return;
+    connected = false;
+    for (const fn of [...extDisconnectListeners]) fn();
+    void server.close({ pipeAlive: false });
+  };
+
+  const port = {
+    postMessage: (msg) => {
+      if (!connected) throw new Error("Attempting to use a disconnected port object");
+      const frame = encodeNativeMessage(msg);
+      queueMicrotask(() => {
+        if (connected) hostDecoder.push(frame);
+      });
+    },
+    disconnect,
+    onMessage: {
+      addListener: (fn) => extMessageListeners.add(fn),
+      removeListener: (fn) => extMessageListeners.delete(fn),
+    },
+    onDisconnect: {
+      addListener: (fn) => extDisconnectListeners.add(fn),
+      removeListener: (fn) => extDisconnectListeners.delete(fn),
+    },
+  };
+
+  return { server, port, disconnect };
+}
+
+// ---------------------------------------------------------------------------
 // Native Messaging Daemon Entrypoint (`native-host.mjs serve ...`)
 // ---------------------------------------------------------------------------
 
@@ -2653,19 +3761,29 @@ async function runServe(argv) {
   }
 
   const logPath = path.join(stateDir, "bridges", "native-host.log");
-  fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+  ensurePrivateDirSync(path.dirname(logPath));
   const log = (line) => {
     try {
       fs.appendFileSync(logPath, `[${new Date().toISOString()}] pid=${process.pid} ${line}\n`, { mode: 0o600 });
     } catch {}
   };
 
-  const server = new BridgeServer({
+  let shuttingDown = false;
+  let server = null;
+  const shutdown = (pipeAlive) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const closeJob = server ? server.close({ pipeAlive }).catch(() => {}) : Promise.resolve();
+    void closeJob.finally(() => process.exit(0));
+  };
+
+  server = new BridgeServer({
     sendExtensionMessage: (obj) => {
       try {
         process.stdout.write(encodeNativeMessage(obj));
       } catch (err) {
-        log(`stdout write error: ${err.message}`);
+        log(`stdout write error: ${err?.message || err}`);
+        shutdown(false);
       }
     },
     stateDir,
@@ -2675,6 +3793,8 @@ async function runServe(argv) {
     log,
   });
 
+  server.on("socket-lost", () => shutdown(false));
+
   const decoder = new NativeMessageDecoder();
   decoder.on("message", (msg) => {
     void server.handleExtensionMessage(msg).catch((err) => {
@@ -2682,19 +3802,14 @@ async function runServe(argv) {
     });
   });
   decoder.on("error", (err) => {
-    log(`decoder error: ${err.message}`);
+    log(`decoder error: ${err?.message || err}`);
+    if (err?.fatal) shutdown(false);
   });
 
-  let shuttingDown = false;
-  const shutdown = (pipeAlive) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    void server
-      .close({ pipeAlive })
-      .catch(() => {})
-      .finally(() => process.exit(0));
-  };
-
+  process.stdout.on("error", (err) => {
+    log(`stdout stream error: ${err?.message || err}`);
+    shutdown(false);
+  });
   process.stdin.on("data", (chunk) => decoder.push(chunk));
   process.stdin.on("end", () => shutdown(false));
   process.stdin.on("close", () => shutdown(false));
@@ -2715,6 +3830,11 @@ if (isExecutedDirectly(import.meta.url)) {
   } else if (sub === "stage-download") {
     runStageDownloadWorker().catch((err) => {
       process.stdout.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + "\n");
+      process.exit(1);
+    });
+  } else if (sub === "snapshot-downloads") {
+    runSnapshotDownloadsWorker().catch((err) => {
+      process.stdout.write(JSON.stringify({ ok: false, entries: [], error: err?.message || String(err) }) + "\n");
       process.exit(1);
     });
   } else {
