@@ -211,6 +211,24 @@ function createFakeExtensionHarness(server, initialTabs) {
             replyOk({});
             return;
           }
+          if (params.method === "Runtime.enable") {
+            void server.handleExtensionMessage({
+              type: "cdp.event",
+              tabId: Number(params.tabId),
+              cdpSessionId: params.cdpSessionId || "",
+              method: "Runtime.executionContextCreated",
+              params: {
+                context: {
+                  id: 1,
+                  origin: "https://example.com",
+                  name: "",
+                  auxData: { isDefault: true, frameId: `F-${params.tabId}`, type: "default" },
+                },
+              },
+            });
+            replyOk({});
+            return;
+          }
           if (params.method === "Runtime.evaluate") {
             replyOk({
               result: {
@@ -282,7 +300,12 @@ await test("stripUrlQuery and parseDurationMs handle edge cases cleanly", async 
   assert.equal(brokerMod.stripUrlQuery("https://example.com/a/b?token=secret#frag"), "https://example.com/a/b");
   assert.equal(brokerMod.stripUrlQuery("chrome://newtab/"), "chrome://newtab/");
   assert.equal(brokerMod.stripUrlQuery("chrome://inspect/#remote-debugging"), "chrome://inspect/");
+  assert.equal(brokerMod.stripUrlQuery("file:///Users/ming/demo.html?token=abc#sec"), "file:///Users/ming/demo.html");
+  assert.equal(brokerMod.stripUrlQuery("file:///C:/Users/demo/index.html?x=1"), "file:///C:/Users/demo/index.html");
+  assert.equal(brokerMod.stripUrlQuery("file://fileserver/share/doc.html?k=v"), "file://fileserver/share/doc.html");
   assert.equal(brokerMod.stripUrlQuery("about:blank"), "about:blank");
+  assert.equal(brokerMod.stripUrlQuery("about:blank#frag"), "about:blank");
+  assert.equal(brokerMod.stripUrlQuery("data:text/html,<h1>hi</h1>"), "data:text/html,<h1>hi</h1>");
 
   assert.equal(brokerMod.parseDurationMs("0"), 0);
   assert.equal(brokerMod.parseDurationMs("900000"), 900000);
@@ -571,26 +594,47 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
     );
     assert.ok(popupAttachEv, "WS proxy must push Target.attachedToTarget for popup child tab");
 
-    // Verify concurrent Page.getFrameTree + Page.setLifecycleEventsEnabled ordering:
-    // Page.getFrameTree reply MUST arrive at the WS client BEFORE Page.lifecycleEvent(DOMContentLoaded)
-    // replayed by Page.setLifecycleEventsEnabled.
+    // Verify concurrent CRPage._initialize() burst ordering:
+    // Page.getFrameTree reply MUST arrive at the WS client strictly BEFORE Log.enable,
+    // Page.setLifecycleEventsEnabled (replaying DOMContentLoaded), and Runtime.enable
+    // (replaying main-world Runtime.executionContextCreated) run on the same CDP session.
     const seqLog = [];
+    const cdpStartIdx = harness.cdpCalls.length;
     const onSeq = (raw) => {
       const m = JSON.parse(String(raw));
       if (m.id === 101) seqLog.push("res:Page.getFrameTree");
-      else if (m.id === 102) seqLog.push("res:Page.setLifecycleEventsEnabled");
+      else if (m.id === 102) seqLog.push("res:Log.enable");
+      else if (m.id === 103) seqLog.push("res:Page.setLifecycleEventsEnabled");
+      else if (m.id === 104) seqLog.push("res:Runtime.enable");
       else if (m.method === "Page.lifecycleEvent" && m.params?.name === "DOMContentLoaded") seqLog.push("ev:DOMContentLoaded");
+      else if (m.method === "Runtime.executionContextCreated" && m.params?.context?.auxData?.isDefault) {
+        seqLog.push("ev:executionContextCreated");
+      }
     };
     ws2.on("message", onSeq);
     ws2.send(JSON.stringify({ id: 101, sessionId: popupAttachEv.params.sessionId, method: "Page.getFrameTree", params: {} }));
-    ws2.send(JSON.stringify({ id: 102, sessionId: popupAttachEv.params.sessionId, method: "Page.setLifecycleEventsEnabled", params: { enabled: true } }));
+    ws2.send(JSON.stringify({ id: 102, sessionId: popupAttachEv.params.sessionId, method: "Log.enable", params: {} }));
+    ws2.send(JSON.stringify({ id: 103, sessionId: popupAttachEv.params.sessionId, method: "Page.setLifecycleEventsEnabled", params: { enabled: true } }));
+    ws2.send(JSON.stringify({ id: 104, sessionId: popupAttachEv.params.sessionId, method: "Runtime.enable", params: {} }));
     await new Promise((r) => setTimeout(r, 80));
     ws2.off("message", onSeq);
-    assert.deepEqual(
-      seqLog,
-      ["res:Page.getFrameTree", "ev:DOMContentLoaded", "res:Page.setLifecycleEventsEnabled"],
-      "Page.getFrameTree must reply before Page.setLifecycleEventsEnabled replays DOMContentLoaded"
+    assert.equal(seqLog[0], "res:Page.getFrameTree", `Page.getFrameTree must reply strictly first, got: ${JSON.stringify(seqLog)}`);
+    assert.ok(seqLog.includes("ev:DOMContentLoaded"), "must receive replayed DOMContentLoaded");
+    assert.ok(seqLog.includes("ev:executionContextCreated"), "must receive replayed main-world executionContextCreated");
+    assert.ok(
+      seqLog.indexOf("res:Page.getFrameTree") < seqLog.indexOf("ev:executionContextCreated"),
+      `Page.getFrameTree must reply before Runtime.executionContextCreated, got: ${JSON.stringify(seqLog)}`
     );
+    assert.ok(
+      seqLog.indexOf("res:Page.getFrameTree") < seqLog.indexOf("ev:DOMContentLoaded"),
+      `Page.getFrameTree must reply before Page.lifecycleEvent(DOMContentLoaded), got: ${JSON.stringify(seqLog)}`
+    );
+    assert.ok(
+      seqLog.includes("res:Log.enable") && seqLog.includes("res:Page.setLifecycleEventsEnabled") && seqLog.includes("res:Runtime.enable"),
+      `all concurrent init commands must resolve after Page.getFrameTree, got: ${JSON.stringify(seqLog)}`
+    );
+    const burstMethods = harness.cdpCalls.slice(cdpStartIdx).map((c) => c.method);
+    assert.equal(burstMethods[0], "Page.getFrameTree", `Page.getFrameTree must dispatch first, got: ${JSON.stringify(burstMethods)}`);
 
     const popupEval = await wsRpc(ws2, {
       id: 12,

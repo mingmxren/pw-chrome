@@ -418,7 +418,7 @@ export function stripUrlQuery(rawUrl, keepQuery = false) {
   try {
     const u = new URL(rawUrl);
     if (u.origin && u.origin !== "null") return `${u.origin}${u.pathname}`;
-    if (u.protocol && u.host) return `${u.protocol}//${u.host}${u.pathname}`;
+    if (u.protocol && (u.host || u.protocol === "file:")) return `${u.protocol}//${u.host}${u.pathname}`;
     return `${u.protocol}${u.pathname}`;
   } catch {
     return String(rawUrl).split("?")[0].split("#")[0];

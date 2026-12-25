@@ -1411,7 +1411,7 @@ class BridgeSingleTabProxy {
     this.childSessionToTab = new Map();
     // tabId -> Promise<{ sessionId, targetInfo }> (deduplicates concurrent attaches)
     this._attachingTabs = new Map();
-    // cdpSessionId -> Promise<void> (ensures Page.setLifecycleEventsEnabled runs after Page.getFrameTree replies)
+    // cdpSessionId -> Promise<void> (holds post-Page.getFrameTree init commands until Page.getFrameTree replies)
     this._pendingFrameTreeBySession = new Map();
 
     this.autoAttached = false;
@@ -1714,20 +1714,24 @@ class BridgeSingleTabProxy {
   }
 
   async _forwardSessionCdpCommand(tabId, cdpSessionId, sessionId, method, params, replyOk) {
-    // Playwright sends Page.getFrameTree and Page.setLifecycleEventsEnabled concurrently during
-    // CRPage initialization and only registers its Page.lifecycleEvent listener inside
-    // Page.getFrameTree.then(...). Ensure Page.getFrameTree replies first so Chrome's replayed
-    // DOMContentLoaded/load events for already-loaded tabs are never dropped.
-    if (method === "Page.setLifecycleEventsEnabled") {
+    // Playwright's CRPage._initialize sends Page.getFrameTree concurrently with Log.enable,
+    // Page.setLifecycleEventsEnabled, Runtime.enable, Target.setAutoAttach, etc., but only
+    // registers renderer listeners (Runtime.executionContextCreated, Page.lifecycleEvent,
+    // Log.entryAdded, ...) inside Page.getFrameTree.then(...). Hold every subsequent command
+    // on the same CDP session until Page.getFrameTree has replied so Chrome's replayed main-world
+    // execution contexts and DOMContentLoaded/load events are never dropped.
+    if (method !== "Page.getFrameTree") {
       const pendingFt = this._pendingFrameTreeBySession.get(sessionId);
       if (pendingFt) {
         await pendingFt.catch(() => {});
         await new Promise((r) => setImmediate(r));
+        if (this.disposed) return;
       }
     }
     let resolveFt = null;
+    let ftDone = null;
     if (method === "Page.getFrameTree") {
-      const ftDone = new Promise((r) => {
+      ftDone = new Promise((r) => {
         resolveFt = r;
       });
       this._pendingFrameTreeBySession.set(sessionId, ftDone);
@@ -1743,7 +1747,9 @@ class BridgeSingleTabProxy {
     } finally {
       if (resolveFt) {
         resolveFt();
-        this._pendingFrameTreeBySession.delete(sessionId);
+        if (this._pendingFrameTreeBySession.get(sessionId) === ftDone) {
+          this._pendingFrameTreeBySession.delete(sessionId);
+        }
       }
     }
   }
