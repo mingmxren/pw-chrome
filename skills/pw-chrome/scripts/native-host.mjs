@@ -1,0 +1,1677 @@
+#!/usr/bin/env node
+/**
+ * native-host.mjs - Chrome Native Messaging Host & Per-Profile Single-Tab CDP Relay for pw-chrome.
+ *
+ * Spawned directly by Chrome via Native Messaging (stdin/stdout length-prefixed JSON pipe).
+ * IMPORTANT: stdout is strictly reserved for the Native Messaging binary framing protocol.
+ * Never write logs to process.stdout in daemon mode.
+ *
+ * Exposes two local interfaces per connected Chrome profile:
+ *   1. Private 0600 Unix domain socket (control plane): /status, /tabs, /focus, /close, /new,
+ *      /proxy-url, /session-close, /bind.
+ *   2. Loopback token-authenticated single-tab CDP WebSocket proxy (127.0.0.1:<port>) that
+ *      translates standard CDP for `@playwright/cli --cdp=...` into per-tab extension
+ *      `chrome.debugger` commands without waking other tabs or prompting Chrome dialogs.
+ */
+
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  filterPages,
+  resolveSingleTarget,
+  stripUrlQuery,
+  unixRequest,
+  wsAcceptUpgrade,
+} from "./cdp-broker.mjs";
+
+export const BRIDGE_HOST_NAME = "io.mingmxren.pw_chrome";
+export const BRIDGE_EXT_ID = "fenjhgogkgnknjekldebkpnfigceebkf";
+const NATIVE_LAUNCHER_MARKER = "# pw-chrome-native-host-v1";
+const HOST_CHUNK_THRESHOLD = 850_000; // Chrome host->extension limit is 1 MiB
+const HOST_CHUNK_SIZE = 700_000;
+
+const SCRIPT_PATH = fs.realpathSync(fileURLToPath(import.meta.url));
+const EXTENSION_SRC_DIR = path.resolve(path.dirname(SCRIPT_PATH), "..", "extension");
+
+// ---------------------------------------------------------------------------
+// Chrome Native Messaging Binary Framing (4-byte LE uint32 + UTF-8 JSON)
+// ---------------------------------------------------------------------------
+
+export function encodeNativeMessage(obj) {
+  const payload = Buffer.from(JSON.stringify(obj), "utf8");
+  const frame = Buffer.allocUnsafe(4 + payload.length);
+  frame.writeUInt32LE(payload.length, 0);
+  payload.copy(frame, 4);
+  return frame;
+}
+
+export class NativeMessageDecoder extends EventEmitter {
+  constructor() {
+    super();
+    this._chunks = [];
+    this._buffered = 0;
+  }
+
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    this._buffered += chunk.length;
+    this._drain();
+  }
+
+  _consume() {
+    if (this._chunks.length === 1) return this._chunks[0];
+    const merged = Buffer.concat(this._chunks, this._buffered);
+    this._chunks = [merged];
+    return merged;
+  }
+
+  _drain() {
+    while (this._buffered >= 4) {
+      const buf = this._consume();
+      const len = buf.readUInt32LE(0);
+      if (len > 64 * 1024 * 1024) {
+        this.emit("error", new Error(`Native Messaging frame too large: ${len} bytes`));
+        this._chunks = [];
+        this._buffered = 0;
+        return;
+      }
+      if (buf.length < 4 + len) return;
+      const bodyBuf = buf.subarray(4, 4 + len);
+      const rest = buf.subarray(4 + len);
+      this._chunks = rest.length > 0 ? [rest] : [];
+      this._buffered = rest.length;
+      try {
+        const msg = JSON.parse(bodyBuf.toString("utf8"));
+        this.emit("message", msg);
+      } catch (err) {
+        this.emit("error", new Error(`invalid JSON in Native Messaging frame: ${err.message}`));
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Path, Browser & Profile Discovery Helpers
+// ---------------------------------------------------------------------------
+
+function expandTilde(p) {
+  if (!p) return "";
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function sanitizeKey(raw) {
+  const clean = String(raw || "default")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return clean || "default";
+}
+
+function writeFileAtomic(filePath, content, mode = 0o600) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  fs.writeFileSync(tmp, content, { mode });
+  try {
+    fs.chmodSync(tmp, mode);
+  } catch {}
+  fs.renameSync(tmp, filePath);
+}
+
+export function defaultDataDir(env = process.env) {
+  if (env.PW_CHROME_DATA_DIR) return expandTilde(env.PW_CHROME_DATA_DIR);
+  if (process.platform === "win32") {
+    const localApp = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(localApp, "pw-chrome");
+  }
+  const base = env.XDG_DATA_HOME ? expandTilde(env.XDG_DATA_HOME) : path.join(os.homedir(), ".local", "share");
+  return path.join(base, "pw-chrome");
+}
+
+export function defaultStateDir(env = process.env) {
+  if (env.PW_CHROME_STATE_DIR) return expandTilde(env.PW_CHROME_STATE_DIR);
+  const base = env.XDG_STATE_HOME ? expandTilde(env.XDG_STATE_HOME) : path.join(os.homedir(), ".local", "state");
+  return path.join(base, "pw-chrome");
+}
+
+export function nativeMessagingManifestPath(browser = "chrome", env = process.env) {
+  const home = env.HOME ? expandTilde(env.HOME) : os.homedir();
+  const b = String(browser || "chrome").toLowerCase();
+  if (process.platform === "darwin") {
+    const base = path.join(home, "Library", "Application Support");
+    const dirMap = {
+      chrome: path.join(base, "Google", "Chrome", "NativeMessagingHosts"),
+      "chrome-beta": path.join(base, "Google", "Chrome Beta", "NativeMessagingHosts"),
+      "chrome-dev": path.join(base, "Google", "Chrome Dev", "NativeMessagingHosts"),
+      "chrome-canary": path.join(base, "Google", "Chrome Canary", "NativeMessagingHosts"),
+      msedge: path.join(base, "Microsoft Edge", "NativeMessagingHosts"),
+      "msedge-beta": path.join(base, "Microsoft Edge Beta", "NativeMessagingHosts"),
+      "msedge-dev": path.join(base, "Microsoft Edge Dev", "NativeMessagingHosts"),
+      "msedge-canary": path.join(base, "Microsoft Edge Canary", "NativeMessagingHosts"),
+    };
+    const dir = dirMap[b] || dirMap.chrome;
+    return path.join(dir, `${BRIDGE_HOST_NAME}.json`);
+  }
+  if (process.platform === "win32") {
+    return path.join(defaultDataDir(env), `${BRIDGE_HOST_NAME}.json`);
+  }
+  const cfgHome = env.CHROME_CONFIG_HOME || env.XDG_CONFIG_HOME || path.join(home, ".config");
+  const dirMap = {
+    chrome: path.join(cfgHome, "google-chrome", "NativeMessagingHosts"),
+    "chrome-beta": path.join(cfgHome, "google-chrome-beta", "NativeMessagingHosts"),
+    "chrome-dev": path.join(cfgHome, "google-chrome-unstable", "NativeMessagingHosts"),
+    "chrome-canary": path.join(cfgHome, "google-chrome-canary", "NativeMessagingHosts"),
+    msedge: path.join(cfgHome, "microsoft-edge", "NativeMessagingHosts"),
+    "msedge-beta": path.join(cfgHome, "microsoft-edge-beta", "NativeMessagingHosts"),
+    "msedge-dev": path.join(cfgHome, "microsoft-edge-dev", "NativeMessagingHosts"),
+    "msedge-canary": path.join(cfgHome, "microsoft-edge-canary", "NativeMessagingHosts"),
+  };
+  const dir = dirMap[b] || dirMap.chrome;
+  return path.join(dir, `${BRIDGE_HOST_NAME}.json`);
+}
+
+function windowsRegistryKeyForBrowser(browser = "chrome") {
+  const b = String(browser || "chrome").toLowerCase();
+  if (b.startsWith("msedge")) {
+    return `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${BRIDGE_HOST_NAME}`;
+  }
+  return `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${BRIDGE_HOST_NAME}`;
+}
+
+export function bridgePaths(stateDir, key) {
+  const dir = path.join(stateDir, "bridges");
+  const safe = sanitizeKey(key);
+  let socketPath = path.join(dir, `${safe}.sock`);
+  if (process.platform !== "win32" && Buffer.byteLength(socketPath, "utf8") >= 96) {
+    const uid = typeof process.getuid === "function" ? process.getuid() : "u";
+    const hash = crypto
+      .createHash("sha256")
+      .update(`bridge\0${stateDir}\0${safe}`)
+      .digest("hex")
+      .slice(0, 16);
+    const shortDir = path.join(os.tmpdir(), `pwcb-${uid}`);
+    fs.mkdirSync(shortDir, { recursive: true, mode: 0o700 });
+    socketPath = path.join(shortDir, `${hash}.sock`);
+  }
+  return {
+    dir,
+    socketPath,
+    metaPath: path.join(dir, `${safe}.json`),
+    logPath: path.join(dir, "native-host.log"),
+  };
+}
+
+function pidAlive(pid) {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isBridgeExtInstalledInProfile(profilePath, extIds = [BRIDGE_EXT_ID]) {
+  const ids = Array.isArray(extIds) ? extIds : [BRIDGE_EXT_ID];
+  for (const id of ids) {
+    if (fs.existsSync(path.join(profilePath, "Extensions", id))) return true;
+  }
+  for (const prefName of ["Preferences", "Secure Preferences"]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(profilePath, prefName), "utf8"));
+      const settings = parsed?.extensions?.settings;
+      if (!settings || typeof settings !== "object") continue;
+      for (const id of ids) {
+        const rec = settings[id];
+        if (rec && typeof rec === "object" && Object.keys(rec).length > 0 && rec.state !== 0) {
+          return true;
+        }
+      }
+    } catch {}
+  }
+  return false;
+}
+
+export function readChromeProfileInfos(userDataDir, extIds = [BRIDGE_EXT_ID]) {
+  if (!userDataDir || !fs.existsSync(userDataDir)) return [];
+  let infoCache = {};
+  try {
+    const localState = JSON.parse(fs.readFileSync(path.join(userDataDir, "Local State"), "utf8"));
+    infoCache = localState?.profile?.info_cache || {};
+  } catch {}
+  let entries = [];
+  try {
+    entries = fs.readdirSync(userDataDir);
+  } catch {
+    return [];
+  }
+  const dirs = entries.filter((e) => e === "Default" || /^Profile \d+$/.test(e));
+  dirs.sort((a, b) => {
+    if (a === "Default") return -1;
+    if (b === "Default") return 1;
+    return Number.parseInt(a.slice(8), 10) - Number.parseInt(b.slice(8), 10);
+  });
+  return dirs.map((dir) => {
+    const info = infoCache[dir] || {};
+    const name = String(info.name || info.gaia_name || dir).trim() || dir;
+    return {
+      dir,
+      name,
+      bridgeInstalled: isBridgeExtInstalledInProfile(path.join(userDataDir, dir), extIds),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Bridge Server (In-Memory Core + Single-Tab Filtered CDP Proxy)
+// ---------------------------------------------------------------------------
+
+function normalizeExtensionTab(raw, index, keepQuery = false) {
+  const tabId = Number(raw.tabId);
+  const rawUrl = String(raw.url || "");
+  return {
+    index,
+    tabId,
+    targetId: String(tabId),
+    shortId: String(tabId),
+    windowId: raw.windowId ?? null,
+    active: Boolean(raw.active),
+    discarded: Boolean(raw.discarded),
+    groupId: raw.groupId ?? null,
+    groupTitle: String(raw.groupTitle || ""),
+    groupColor: String(raw.groupColor || ""),
+    contextId: String(raw.groupTitle || raw.windowId || "default"),
+    shortContext: raw.groupTitle
+      ? String(raw.groupTitle).slice(0, 12)
+      : raw.windowId != null
+        ? `w${raw.windowId}`
+        : "-",
+    title: String(raw.title || "").trim(),
+    url: stripUrlQuery(rawUrl, keepQuery),
+    rawUrl,
+    attached: Boolean(raw.attached),
+    ownedBySession: String(raw.ownedBySession || ""),
+  };
+}
+
+export function formatBridgeTabTable(tabs) {
+  const header = ["IDX", "TAB", "GROUP", "STATE", "TITLE", "URL"];
+  const rows = [
+    header,
+    ...tabs.map((t) => {
+      const flags = [];
+      if (t.active) flags.push("active");
+      if (t.attached) flags.push("dbg");
+      if (t.discarded) flags.push("sleep");
+      return [
+        String(t.index),
+        String(t.tabId),
+        t.groupTitle ? String(t.groupTitle).slice(0, 16) : "-",
+        flags.join(",") || "-",
+        String(t.title || "").replace(/[\r\n\t]+/g, " ").slice(0, 44) || "(untitled)",
+        String(t.url || "").replace(/[\r\n\t]+/g, " "),
+      ];
+    }),
+  ];
+  const widths = header.map((_, col) =>
+    rows.reduce((max, row) => Math.max(max, row[col].length), 0)
+  );
+  return rows
+    .map((row) =>
+      row
+        .map((val, i) => (i < row.length - 1 ? val.padEnd(widths[i], " ") : val))
+        .join("  ")
+    )
+    .join("\n");
+}
+
+export class BridgeServer extends EventEmitter {
+  /**
+   * @param {object} opts
+   * @param {(msg: object) => void} opts.sendExtensionMessage
+   * @param {string} [opts.stateDir]
+   * @param {string} [opts.browser]
+   * @param {string} [opts.userDataDir]
+   * @param {string[]} [opts.extraExtensionIds]
+   * @param {(line: string) => void} [opts.log]
+   */
+  constructor({
+    sendExtensionMessage,
+    stateDir = defaultStateDir(),
+    browser = "chrome",
+    userDataDir = "",
+    extraExtensionIds = [],
+    log = () => {},
+  }) {
+    super();
+    this._sendRaw = sendExtensionMessage;
+    this.stateDir = stateDir;
+    this.browser = browser;
+    this.userDataDir = userDataDir;
+    this.extIds = [BRIDGE_EXT_ID, ...extraExtensionIds.filter(Boolean)];
+    this.log = log;
+
+    this.startedAt = Date.now();
+    this.proxyToken = crypto.randomBytes(24).toString("hex");
+    this.instanceId = "";
+    this.extVersion = "";
+    this.binding = null; // { profileDir, profileName }
+    this.paused = false;
+
+    this._nextReqId = 1;
+    this._pending = new Map();
+    this._proxyServer = null;
+    this._proxyPort = 0;
+    this._controlServer = null;
+    this._paths = null;
+    this._closed = false;
+
+    // Track proxy clients and per-tab attach refcounts
+    this._proxyClients = new Set();
+    // tabId -> Set<BridgeSingleTabProxy>
+    this._proxiesByTab = new Map();
+    // tabId -> { targetInfo }
+    this._attachedTabs = new Map();
+    this._autoBindTimers = [];
+  }
+
+  get proxyPort() {
+    return this._proxyPort;
+  }
+
+  get socketPath() {
+    return this._paths?.socketPath || "";
+  }
+
+  get metaPath() {
+    return this._paths?.metaPath || "";
+  }
+
+  _sendToExtension(msg) {
+    if (this._closed) return;
+    const serialized = JSON.stringify(msg);
+    if (Buffer.byteLength(serialized, "utf8") <= HOST_CHUNK_THRESHOLD) {
+      this._sendRaw(msg);
+      return;
+    }
+    const chunkId = crypto.randomBytes(8).toString("hex");
+    const total = Math.ceil(serialized.length / HOST_CHUNK_SIZE);
+    for (let index = 0; index < total; index++) {
+      this._sendRaw({
+        type: "chunk",
+        chunkId,
+        index,
+        total,
+        data: serialized.slice(index * HOST_CHUNK_SIZE, (index + 1) * HOST_CHUNK_SIZE),
+      });
+    }
+  }
+
+  requestExtension(method, params = {}, timeoutMs = 30000) {
+    if (this._closed) return Promise.reject(new Error("bridge server is closed"));
+    const id = this._nextReqId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pending.delete(id);
+        reject(new Error(`pw-chrome bridge timeout calling ${method}`));
+      }, timeoutMs);
+      this._pending.set(id, { resolve, reject, timer });
+      try {
+        this._sendToExtension({ type: "req", id, method, params });
+      } catch (err) {
+        clearTimeout(timer);
+        this._pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  async handleExtensionMessage(msg) {
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "hello") {
+      this.instanceId = String(msg.instanceId || crypto.randomUUID());
+      this.extVersion = String(msg.extVersion || "");
+      this.paused = Boolean(msg.paused);
+      const initialBinding =
+        msg.binding && msg.binding.profileDir
+          ? {
+              profileDir: String(msg.binding.profileDir),
+              profileName: String(msg.binding.profileName || msg.binding.profileDir),
+            }
+          : null;
+      this.binding = this._resolveBinding(initialBinding);
+      const availableProfiles = readChromeProfileInfos(this.userDataDir, this.extIds).map(
+        ({ dir, name, bridgeInstalled }) => ({ dir, name, bridgeInstalled })
+      );
+      this._sendToExtension({
+        type: "host.hello",
+        binding: this.binding,
+        availableProfiles,
+      });
+      await this._ensureServersStarted();
+      this._writeMeta();
+      if (!this.binding) this._scheduleAutoBindRetry();
+      this.emit("ready", this.statusSummary());
+      return;
+    }
+
+    if (msg.type === "binding.updated") {
+      if (msg.binding && msg.binding.profileDir) {
+        this.binding = {
+          profileDir: String(msg.binding.profileDir),
+          profileName: String(msg.binding.profileName || msg.binding.profileDir),
+        };
+        this._writeMeta();
+      }
+      return;
+    }
+
+    if (msg.type === "res") {
+      const pending = this._pending.get(msg.id);
+      if (!pending) return;
+      this._pending.delete(msg.id);
+      clearTimeout(pending.timer);
+      if (msg.ok) {
+        pending.resolve(msg.result ?? {});
+      } else {
+        const err = new Error(msg.error?.message || "extension bridge error");
+        if (msg.error?.code !== undefined) err.code = msg.error.code;
+        err.cdpError = msg.error || { message: err.message };
+        pending.reject(err);
+      }
+      return;
+    }
+
+    if (msg.type === "cdp.event") {
+      const tabId = Number(msg.tabId);
+      const proxies = this._proxiesByTab.get(tabId);
+      if (proxies) {
+        for (const p of proxies) {
+          p.handleExtensionCdpEvent(tabId, msg.cdpSessionId || "", msg.method, msg.params);
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "cdp.detached") {
+      const tabId = Number(msg.tabId);
+      this._attachedTabs.delete(tabId);
+      const proxies = this._proxiesByTab.get(tabId);
+      if (proxies) {
+        for (const p of [...proxies]) {
+          p.handleExtensionDetached(tabId, msg.reason || "canceled_by_user");
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "tab.removed") {
+      const tabId = Number(msg.tabId);
+      this._attachedTabs.delete(tabId);
+      const proxies = this._proxiesByTab.get(tabId);
+      if (proxies) {
+        for (const p of [...proxies]) {
+          p.handleExtensionDetached(tabId, "target_closed");
+        }
+      }
+    }
+  }
+
+  _resolveBinding(existing) {
+    const profiles = readChromeProfileInfos(this.userDataDir, this.extIds);
+    if (existing?.profileDir) {
+      const match = profiles.find((p) => p.dir.toLowerCase() === existing.profileDir.toLowerCase());
+      return {
+        profileDir: match ? match.dir : existing.profileDir,
+        profileName: match ? match.name : existing.profileName || existing.profileDir,
+      };
+    }
+    if (profiles.length === 0) return null;
+
+    // Collect profileDirs already bound by OTHER live native-host processes.
+    const claimedDirs = new Set();
+    const bridgeDir = path.join(this.stateDir, "bridges");
+    try {
+      for (const file of fs.readdirSync(bridgeDir)) {
+        if (!file.endsWith(".json")) continue;
+        try {
+          const meta = JSON.parse(fs.readFileSync(path.join(bridgeDir, file), "utf8"));
+          if (!meta || meta.instanceId === this.instanceId) continue;
+          if (!pidAlive(Number(meta.pid))) continue;
+          if (meta.profileDir) claimedDirs.add(String(meta.profileDir).toLowerCase());
+        } catch {}
+      }
+    } catch {}
+
+    const installed = profiles.filter((p) => p.bridgeInstalled);
+    const unclaimedInstalled = installed.filter((p) => !claimedDirs.has(p.dir.toLowerCase()));
+    if (unclaimedInstalled.length === 1) {
+      return { profileDir: unclaimedInstalled[0].dir, profileName: unclaimedInstalled[0].name };
+    }
+    if (profiles.length === 1 && !claimedDirs.has(profiles[0].dir.toLowerCase())) {
+      return { profileDir: profiles[0].dir, profileName: profiles[0].name };
+    }
+    return null;
+  }
+
+  _scheduleAutoBindRetry() {
+    // Chrome flushes newly loaded unpacked extension entries to Preferences asynchronously.
+    // Retry auto-binding briefly so first-time installs bind without manual intervention.
+    for (const delayMs of [1500, 4000, 9000]) {
+      const t = setTimeout(() => {
+        if (this._closed || this.binding) return;
+        const resolved = this._resolveBinding(null);
+        if (!resolved) return;
+        this.binding = resolved;
+        this._writeMeta();
+        this._sendToExtension({
+          type: "host.hello",
+          binding: this.binding,
+          availableProfiles: readChromeProfileInfos(this.userDataDir, this.extIds).map(
+            ({ dir, name, bridgeInstalled }) => ({ dir, name, bridgeInstalled })
+          ),
+        });
+        this.log(`auto-bound profile=${resolved.profileDir} (${resolved.profileName})`);
+      }, delayMs);
+      t.unref?.();
+      this._autoBindTimers.push(t);
+    }
+  }
+
+  statusSummary() {
+    return {
+      ok: true,
+      pid: process.pid,
+      instanceId: this.instanceId,
+      extVersion: this.extVersion,
+      browser: this.browser,
+      userDataDir: this.userDataDir,
+      profileDir: this.binding?.profileDir || "",
+      profileName: this.binding?.profileName || "",
+      socketPath: this.socketPath,
+      proxyPort: this._proxyPort,
+      activeProxies: this._proxyClients.size,
+      attachedTabs: this._attachedTabs.size,
+      paused: this.paused,
+      startedAt: new Date(this.startedAt).toISOString(),
+      uptimeMs: Date.now() - this.startedAt,
+    };
+  }
+
+  _writeMeta() {
+    if (!this._paths) return;
+    writeFileAtomic(this._paths.metaPath, JSON.stringify(this.statusSummary(), null, 2) + "\n", 0o600);
+  }
+
+  async _ensureServersStarted() {
+    if (this._proxyServer && this._controlServer) return;
+
+    this._proxyServer = http.createServer((req, res) => this._handleProxyHttp(req, res));
+    this._proxyServer.on("upgrade", (req, socket, head) => this._handleProxyUpgrade(req, socket, head));
+    await new Promise((resolve, reject) => {
+      this._proxyServer.once("error", reject);
+      this._proxyServer.listen(0, "127.0.0.1", () => {
+        this._proxyPort = this._proxyServer.address().port;
+        resolve();
+      });
+    });
+
+    const key = `${this.browser}-${this.instanceId.slice(0, 12)}`;
+    this._paths = bridgePaths(this.stateDir, key);
+    fs.mkdirSync(this._paths.dir, { recursive: true, mode: 0o700 });
+    try {
+      fs.unlinkSync(this._paths.socketPath);
+    } catch {}
+
+    this._controlServer = http.createServer((req, res) => void this._handleControlHttp(req, res));
+    await new Promise((resolve, reject) => {
+      this._controlServer.once("error", reject);
+      this._controlServer.listen(this._paths.socketPath, () => {
+        try {
+          fs.chmodSync(this._paths.socketPath, 0o600);
+        } catch {}
+        resolve();
+      });
+    });
+  }
+
+  _verifyToken(candidate) {
+    const a = Buffer.from(String(candidate || ""), "utf8");
+    const b = Buffer.from(this.proxyToken, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  proxyWsUrlForTab(tabId, opts = {}) {
+    const qs = new URLSearchParams();
+    if (opts.session) qs.set("session", String(opts.session));
+    if (opts.closeOnDisconnect) qs.set("closeOnDisconnect", "1");
+    if (opts.background) qs.set("background", "1");
+    if (opts.color) qs.set("color", String(opts.color));
+    if (opts.tabGroup === false) qs.set("tabGroup", "0");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return `ws://127.0.0.1:${this._proxyPort}/cdp/${this.proxyToken}/${encodeURIComponent(String(tabId))}${suffix}`;
+  }
+
+  async ensureTabAttached(tabId, proxy) {
+    const id = Number(tabId);
+    let set = this._proxiesByTab.get(id);
+    if (!set) {
+      set = new Set();
+      this._proxiesByTab.set(id, set);
+    }
+    set.add(proxy);
+
+    const existing = this._attachedTabs.get(id);
+    if (existing) return existing;
+
+    const res = await this.requestExtension("cdp.attach", { tabId: id });
+    const entry = {
+      tabId: id,
+      targetInfo: res.targetInfo || {
+        targetId: `tab-${id}`,
+        type: "page",
+        title: "",
+        url: "",
+        attached: true,
+        browserContextId: "default",
+      },
+    };
+    this._attachedTabs.set(id, entry);
+    return entry;
+  }
+
+  async releaseTabAttach(tabId, proxy) {
+    const id = Number(tabId);
+    const set = this._proxiesByTab.get(id);
+    if (set) {
+      set.delete(proxy);
+      if (set.size > 0) return;
+      this._proxiesByTab.delete(id);
+    }
+    if (this._attachedTabs.has(id)) {
+      this._attachedTabs.delete(id);
+      await this.requestExtension("cdp.detach", { tabId: id }).catch(() => {});
+    }
+  }
+
+  async listNormalizedTabs({ keepQuery = false } = {}) {
+    const res = await this.requestExtension("tabs.list", {});
+    const rawTabs = Array.isArray(res?.tabs) ? res.tabs : [];
+    return rawTabs.map((t, index) => normalizeExtensionTab(t, index, keepQuery));
+  }
+
+  _handleProxyHttp(req, res) {
+    const parsed = new URL(req.url || "/", "http://127.0.0.1");
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (
+      parts.length === 5 &&
+      parts[0] === "cdp" &&
+      this._verifyToken(parts[1]) &&
+      parts[3] === "json" &&
+      parts[4] === "version"
+    ) {
+      const tabId = decodeURIComponent(parts[2]);
+      const qs = parsed.search || "";
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      res.end(
+        JSON.stringify({
+          Browser: "Chrome/pw-chrome-bridge",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${this._proxyPort}/cdp/${this.proxyToken}/${encodeURIComponent(tabId)}${qs}`,
+        })
+      );
+      return;
+    }
+    res.writeHead(404, { Connection: "close" });
+    res.end("not found");
+  }
+
+  _handleProxyUpgrade(req, socket, head) {
+    const parsed = new URL(req.url || "/", "http://127.0.0.1");
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length !== 3 || parts[0] !== "cdp" || !this._verifyToken(parts[1])) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const tabId = Number.parseInt(decodeURIComponent(parts[2]), 10);
+    if (!Number.isFinite(tabId)) {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const ws = wsAcceptUpgrade(req, socket, head);
+    if (!ws) return;
+    const proxy = new BridgeSingleTabProxy(this, ws, tabId, {
+      sessionName: parsed.searchParams.get("session") || "",
+      closeOnDisconnect: parsed.searchParams.get("closeOnDisconnect") === "1",
+      background: parsed.searchParams.get("background") === "1",
+      color: parsed.searchParams.get("color") || "",
+      tabGroup: parsed.searchParams.get("tabGroup") !== "0",
+    });
+    this._proxyClients.add(proxy);
+    ws.on("close", () => {
+      this._proxyClients.delete(proxy);
+      void proxy.dispose();
+    });
+  }
+
+  async _handleControlHttp(req, res) {
+    const reply = (status, body) => {
+      res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
+      res.end(JSON.stringify(body));
+    };
+
+    try {
+      const parsed = new URL(req.url || "/", "http://localhost");
+      let jsonBody = {};
+      if (req.method === "POST") {
+        const raw = await new Promise((resolve, reject) => {
+          let buf = "";
+          req.setEncoding("utf8");
+          req.on("data", (d) => {
+            buf += d;
+          });
+          req.on("end", () => resolve(buf));
+          req.on("error", reject);
+        });
+        if (raw.trim()) jsonBody = JSON.parse(raw);
+      }
+
+      if (req.method === "GET" && parsed.pathname === "/status") {
+        reply(200, this.statusSummary());
+        return;
+      }
+
+      if (req.method === "GET" && parsed.pathname === "/tabs") {
+        const keepQuery = parsed.searchParams.get("keepQuery") === "1";
+        const allTabs = await this.listNormalizedTabs({ keepQuery });
+        let filtered = filterPages(allTabs, {
+          match: parsed.searchParams.get("match") || "",
+          url: parsed.searchParams.get("url") || "",
+          title: parsed.searchParams.get("title") || "",
+          context: parsed.searchParams.get("context") || "",
+        });
+        const groupFilter = (parsed.searchParams.get("group") || "").toLowerCase();
+        if (groupFilter) {
+          filtered = filtered.filter((t) => t.groupTitle.toLowerCase().includes(groupFilter));
+        }
+        const limitRaw = parsed.searchParams.get("limit");
+        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 0;
+        const limited = Number.isFinite(limit) && limit > 0 ? filtered.slice(0, limit) : filtered;
+        const cleanTabs = limited.map(({ rawUrl: _r, ...meta }) => meta);
+        reply(200, {
+          ok: true,
+          profileDir: this.binding?.profileDir || "",
+          profileName: this.binding?.profileName || "",
+          total: allTabs.length,
+          matched: filtered.length,
+          count: cleanTabs.length,
+          tabs: cleanTabs,
+        });
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/focus") {
+        const allTabs = await this.listNormalizedTabs({ keepQuery: false });
+        const target = resolveBridgeTarget(allTabs, jsonBody);
+        await this.requestExtension("tabs.focus", { tabId: target.tabId });
+        const { rawUrl: _r, ...clean } = target;
+        reply(200, { ok: true, target: clean });
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/close") {
+        const selectors = Array.isArray(jsonBody.tabs) ? jsonBody.tabs : [];
+        if (selectors.length === 0) {
+          reply(400, { ok: false, error: "close requires at least one tab ID or index" });
+          return;
+        }
+        const allTabs = await this.listNormalizedTabs({ keepQuery: false });
+        const targets = [];
+        const seen = new Set();
+        for (const sel of selectors) {
+          const t = resolveBridgeTarget(allTabs, { tab: sel });
+          if (!seen.has(t.tabId)) {
+            seen.add(t.tabId);
+            targets.push(t);
+          }
+        }
+        const closeRes = await this.requestExtension("tabs.close", {
+          tabIds: targets.map((t) => t.tabId),
+        });
+        const statusById = new Map((closeRes?.closed || []).map((c) => [c.tabId, c.success !== false]));
+        const closed = targets.map(({ rawUrl: _r, ...clean }) => ({
+          ...clean,
+          success: statusById.get(clean.tabId) !== false,
+        }));
+        reply(200, { ok: true, count: closed.length, closed });
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/new") {
+        const created = await this.requestExtension("tabs.create", {
+          url: jsonBody.url || "about:blank",
+          active: Boolean(jsonBody.active),
+          session: jsonBody.session || "",
+          color: jsonBody.color || "",
+          tabGroup: jsonBody.tabGroup !== false,
+        });
+        reply(200, {
+          ok: true,
+          tabId: created.tabId,
+          targetId: String(created.tabId),
+          shortId: String(created.tabId),
+          url: stripUrlQuery(created.url || jsonBody.url || "about:blank", false),
+          groupId: created.groupId ?? null,
+          wsUrl: this.proxyWsUrlForTab(created.tabId, {
+            session: jsonBody.session || "",
+            closeOnDisconnect: Boolean(jsonBody.closeOnDisconnect),
+            background: Boolean(jsonBody.background),
+            color: jsonBody.color || "",
+            tabGroup: jsonBody.tabGroup !== false,
+          }),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/proxy-url") {
+        if (jsonBody.create) {
+          const created = await this.requestExtension("tabs.create", {
+            url: jsonBody.url || "about:blank",
+            active: jsonBody.background === false,
+            session: jsonBody.session || "",
+            color: jsonBody.color || "",
+            tabGroup: jsonBody.tabGroup !== false,
+          });
+          const target = {
+            index: -1,
+            tabId: created.tabId,
+            targetId: String(created.tabId),
+            shortId: String(created.tabId),
+            title: created.title || "",
+            url: stripUrlQuery(created.url || jsonBody.url || "about:blank", false),
+            ownedBySession: created.ownedBySession || "",
+          };
+          reply(200, {
+            ok: true,
+            created: true,
+            target,
+            wsUrl: this.proxyWsUrlForTab(created.tabId, {
+              session: jsonBody.session || "",
+              closeOnDisconnect: Boolean(jsonBody.closeOnDisconnect),
+              background: jsonBody.background !== false,
+              color: jsonBody.color || "",
+              tabGroup: jsonBody.tabGroup !== false,
+            }),
+          });
+          return;
+        }
+        const allTabs = await this.listNormalizedTabs({ keepQuery: false });
+        const target = resolveBridgeTarget(allTabs, jsonBody);
+        const { rawUrl: _r, ...clean } = target;
+        reply(200, {
+          ok: true,
+          created: false,
+          target: clean,
+          wsUrl: this.proxyWsUrlForTab(target.tabId, {
+            session: "",
+            closeOnDisconnect: false,
+            background: jsonBody.background !== false,
+          }),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/session-close") {
+        const session = String(jsonBody.session || "");
+        if (!session) {
+          reply(400, { ok: false, error: "session name required" });
+          return;
+        }
+        if (jsonBody.closeTabs !== false) {
+          const out = await this.requestExtension("session.closeTabs", { session });
+          reply(200, { ok: true, closed: out.closed || [] });
+        } else {
+          await this.requestExtension("session.orphanGroup", { session });
+          reply(200, { ok: true, closed: [] });
+        }
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/bind") {
+        const profileDir = String(jsonBody.profileDir || "").trim();
+        const profileName = String(jsonBody.profileName || profileDir).trim();
+        if (!profileDir) {
+          reply(400, { ok: false, error: "profileDir required" });
+          return;
+        }
+        await this.requestExtension("binding.set", { profileDir, profileName });
+        this.binding = { profileDir, profileName };
+        this._writeMeta();
+        reply(200, { ok: true, binding: this.binding });
+        return;
+      }
+
+      reply(404, { ok: false, error: `unknown bridge endpoint: ${req.method} ${parsed.pathname}` });
+    } catch (err) {
+      reply(400, { ok: false, error: err?.message || String(err) });
+    }
+  }
+
+  async close() {
+    if (this._closed) return;
+    this._closed = true;
+    for (const t of this._autoBindTimers) clearTimeout(t);
+    this._autoBindTimers = [];
+    for (const entry of this._pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("bridge closed"));
+    }
+    this._pending.clear();
+
+    const clients = [...this._proxyClients];
+    this._proxyClients.clear();
+    await Promise.all(clients.map((c) => c.dispose().catch(() => {})));
+
+    const closeHttp = (srv) => {
+      if (!srv) return Promise.resolve();
+      return Promise.race([
+        new Promise((resolve) => {
+          try {
+            srv.close(() => resolve());
+            srv.closeIdleConnections?.();
+            srv.closeAllConnections?.();
+          } catch {
+            resolve();
+          }
+        }),
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 250);
+          t.unref?.();
+        }),
+      ]);
+    };
+
+    if (this._proxyServer) {
+      const srv = this._proxyServer;
+      this._proxyServer = null;
+      await closeHttp(srv);
+    }
+    if (this._controlServer) {
+      const srv = this._controlServer;
+      this._controlServer = null;
+      await closeHttp(srv);
+    }
+    if (this._paths) {
+      try {
+        fs.unlinkSync(this._paths.socketPath);
+      } catch {}
+      try {
+        fs.unlinkSync(this._paths.metaPath);
+      } catch {}
+    }
+    this.emit("closed");
+  }
+}
+
+/**
+ * Resolve a single tab from extension tabs. Supports:
+ *   - exact Chrome numeric tabId (e.g., 1425891023)
+ *   - 0-based list index (when small integer not matching a tabId)
+ *   - match / url / title substrings
+ */
+export function resolveBridgeTarget(tabs, { tab, match, url, title }) {
+  if (tab !== undefined && tab !== null && String(tab) !== "") {
+    const query = String(tab).trim();
+    if (/^\d+$/.test(query)) {
+      const num = Number.parseInt(query, 10);
+      const byTabId = tabs.find((t) => t.tabId === num);
+      if (byTabId) return byTabId;
+      const byIdx = tabs.find((t) => t.index === num);
+      if (byIdx) return byIdx;
+      throw new Error(`tab '${query}' not found (found ${tabs.length} tab(s) in profile)`);
+    }
+  }
+  return resolveSingleTarget(tabs, { tab, match, url, title });
+}
+
+class BridgeSingleTabProxy {
+  constructor(server, ws, initialTabId, { sessionName = "", closeOnDisconnect = false, background = true, color = "", tabGroup = true } = {}) {
+    this.server = server;
+    this.ws = ws;
+    this.sessionName = sessionName;
+    this.closeOnDisconnect = closeOnDisconnect;
+    this.background = background;
+    this.color = color;
+    this.tabGroup = tabGroup;
+
+    this.allowedTabIds = new Set([Number(initialTabId)]);
+    // rootSessionId -> tabId
+    this.rootSessionToTab = new Map();
+    // tabId -> { sessionId, targetInfo }
+    this.tabToRootSession = new Map();
+    // targetId -> tabId
+    this.targetIdToTab = new Map();
+    // childCdpSessionId -> tabId
+    this.childSessionToTab = new Map();
+
+    this.autoAttached = false;
+    this.disposed = false;
+
+    this.ws.on("message", (raw) => void this._onClientMessage(raw));
+  }
+
+  _send(obj) {
+    if (this.disposed || this.ws.closed) return;
+    this.ws.send(JSON.stringify(obj));
+  }
+
+  handleExtensionCdpEvent(tabId, cdpSessionId, method, params) {
+    if (this.disposed) return;
+    const root = this.tabToRootSession.get(tabId);
+    if (!root) return;
+
+    if (method === "Target.attachedToTarget" && params?.sessionId) {
+      this.childSessionToTab.set(params.sessionId, tabId);
+    } else if (method === "Target.detachedFromTarget" && params?.sessionId) {
+      this.childSessionToTab.delete(params.sessionId);
+    }
+
+    this._send({
+      sessionId: cdpSessionId || root.sessionId,
+      method,
+      params,
+    });
+  }
+
+  handleExtensionDetached(tabId, _reason) {
+    if (this.disposed) return;
+    const root = this.tabToRootSession.get(tabId);
+    if (!root) return;
+    this.tabToRootSession.delete(tabId);
+    this.rootSessionToTab.delete(root.sessionId);
+    for (const [csid, tid] of this.childSessionToTab.entries()) {
+      if (tid === tabId) this.childSessionToTab.delete(csid);
+    }
+    this._send({
+      method: "Target.detachedFromTarget",
+      params: {
+        sessionId: root.sessionId,
+        targetId: root.targetInfo?.targetId || `tab-${tabId}`,
+      },
+    });
+  }
+
+  async _attachAllowedTab(tabId) {
+    const id = Number(tabId);
+    const existing = this.tabToRootSession.get(id);
+    if (existing) return existing;
+
+    const entry = await this.server.ensureTabAttached(id, this);
+    const sessionId = `pw-tab-${id}`;
+    const targetInfo = {
+      ...entry.targetInfo,
+      browserContextId: entry.targetInfo?.browserContextId || "default",
+      attached: true,
+    };
+    const rec = { sessionId, targetInfo };
+    this.tabToRootSession.set(id, rec);
+    this.rootSessionToTab.set(sessionId, id);
+    if (targetInfo.targetId) this.targetIdToTab.set(targetInfo.targetId, id);
+
+    this._send({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId,
+        targetInfo,
+        waitingForDebugger: false,
+      },
+    });
+    return rec;
+  }
+
+  async _onClientMessage(raw) {
+    let msg;
+    try {
+      msg = JSON.parse(typeof raw === "string" ? raw : raw.toString("utf8"));
+    } catch {
+      return;
+    }
+    const { id, method, params, sessionId } = msg;
+
+    const replyOk = (result = {}) => {
+      if (id === undefined) return;
+      const out = { id, result };
+      if (sessionId) out.sessionId = sessionId;
+      this._send(out);
+    };
+    const replyErr = (err) => {
+      if (id === undefined) return;
+      const out = { id, error: err?.cdpError || { message: err?.message || String(err) } };
+      if (sessionId) out.sessionId = sessionId;
+      this._send(out);
+    };
+
+    try {
+      if (sessionId) {
+        if (this.background && (method === "Page.bringToFront" || method === "Target.activateTarget")) {
+          replyOk({});
+          return;
+        }
+        const rootTabId = this.rootSessionToTab.get(sessionId);
+        if (rootTabId !== undefined) {
+          const res = await this.server.requestExtension("cdp.send", {
+            tabId: rootTabId,
+            cdpSessionId: "",
+            method,
+            params: params || {},
+          });
+          replyOk(res);
+          return;
+        }
+        const childTabId = this.childSessionToTab.get(sessionId);
+        if (childTabId !== undefined) {
+          const res = await this.server.requestExtension("cdp.send", {
+            tabId: childTabId,
+            cdpSessionId: sessionId,
+            method,
+            params: params || {},
+          });
+          replyOk(res);
+          return;
+        }
+        throw new Error(`sessionId ${sessionId} is not owned by this single-tab bridge proxy`);
+      }
+
+      switch (method) {
+        case "Browser.getVersion":
+          replyOk({
+            protocolVersion: "1.3",
+            product: "Chrome/pw-chrome-bridge",
+            userAgent: "pw-chrome-bridge/1.0",
+          });
+          return;
+        case "Browser.setDownloadBehavior":
+        case "Target.setDiscoverTargets":
+        case "Target.disposeBrowserContext":
+          replyOk({});
+          return;
+        case "Target.setAutoAttach": {
+          this.autoAttached = Boolean(params?.autoAttach !== false);
+          if (this.autoAttached) {
+            for (const tid of this.allowedTabIds) {
+              await this._attachAllowedTab(tid);
+            }
+          }
+          replyOk({});
+          return;
+        }
+        case "Target.getTargets": {
+          const targetInfos = [];
+          for (const tid of this.allowedTabIds) {
+            const rec = this.tabToRootSession.get(tid);
+            if (rec?.targetInfo) {
+              targetInfos.push(rec.targetInfo);
+            } else {
+              targetInfos.push({
+                targetId: `tab-${tid}`,
+                type: "page",
+                title: "",
+                url: "",
+                attached: false,
+                browserContextId: "default",
+              });
+            }
+          }
+          replyOk({ targetInfos });
+          return;
+        }
+        case "Target.getTargetInfo": {
+          if (params?.targetId) {
+            const tid = this.targetIdToTab.get(params.targetId);
+            if (tid === undefined || !this.allowedTabIds.has(tid)) {
+              throw new Error(`target ${params.targetId} is outside bridge proxy scope`);
+            }
+            const rec = this.tabToRootSession.get(tid);
+            replyOk({ targetInfo: rec?.targetInfo || { targetId: params.targetId, type: "page" } });
+            return;
+          }
+          replyOk({
+            targetInfo: { targetId: "browser", type: "browser", title: "", url: "", attached: true },
+          });
+          return;
+        }
+        case "Target.attachToTarget": {
+          const tid = this.targetIdToTab.get(params?.targetId);
+          if (tid === undefined || !this.allowedTabIds.has(tid)) {
+            throw new Error(`target ${params?.targetId || ""} is outside bridge proxy scope`);
+          }
+          const rec = await this._attachAllowedTab(tid);
+          replyOk({ sessionId: rec.sessionId });
+          return;
+        }
+        case "Target.detachFromTarget": {
+          const sid = params?.sessionId;
+          const tid = this.rootSessionToTab.get(sid);
+          if (tid !== undefined) {
+            this.rootSessionToTab.delete(sid);
+            this.tabToRootSession.delete(tid);
+            await this.server.releaseTabAttach(tid, this);
+          }
+          replyOk({});
+          return;
+        }
+        case "Target.createTarget": {
+          const created = await this.server.requestExtension("tabs.create", {
+            url: params?.url || "about:blank",
+            active: !this.background && !params?.background,
+            session: this.sessionName,
+            color: this.color,
+            tabGroup: this.tabGroup,
+          });
+          const newTabId = Number(created.tabId);
+          this.allowedTabIds.add(newTabId);
+          const rec = await this._attachAllowedTab(newTabId);
+          replyOk({ targetId: rec.targetInfo.targetId });
+          return;
+        }
+        case "Target.closeTarget": {
+          const tid = this.targetIdToTab.get(params?.targetId);
+          if (tid === undefined || !this.allowedTabIds.has(tid)) {
+            replyOk({ success: false });
+            return;
+          }
+          this.allowedTabIds.delete(tid);
+          await this.server.releaseTabAttach(tid, this);
+          await this.server.requestExtension("tabs.close", { tabIds: [tid] });
+          replyOk({ success: true });
+          return;
+        }
+        case "Target.activateTarget": {
+          if (this.background) {
+            replyOk({});
+            return;
+          }
+          const tid = this.targetIdToTab.get(params?.targetId);
+          if (tid === undefined || !this.allowedTabIds.has(tid)) {
+            throw new Error(`target ${params?.targetId || ""} is outside bridge proxy scope`);
+          }
+          await this.server.requestExtension("tabs.focus", { tabId: tid });
+          replyOk({});
+          return;
+        }
+        case "Browser.close": {
+          replyOk({});
+          setImmediate(() => this.ws.close(1000, "client requested close"));
+          return;
+        }
+        default: {
+          // Forward any remaining browser-level command to the primary attached tab if present.
+          const [firstTabId] = this.tabToRootSession.keys();
+          if (firstTabId === undefined) {
+            replyOk({});
+            return;
+          }
+          const res = await this.server.requestExtension("cdp.send", {
+            tabId: firstTabId,
+            cdpSessionId: "",
+            method,
+            params: params || {},
+          });
+          replyOk(res);
+          return;
+        }
+      }
+    } catch (err) {
+      replyErr(err);
+    }
+  }
+
+  async dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    const tabs = [...this.tabToRootSession.keys()];
+    this.tabToRootSession.clear();
+    this.rootSessionToTab.clear();
+    this.childSessionToTab.clear();
+
+    for (const tid of tabs) {
+      await this.server.releaseTabAttach(tid, this).catch(() => {});
+    }
+
+    if (this.sessionName) {
+      if (this.closeOnDisconnect) {
+        await this.server.requestExtension("session.closeTabs", { session: this.sessionName }).catch(() => {});
+      } else {
+        await this.server.requestExtension("session.orphanGroup", { session: this.sessionName }).catch(() => {});
+      }
+    }
+
+    if (!this.ws.closed) this.ws.close(1000, "bridge proxy disposed");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CLI Client Discovery & Installation Helpers
+// ---------------------------------------------------------------------------
+
+export async function listLiveBridges(stateDir = defaultStateDir()) {
+  const dir = path.join(stateDir, "bridges");
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  for (const file of fs.readdirSync(dir)) {
+    if (!file.endsWith(".json")) continue;
+    const metaPath = path.join(dir, file);
+    let meta = null;
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    } catch {
+      continue;
+    }
+    if (!meta?.socketPath || !pidAlive(Number(meta.pid))) {
+      try {
+        fs.unlinkSync(metaPath);
+      } catch {}
+      if (meta?.socketPath) {
+        try {
+          fs.unlinkSync(meta.socketPath);
+        } catch {}
+      }
+      continue;
+    }
+    try {
+      const live = await unixRequest(meta.socketPath, "GET", "/status", null, 1500);
+      if (live?.ok) {
+        results.push({ ...meta, ...live });
+        continue;
+      }
+    } catch {}
+  }
+  return results;
+}
+
+export async function findBridgeForProfile(stateDir, profile) {
+  const bridges = await listLiveBridges(stateDir);
+  if (bridges.length === 0) return null;
+  const targetDir = String(profile?.dir || "").toLowerCase();
+  const targetName = String(profile?.name || "").toLowerCase();
+  const byDir = bridges.find((b) => b.profileDir && b.profileDir.toLowerCase() === targetDir);
+  if (byDir) return byDir;
+  const byName = bridges.find((b) => b.profileName && b.profileName.toLowerCase() === targetName);
+  if (byName) return byName;
+  return null;
+}
+
+export async function bridgeRpc(bridge, method, reqPath, body = null, timeoutMs = 30000) {
+  if (!bridge?.socketPath) throw new Error("bridge has no control socket");
+  return unixRequest(bridge.socketPath, method, reqPath, body, timeoutMs);
+}
+
+function shellQuote(s) {
+  return `'${String(s).replace(/'/g, "'\"'\"'")}'`;
+}
+
+function copyDirClean(src, dst) {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      copyDirClean(s, d);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(s, d);
+    }
+  }
+}
+
+export function installBridge({
+  browser = "chrome",
+  userDataDir = "",
+  stateDir = defaultStateDir(),
+  dataDir = defaultDataDir(),
+  extraExtensionIds = [],
+  extensionSourceDir = EXTENSION_SRC_DIR,
+} = {}) {
+  if (!fs.existsSync(path.join(extensionSourceDir, "manifest.json"))) {
+    throw new Error(`bundled extension not found at ${extensionSourceDir}`);
+  }
+
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const extensionDir = path.join(dataDir, "extension");
+  copyDirClean(extensionSourceDir, extensionDir);
+
+  const launcherPath = path.join(
+    dataDir,
+    process.platform === "win32" ? "pw-chrome-native-host.cmd" : "pw-chrome-native-host"
+  );
+
+  const args = [
+    "serve",
+    `--browser=${browser}`,
+    `--state-dir=${stateDir}`,
+    ...(userDataDir ? [`--user-data-dir=${userDataDir}`] : []),
+    ...extraExtensionIds.filter(Boolean).map((id) => `--extra-ext-id=${id}`),
+  ];
+
+  if (process.platform === "win32") {
+    const quotedArgs = args.map((a) => `"${a.replace(/"/g, '\\"')}"`).join(" ");
+    const bat = `@echo off\r\nrem ${NATIVE_LAUNCHER_MARKER}\r\n"${process.execPath}" "${SCRIPT_PATH}" ${quotedArgs} %*\r\n`;
+    writeFileAtomic(launcherPath, bat, 0o755);
+  } else {
+    const quotedArgs = args.map(shellQuote).join(" ");
+    const sh = `#!/bin/sh\n${NATIVE_LAUNCHER_MARKER}\nexec ${shellQuote(process.execPath)} ${shellQuote(SCRIPT_PATH)} ${quotedArgs} "$@"\n`;
+    writeFileAtomic(launcherPath, sh, 0o755);
+  }
+
+  const allowedOrigins = [
+    `chrome-extension://${BRIDGE_EXT_ID}/`,
+    ...extraExtensionIds.filter(Boolean).map((id) => `chrome-extension://${id}/`),
+  ];
+
+  const manifestPath = nativeMessagingManifestPath(browser);
+  const manifestObj = {
+    name: BRIDGE_HOST_NAME,
+    description: "pw-chrome Native Messaging Bridge",
+    path: launcherPath,
+    type: "stdio",
+    allowed_origins: allowedOrigins,
+  };
+  writeFileAtomic(manifestPath, JSON.stringify(manifestObj, null, 2) + "\n", 0o644);
+
+  if (process.platform === "win32") {
+    const regKey = windowsRegistryKeyForBrowser(browser);
+    const res = spawnSync("reg", ["add", regKey, "/ve", "/t", "REG_SZ", "/d", manifestPath, "/f"], {
+      encoding: "utf8",
+    });
+    if (res.status !== 0) {
+      throw new Error(`failed to register Native Messaging host in Windows registry: ${res.stderr || res.stdout}`);
+    }
+  }
+
+  const meta = {
+    hostName: BRIDGE_HOST_NAME,
+    extensionId: BRIDGE_EXT_ID,
+    browser,
+    userDataDir,
+    stateDir,
+    dataDir,
+    extensionDir,
+    launcherPath,
+    manifestPath,
+    allowedOrigins,
+    installedAt: new Date().toISOString(),
+  };
+  writeFileAtomic(path.join(dataDir, "bridge-install.json"), JSON.stringify(meta, null, 2) + "\n", 0o600);
+  return meta;
+}
+
+export function bridgeInstallStatus({ browser = "chrome", dataDir = defaultDataDir() } = {}) {
+  const manifestPath = nativeMessagingManifestPath(browser);
+  const extensionDir = path.join(dataDir, "extension");
+  const launcherPath = path.join(
+    dataDir,
+    process.platform === "win32" ? "pw-chrome-native-host.cmd" : "pw-chrome-native-host"
+  );
+  const manifestExists = fs.existsSync(manifestPath);
+  const launcherExists = fs.existsSync(launcherPath);
+  const extensionExists = fs.existsSync(path.join(extensionDir, "manifest.json"));
+  let installedMeta = null;
+  try {
+    installedMeta = JSON.parse(fs.readFileSync(path.join(dataDir, "bridge-install.json"), "utf8"));
+  } catch {}
+  return {
+    installed: manifestExists && launcherExists && extensionExists,
+    hostName: BRIDGE_HOST_NAME,
+    extensionId: BRIDGE_EXT_ID,
+    manifestPath,
+    manifestExists,
+    launcherPath,
+    launcherExists,
+    extensionDir,
+    extensionExists,
+    installedMeta,
+  };
+}
+
+export function uninstallBridge({ browser = "chrome", dataDir = defaultDataDir() } = {}) {
+  const manifestPath = nativeMessagingManifestPath(browser);
+  const extensionDir = path.join(dataDir, "extension");
+  const launcherPath = path.join(
+    dataDir,
+    process.platform === "win32" ? "pw-chrome-native-host.cmd" : "pw-chrome-native-host"
+  );
+  const removed = [];
+
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (m?.name === BRIDGE_HOST_NAME) {
+        fs.unlinkSync(manifestPath);
+        removed.push(manifestPath);
+      }
+    } catch {}
+  }
+
+  if (process.platform === "win32") {
+    spawnSync("reg", ["delete", windowsRegistryKeyForBrowser(browser), "/f"], { encoding: "utf8" });
+  }
+
+  if (fs.existsSync(launcherPath)) {
+    const head = fs.readFileSync(launcherPath, "utf8").slice(0, 256);
+    if (head.includes(NATIVE_LAUNCHER_MARKER)) {
+      fs.unlinkSync(launcherPath);
+      removed.push(launcherPath);
+    }
+  }
+  if (fs.existsSync(extensionDir)) {
+    fs.rmSync(extensionDir, { recursive: true, force: true });
+    removed.push(extensionDir);
+  }
+  const metaFile = path.join(dataDir, "bridge-install.json");
+  if (fs.existsSync(metaFile)) {
+    fs.unlinkSync(metaFile);
+    removed.push(metaFile);
+  }
+  return { removed };
+}
+
+// ---------------------------------------------------------------------------
+// Native Messaging Daemon Entrypoint (`native-host.mjs serve ...`)
+// ---------------------------------------------------------------------------
+
+async function runServe(argv) {
+  let browser = "chrome";
+  let stateDir = defaultStateDir();
+  let userDataDir = "";
+  const extraExtensionIds = [];
+
+  for (const arg of argv) {
+    if (arg.startsWith("--browser=")) browser = arg.slice("--browser=".length);
+    else if (arg.startsWith("--state-dir=")) stateDir = expandTilde(arg.slice("--state-dir=".length));
+    else if (arg.startsWith("--user-data-dir=")) userDataDir = expandTilde(arg.slice("--user-data-dir=".length));
+    else if (arg.startsWith("--extra-ext-id=")) extraExtensionIds.push(arg.slice("--extra-ext-id=".length));
+  }
+
+  const logPath = path.join(stateDir, "bridges", "native-host.log");
+  fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+  const log = (line) => {
+    try {
+      fs.appendFileSync(logPath, `[${new Date().toISOString()}] pid=${process.pid} ${line}\n`, { mode: 0o600 });
+    } catch {}
+  };
+
+  const server = new BridgeServer({
+    sendExtensionMessage: (obj) => {
+      try {
+        process.stdout.write(encodeNativeMessage(obj));
+      } catch (err) {
+        log(`stdout write error: ${err.message}`);
+      }
+    },
+    stateDir,
+    browser,
+    userDataDir,
+    extraExtensionIds,
+    log,
+  });
+
+  const decoder = new NativeMessageDecoder();
+  decoder.on("message", (msg) => {
+    void server.handleExtensionMessage(msg).catch((err) => {
+      log(`handleExtensionMessage error: ${err?.message || err}`);
+    });
+  });
+  decoder.on("error", (err) => {
+    log(`decoder error: ${err.message}`);
+  });
+
+  const shutdown = async () => {
+    await server.close().catch(() => {});
+    process.exit(0);
+  };
+
+  process.stdin.on("data", (chunk) => decoder.push(chunk));
+  process.stdin.on("end", () => void shutdown());
+  process.stdin.on("close", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown());
+  process.stdin.resume();
+
+  log(`started browser=${browser} userDataDir=${userDataDir}`);
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      pathToFileURL(fs.realpathSync(process.argv[1])).href ===
+      pathToFileURL(fs.realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  const [sub, ...rest] = process.argv.slice(2);
+  if (sub === "serve") {
+    runServe(rest).catch((err) => {
+      process.stderr.write(`pw-chrome native-host error: ${err?.message || err}\n`);
+      process.exit(1);
+    });
+  } else {
+    process.stderr.write("usage: native-host.mjs serve [--browser=...] [--state-dir=...] [--user-data-dir=...]\n");
+    process.exit(1);
+  }
+}

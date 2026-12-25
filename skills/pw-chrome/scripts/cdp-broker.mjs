@@ -435,7 +435,9 @@ export function stripUrlQuery(rawUrl, keepQuery = false) {
   if (!rawUrl || keepQuery) return rawUrl || "";
   try {
     const u = new URL(rawUrl);
-    return `${u.origin}${u.pathname}`;
+    if (u.origin && u.origin !== "null") return `${u.origin}${u.pathname}`;
+    if (u.protocol && u.host) return `${u.protocol}//${u.host}${u.pathname}`;
+    return `${u.protocol}${u.pathname}`;
   } catch {
     return String(rawUrl).split("?")[0].split("#")[0];
   }
@@ -470,7 +472,7 @@ export function formatTabTable(tabs) {
     .join("\n");
 }
 
-function filterPages(pages, { match, url, title, context } = {}) {
+export function filterPages(pages, { match, url, title, context } = {}) {
   const mLow = match ? String(match).toLowerCase() : "";
   const uLow = url ? String(url).toLowerCase() : "";
   const tLow = title ? String(title).toLowerCase() : "";
@@ -488,7 +490,7 @@ function filterPages(pages, { match, url, title, context } = {}) {
   });
 }
 
-function resolveSingleTarget(pages, { tab, match, url, title }) {
+export function resolveSingleTarget(pages, { tab, match, url, title }) {
   if (tab !== undefined && tab !== null && String(tab) !== "") {
     const query = String(tab).trim();
     if (/^\d+$/.test(query)) {

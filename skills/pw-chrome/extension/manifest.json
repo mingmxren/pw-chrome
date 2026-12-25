@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "pw-chrome Bridge",
+  "version": "0.1.0",
+  "description": "Local developer automation bridge for pw-chrome via Chrome Native Messaging.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "storage",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "pw-chrome Bridge",
+    "default_popup": "popup.html"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxfJDRm0Aesn9k/ScOlWuSAI4u9ehakhbVP2f2tvhBOLtLgYnY8oYKlACYDPpLU0tmZtx5fcm/ewnSmMqsAxtkwlS2Q3gwlRkgr4q0EI3/S646Foa4oLbajVISfJ8MHiq/W7UVlSKClU6JSppSvbQt4EbrlkZ6QNgvupNccss2R2T3HpsszeUqQCX7Fia9drjVMT5m1WhrqOeQ6tzHeMuMBaaC8OipecUouoL+z/qfSWM10AVdEfFPRCTaohjxdohrci4x95G1acRADtr9CYgyQ3xrvDW0jiocQ/hQQf/oxKJ/jgtUhAyJVak/FiwTlIwD2VHBDKwRZfkTBTf2xfUrwIDAQAB"
+}

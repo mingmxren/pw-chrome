@@ -23,7 +23,27 @@ npm install -g @playwright/cli@latest
 - **个人日常（`Default`）**：不装 Playwright Extension 并加入 `protected_profiles`，物理与护栏双重隔离。
 - **工作 / 测试（如 `Work`、`Acc1`、`Acc2`）**：每个常用身份一个独立 Profile，持久化各自登录态与 Cookie，避免反复切号串号。
 
-## Step 3：安装 Playwright Extension 并录入 Token
+## Step 3：选择一种浏览器连接驱动（二选一，或双装互补）
+
+### 方案 A（推荐）：安装内置 Native Messaging Bridge（免 `tokens.env`、永久免弹窗 + 接管已有 Tab）
+
+内置极简零混淆 MV3 扩展（`extension/`，仅需 `debugger` / `tabs` / `tabGroups` / `storage` / `nativeMessaging` 权限，无 `<all_urls>`）：
+
+1. 一键部署本地扩展目录并注册 Chrome Native Messaging Host（固定扩展 ID `fenjhgogkgnknjekldebkpnfigceebkf`）：
+   ```bash
+   node "$S/pw-chrome.mjs" bridge install
+   ```
+2. 在目标 Chrome Profile 中完成一次性 UI 加载（Chrome 137+ 移除了正式版 `--load-extension`，每个需要控制的 Profile 仅需操作一次）：
+   - 打开 `chrome://extensions`
+   - 开启右上角 **开发者模式**
+   - 点击 **加载已解压的扩展程序**，选择 `~/.local/share/pw-chrome/extension`（可通过 `pw-chrome bridge path` 查看）
+3. 校验在线状态（首次加载单个 Profile 时会自动绑定，多 Profile 同时加载可用 `pw-chrome bridge bind <profile>` 或在扩展弹窗中切换）：
+   ```bash
+   node "$S/pw-chrome.mjs" bridge status
+   node "$S/pw-chrome.mjs" tabs <profile>
+   ```
+
+### 方案 B（零开发者模式 / 企业禁未打包扩展时）：安装微软官方 Playwright Extension 并录入 Token
 
 1. 在允许被 Agent 控制的 Chrome/Edge Profile 中安装官方 **Playwright Extension**（`mmlmfjhmonkocbjadbfplnigmagldckm`）：
    https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm

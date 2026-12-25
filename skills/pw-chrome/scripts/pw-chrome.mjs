@@ -28,6 +28,19 @@ import {
   stopAllBrokers,
   stopBroker,
 } from "./cdp-broker.mjs";
+import {
+  BRIDGE_EXT_ID,
+  BRIDGE_HOST_NAME,
+  bridgeInstallStatus,
+  bridgeRpc,
+  defaultDataDir,
+  findBridgeForProfile,
+  formatBridgeTabTable,
+  installBridge,
+  isBridgeExtInstalledInProfile,
+  listLiveBridges,
+  uninstallBridge,
+} from "./native-host.mjs";
 
 const SCRIPT_PATH = fs.realpathSync(fileURLToPath(import.meta.url));
 const EXT_ID_DEFAULT = "mmlmfjhmonkocbjadbfplnigmagldckm";
@@ -189,6 +202,7 @@ function runtimePaths(env = process.env) {
       : path.join(configDir, "config.local.json"),
     tokensFile: env.PW_CHROME_TOKENS_FILE ? expandTilde(env.PW_CHROME_TOKENS_FILE) : path.join(configDir, "tokens.env"),
     stateDir: env.PW_CHROME_STATE_DIR ? expandTilde(env.PW_CHROME_STATE_DIR) : path.join(stateRoot, "pw-chrome"),
+    dataDir: defaultDataDir(env),
     outputDir: env.PLAYWRIGHT_MCP_OUTPUT_DIR ? expandTilde(env.PLAYWRIGHT_MCP_OUTPUT_DIR) : path.join(cacheRoot, "pw-chrome"),
     binDir: env.PW_CHROME_BIN_DIR ? expandTilde(env.PW_CHROME_BIN_DIR) : path.join(os.homedir(), ".local", "bin"),
     pwCliBin: env.PW_CHROME_BIN || "playwright-cli",
@@ -357,6 +371,7 @@ function readChromeProfiles(cfg) {
       dir,
       name: String(info?.name || dir),
       extensionInstalled: extensionInstalledInDir(cfg.userDataDir, dir, cfg.extensionId),
+      bridgeInstalled: isBridgeExtInstalledInProfile(path.join(cfg.userDataDir, dir)),
     }));
 }
 
@@ -479,6 +494,20 @@ function defaultAllTabsSessionName(shortId = "", { sharedSession = false } = {})
   return conv ? `${base}-${conv}` : base;
 }
 
+function defaultBridgeTabSessionName(profile, tabId, { sharedSession = false } = {}) {
+  const pSlug = String(profile?.name || profile?.dir || "chrome")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "chrome";
+  const base = `bridge-tab-${pSlug}-${tabId}`;
+  const conv = sharedSession ? "" : conversationScopeId();
+  return conv ? `${base}-${conv}` : base;
+}
+
+function isProtectedTabMode(mode) {
+  return mode === "all-tabs" || mode === "bridge-tab";
+}
+
 // ---------------------------------------------------------------------------
 // Conversation Session Registry & Cold-Start Lock
 // ---------------------------------------------------------------------------
@@ -493,7 +522,7 @@ function convRecordPath(stateDir, convId, session, cwd) {
 
 function recordConversationSession(
   cfg,
-  { session, mode = "session", profileDir = "", profileName = "", keepOpenOverride = null }
+  { session, mode = "session", profileDir = "", profileName = "", bridgeSocket = "", keepOpenOverride = null }
 ) {
   const convId = conversationRawId();
   if (!convId) return;
@@ -506,14 +535,20 @@ function recordConversationSession(
     existing = JSON.parse(fs.readFileSync(recPath, "utf8"));
   } catch {}
 
-  const keepOpen =
-    mode === "all-tabs"
-      ? true
-      : keepOpenOverride !== null
-        ? Boolean(keepOpenOverride)
-        : existing?.keep_open === true;
+  const keepOpen = isProtectedTabMode(mode)
+    ? true
+    : keepOpenOverride !== null
+      ? Boolean(keepOpenOverride)
+      : existing?.keep_open === true;
 
-  if (existing && existing.mode === mode && existing.keep_open === keepOpen) return;
+  if (
+    existing &&
+    existing.mode === mode &&
+    existing.keep_open === keepOpen &&
+    (existing.bridge_socket || "") === (bridgeSocket || existing.bridge_socket || "")
+  ) {
+    return;
+  }
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const now = new Date().toISOString();
@@ -523,6 +558,7 @@ function recordConversationSession(
     mode,
     profile_dir: profileDir,
     profile_name: profileName,
+    bridge_socket: bridgeSocket || existing?.bridge_socket || "",
     cwd,
     keep_open: keepOpen,
     created_at: existing?.created_at || now,
@@ -679,12 +715,12 @@ function maybeEmitHookNotice(cfg) {
   );
 }
 
-function recordedSessionMode(cfg, session, cwd = process.cwd()) {
+function findRecordedSession(cfg, session, cwd = process.cwd()) {
   const convId = conversationRawId();
   if (convId) {
     try {
       const rec = JSON.parse(fs.readFileSync(convRecordPath(cfg.paths.stateDir, convId, session, cwd), "utf8"));
-      if (rec?.mode) return rec.mode;
+      if (rec?.mode) return rec;
     } catch {}
   }
   const convRoot = path.join(cfg.paths.stateDir, "conversations");
@@ -694,10 +730,17 @@ function recordedSessionMode(cfg, session, cwd = process.cwd()) {
         const candidate = path.join(convRoot, cdir, `${sanitizeKey(session)}__${shortHash(cwd, 8)}.json`);
         if (!fs.existsSync(candidate)) continue;
         const rec = JSON.parse(fs.readFileSync(candidate, "utf8"));
-        if (rec?.mode) return rec.mode;
+        if (rec?.mode) return rec;
       }
     } catch {}
   }
+  return null;
+}
+
+function recordedSessionMode(cfg, session, cwd = process.cwd()) {
+  const rec = findRecordedSession(cfg, session, cwd);
+  if (rec?.mode) return rec.mode;
+  if (session.startsWith("bridge-tab-")) return "bridge-tab";
   if (session.startsWith("chrome-tab-") || session === "chrome-all" || session.startsWith("chrome-all-")) {
     return "all-tabs";
   }
@@ -954,6 +997,8 @@ function takeValue(argv, i, flag) {
 function parseSessionArgs(argv, { stopAtCommand = false } = {}) {
   const opts = {
     target: "",
+    profileFlag: "",
+    driver: "auto",
     allTabs: false,
     browser: "",
     userDataDir: "",
@@ -981,6 +1026,7 @@ function parseSessionArgs(argv, { stopAtCommand = false } = {}) {
     url: "",
     title: "",
     context: "",
+    group: "",
     limit: 0,
     positionals: [],
     commandArgs: [],
@@ -1011,6 +1057,29 @@ function parseSessionArgs(argv, { stopAtCommand = false } = {}) {
     }
     const name = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
     switch (name) {
+      case "--profile":
+      case "-p": {
+        const r = takeValue(argv, i, name);
+        opts.profileFlag = r.val;
+        i = r.next;
+        break;
+      }
+      case "--driver": {
+        const r = takeValue(argv, i, name);
+        const drv = r.val.toLowerCase();
+        if (!["auto", "bridge", "playwright-ext"].includes(drv)) {
+          die(`invalid --driver '${r.val}' (expected: auto, bridge, playwright-ext)`);
+        }
+        opts.driver = drv;
+        i = r.next;
+        break;
+      }
+      case "--group": {
+        const r = takeValue(argv, i, name);
+        opts.group = r.val;
+        i = r.next;
+        break;
+      }
       case "--browser": {
         const r = takeValue(argv, i, name);
         opts.browser = r.val;
@@ -1173,6 +1242,10 @@ async function cmdProfiles(argv) {
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
   const profiles = readChromeProfiles(cfg);
   const tokens = readTokensMap(cfg.paths.tokensFile, { warnPerms: false });
+  const liveBridges = await listLiveBridges(cfg.paths.stateDir);
+  const bridgeByDir = new Map(
+    liveBridges.filter((b) => b.profileDir).map((b) => [b.profileDir.toLowerCase(), b])
+  );
   const openNames = new Set(
     (listOpenSessions(cfg).browsers || []).filter((b) => b.status === "open").map((b) => b.name)
   );
@@ -1186,9 +1259,12 @@ async function cmdProfiles(argv) {
   const items = profiles.map((p) => {
     const sess = defaultSessionName(p, { sharedSession: opts.sharedSession });
     const prot = isProtectedProfile(p, cfg);
+    const liveB = bridgeByDir.get(p.dir.toLowerCase()) || null;
     return {
       dir: p.dir,
       name: p.name,
+      bridge_installed: p.bridgeInstalled,
+      bridge_online: Boolean(liveB),
       extension_installed: p.extensionInstalled,
       token_set: Boolean(lookupToken(tokens, p)),
       protected: prot,
@@ -1204,10 +1280,11 @@ async function cmdProfiles(argv) {
     return;
   }
   const rows = [
-    ["DIR", "NAME", "EXT", "TOKEN", "GUARD", "SESSION", "STATUS"],
+    ["DIR", "NAME", "BRIDGE", "EXT", "TOKEN", "GUARD", "SESSION", "STATUS"],
     ...items.map((x) => [
       x.dir,
       x.name,
+      x.bridge_online ? "online" : x.bridge_installed ? "installed" : "no",
       x.extension_installed ? "yes" : "no",
       x.token_set ? "set" : "missing",
       x.protected ? "protected" : "-",
@@ -1316,6 +1393,22 @@ async function resolveAllTabsProxy(cfg, opts, idleTimeoutMs) {
   );
 }
 
+async function resolveProfileBridge(cfg, profile, opts, { requireOnline = false } = {}) {
+  if (opts.driver === "playwright-ext" || opts.interactive || opts.resume) {
+    if (requireOnline) {
+      die("--tab/--tab-match on a profile requires the pw-chrome Native Bridge (remove --driver=playwright-ext/--interactive/--resume)");
+    }
+    return null;
+  }
+  const bridge = await findBridgeForProfile(cfg.paths.stateDir, profile);
+  if (!bridge && (requireOnline || opts.driver === "bridge")) {
+    die(
+      `pw-chrome Native Bridge is not online for profile '${profile.name}' (${profile.dir}). Run 'pw-chrome bridge install' and load unpacked extension (${path.join(cfg.paths.dataDir, "extension")}) in that Chrome profile, then verify with 'pw-chrome bridge status'`
+    );
+  }
+  return bridge;
+}
+
 async function cmdAttach(argv) {
   if (argv.length === 0) die("usage: pw-chrome attach <profile|@all> [options]");
   const opts = parseSessionArgs(argv);
@@ -1343,8 +1436,61 @@ async function cmdAttach(argv) {
   if (isProtectedProfile(profile, cfg) && !opts.allowProtected) {
     die(`refusing to access protected profile '${profile.name}' (${profile.dir}); pass --allow-protected if explicitly requested`);
   }
-  const session = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+
+  const wantsExistingTab = Boolean(opts.tab || opts.tabMatch);
+  const bridge = await resolveProfileBridge(cfg, profile, opts, { requireOnline: wantsExistingTab });
   const color = opts.color || lookupSessionColor(profile, cfg);
+
+  if (bridge && wantsExistingTab) {
+    if (opts.keepOpen === false) {
+      die("refusing --close-on-stop when attaching an existing tab (existing user tabs are never auto-closed)");
+    }
+    const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+      tab: opts.tab,
+      match: opts.tabMatch,
+      background: opts.background ?? cfg.background,
+    });
+    const session =
+      opts.session || defaultBridgeTabSessionName(profile, proxy.target.tabId, { sharedSession: opts.sharedSession });
+    const res = attachCdpSession(cfg, { session, idleTimeoutMs, cdpUrl: proxy.wsUrl });
+    recordConversationSession(cfg, {
+      session,
+      mode: "bridge-tab",
+      profileDir: profile.dir,
+      profileName: profile.name,
+      bridgeSocket: bridge.socketPath,
+      keepOpenOverride: true,
+    });
+    if (res.stdout) process.stdout.write(res.stdout);
+    return;
+  }
+
+  if (bridge) {
+    const session = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+    const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+      create: true,
+      url: "about:blank",
+      session,
+      color,
+      tabGroup: !opts.noTabGroup,
+      background: opts.background ?? cfg.background,
+      closeOnDisconnect: shouldCloseTabsOnDisconnect(opts),
+    });
+    const res = attachCdpSession(cfg, { session, idleTimeoutMs, cdpUrl: proxy.wsUrl });
+    recordConversationSession(cfg, {
+      session,
+      mode: "bridge-session",
+      profileDir: profile.dir,
+      profileName: profile.name,
+      bridgeSocket: bridge.socketPath,
+      keepOpenOverride: opts.keepOpen,
+    });
+    maybeEmitHookNotice(cfg);
+    if (res.stdout) process.stdout.write(res.stdout);
+    return;
+  }
+
+  const session = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
   const res = attachExtensionSession(cfg, profile, {
     session,
     color,
@@ -1433,14 +1579,121 @@ async function cmdRun(argv) {
     return;
   }
 
-  // Mode 1: Session Tab Group
+  // Mode 1: Per-Profile (Native Bridge if online, otherwise Microsoft Playwright Extension)
   const profiles = readChromeProfiles(cfg);
   const profile = resolveProfile(opts.target, cfg, profiles);
   if (isProtectedProfile(profile, cfg) && !opts.allowProtected) {
     die(`refusing to access protected profile '${profile.name}' (${profile.dir}); pass --allow-protected if explicitly requested`);
   }
-  const session = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+
+  const wantsExistingTab = Boolean(opts.tab || opts.tabMatch);
+  const bridge = await resolveProfileBridge(cfg, profile, opts, { requireOnline: wantsExistingTab });
   const color = opts.color || lookupSessionColor(profile, cfg);
+
+  if (bridge && wantsExistingTab) {
+    if (opts.keepOpen === false) {
+      die("refusing --close-on-stop when attaching an existing tab (existing user tabs are never auto-closed)");
+    }
+    const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+      tab: opts.tab,
+      match: opts.tabMatch,
+      background: opts.background ?? cfg.background,
+    });
+    const session =
+      opts.session || defaultBridgeTabSessionName(profile, proxy.target.tabId, { sharedSession: opts.sharedSession });
+
+    const first = runPwCli(cfg, [`-s=${session}`, ...opts.commandArgs]);
+    if (first.status === 0 || !/is not open|not running/i.test(first.stdout + first.stderr)) {
+      if (first.stdout) process.stdout.write(first.stdout);
+      if (first.stderr) process.stderr.write(first.stderr);
+      if (first.status === 0) {
+        recordConversationSession(cfg, {
+          session,
+          mode: "bridge-tab",
+          profileDir: profile.dir,
+          profileName: profile.name,
+          bridgeSocket: bridge.socketPath,
+          keepOpenOverride: true,
+        });
+      }
+      process.exitCode = first.status;
+      return;
+    }
+
+    await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
+      if (!sessionIsOpen(cfg, session)) {
+        attachCdpSession(cfg, { session, idleTimeoutMs, cdpUrl: proxy.wsUrl });
+        console.error(
+          `pw-chrome: attached bridge single-tab '${session}' -> '${profile.name}' tab ${proxy.target.tabId} (${proxy.target.title || "(untitled)"}; will NOT auto-close)`
+        );
+      }
+    });
+    recordConversationSession(cfg, {
+      session,
+      mode: "bridge-tab",
+      profileDir: profile.dir,
+      profileName: profile.name,
+      bridgeSocket: bridge.socketPath,
+      keepOpenOverride: true,
+    });
+    const second = runPwCli(cfg, [`-s=${session}`, ...opts.commandArgs], { inherit: true });
+    process.exitCode = second.status;
+    return;
+  }
+
+  const session = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+
+  if (bridge) {
+    const first = runPwCli(cfg, [`-s=${session}`, ...opts.commandArgs]);
+    if (first.status === 0 || !/is not open|not running/i.test(first.stdout + first.stderr)) {
+      if (first.stdout) process.stdout.write(first.stdout);
+      if (first.stderr) process.stderr.write(first.stderr);
+      if (first.status === 0) {
+        recordConversationSession(cfg, {
+          session,
+          mode: "bridge-session",
+          profileDir: profile.dir,
+          profileName: profile.name,
+          bridgeSocket: bridge.socketPath,
+          keepOpenOverride: opts.keepOpen,
+        });
+      }
+      process.exitCode = first.status;
+      return;
+    }
+
+    let didAttach = false;
+    await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
+      if (!sessionIsOpen(cfg, session)) {
+        const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+          create: true,
+          url: "about:blank",
+          session,
+          color,
+          tabGroup: !opts.noTabGroup,
+          background: opts.background ?? cfg.background,
+          closeOnDisconnect: shouldCloseTabsOnDisconnect(opts),
+        });
+        attachCdpSession(cfg, { session, idleTimeoutMs, cdpUrl: proxy.wsUrl });
+        didAttach = true;
+        console.error(
+          `pw-chrome: attached bridge session '${session}' -> Chrome '${profile.name}' (${profile.dir})`
+        );
+      }
+    });
+    recordConversationSession(cfg, {
+      session,
+      mode: "bridge-session",
+      profileDir: profile.dir,
+      profileName: profile.name,
+      bridgeSocket: bridge.socketPath,
+      keepOpenOverride: opts.keepOpen,
+    });
+    if (didAttach) maybeEmitHookNotice(cfg);
+    const second = runPwCli(cfg, [`-s=${session}`, ...opts.commandArgs], { inherit: true });
+    process.exitCode = second.status;
+    return;
+  }
 
   if (!opts.resume && !opts.interactive) {
     const first = runPwCli(cfg, [`-s=${session}`, ...opts.commandArgs]);
@@ -1494,10 +1747,39 @@ async function cmdRun(argv) {
 async function cmdTabs(argv) {
   const opts = parseSessionArgs(argv);
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const profileQuery = opts.profileFlag || (opts.target && !opts.allTabs ? opts.target : "");
 
-  // If a specific profile (not @all) was passed, delegate to its extension tab-list.
-  if (opts.target && !opts.allTabs) {
-    const fwd = [opts.target];
+  // Per-profile tab listing: prefer Native Bridge (instant, all existing tabs in that profile),
+  // falling back to Microsoft Playwright Extension session tab-list if bridge is offline.
+  if (profileQuery) {
+    const profiles = readChromeProfiles(cfg);
+    const profile = resolveProfile(profileQuery, cfg, profiles);
+    if (isProtectedProfile(profile, cfg) && !opts.allowProtected) {
+      die(`refusing to access protected profile '${profile.name}' (${profile.dir}); pass --allow-protected if explicitly requested`);
+    }
+    const bridge = await resolveProfileBridge(cfg, profile, opts, { requireOnline: opts.driver === "bridge" });
+    if (bridge) {
+      const qs = new URLSearchParams();
+      if (opts.match) qs.set("match", opts.match);
+      if (opts.url) qs.set("url", opts.url);
+      if (opts.title) qs.set("title", opts.title);
+      if (opts.context) qs.set("context", opts.context);
+      if (opts.group) qs.set("group", opts.group);
+      if (opts.limit > 0) qs.set("limit", String(opts.limit));
+      if (opts.keepQuery) qs.set("keepQuery", "1");
+      const res = await bridgeRpc(bridge, "GET", `/tabs?${qs.toString()}`);
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(formatBridgeTabTable(res.tabs || []));
+        if (res.total !== res.count) {
+          console.error(`(showing ${res.count} of ${res.total} open tab(s) in '${profile.name}')`);
+        }
+      }
+      return;
+    }
+
+    const fwd = [profileQuery];
     if (opts.browser) fwd.push(`--browser=${opts.browser}`);
     if (opts.userDataDir) fwd.push(`--user-data-dir=${opts.userDataDir}`);
     if (opts.session) fwd.push(`--session=${opts.session}`);
@@ -1534,9 +1816,31 @@ async function cmdTabFocus(argv) {
   const opts = parseSessionArgs(argv);
   const tabSel = opts.tab || opts.target || opts.positionals[0] || "";
   if (!tabSel && !opts.match && !opts.url && !opts.title) {
-    die("usage: pw-chrome tab-focus <id|index> [--match STR] [--allow-protected] [--json]");
+    die("usage: pw-chrome tab-focus <id|index> [--profile P] [--match STR] [--allow-protected] [--json]");
   }
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  if (opts.profileFlag) {
+    const profiles = readChromeProfiles(cfg);
+    const profile = resolveProfile(opts.profileFlag, cfg, profiles);
+    if (isProtectedProfile(profile, cfg) && !opts.allowProtected) {
+      die(`refusing to access protected profile '${profile.name}' (${profile.dir}); pass --allow-protected if explicitly requested`);
+    }
+    const bridge = await resolveProfileBridge(cfg, profile, opts, { requireOnline: true });
+    const res = await bridgeRpc(bridge, "POST", "/focus", {
+      tab: tabSel,
+      match: opts.match,
+      url: opts.url,
+      title: opts.title,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      const t = res.target;
+      console.log(`focused [${t.index}] tab=${t.tabId} ${t.title || "(untitled)"} (${t.url})`);
+    }
+    return;
+  }
+
   checkAllTabsGuard(cfg, opts.allowProtected);
   const res = await brokerRpc(
     brokerOptsFor(cfg, { cdpUrl: opts.cdpUrl, idleTimeoutMs: opts.idleTimeoutMs ?? cfg.idleTimeoutMs }),
@@ -1559,9 +1863,27 @@ async function cmdTabClose(argv) {
   targets.push(...opts.positionals);
   if (opts.tab) targets.push(opts.tab);
   if (targets.length === 0) {
-    die("usage: pw-chrome tab-close <id|index>... [--allow-protected] [--json]");
+    die("usage: pw-chrome tab-close <id|index>... [--profile P] [--allow-protected] [--json]");
   }
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  if (opts.profileFlag) {
+    const profiles = readChromeProfiles(cfg);
+    const profile = resolveProfile(opts.profileFlag, cfg, profiles);
+    if (isProtectedProfile(profile, cfg) && !opts.allowProtected) {
+      die(`refusing to access protected profile '${profile.name}' (${profile.dir}); pass --allow-protected if explicitly requested`);
+    }
+    const bridge = await resolveProfileBridge(cfg, profile, opts, { requireOnline: true });
+    const res = await bridgeRpc(bridge, "POST", "/close", { tabs: targets });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      for (const item of res.closed || []) {
+        console.log(`closed [${item.index}] tab=${item.tabId} ${item.title || "(untitled)"} (${item.url})`);
+      }
+    }
+    return;
+  }
+
   checkAllTabsGuard(cfg, opts.allowProtected);
   const res = await brokerRpc(
     brokerOptsFor(cfg, { cdpUrl: opts.cdpUrl, idleTimeoutMs: opts.idleTimeoutMs ?? cfg.idleTimeoutMs }),
@@ -1582,6 +1904,28 @@ async function cmdTabNew(argv) {
   const opts = parseSessionArgs(argv);
   const targetUrl = opts.url || opts.target || opts.positionals[0] || "about:blank";
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  if (opts.profileFlag) {
+    const profiles = readChromeProfiles(cfg);
+    const profile = resolveProfile(opts.profileFlag, cfg, profiles);
+    if (isProtectedProfile(profile, cfg) && !opts.allowProtected) {
+      die(`refusing to access protected profile '${profile.name}' (${profile.dir}); pass --allow-protected if explicitly requested`);
+    }
+    const bridge = await resolveProfileBridge(cfg, profile, opts, { requireOnline: true });
+    const res = await bridgeRpc(bridge, "POST", "/new", {
+      url: targetUrl,
+      active: opts.background === false,
+      session: opts.session || "",
+      color: opts.color || lookupSessionColor(profile, cfg),
+      tabGroup: !opts.noTabGroup,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`opened tab=${res.tabId} ${res.url}`);
+    }
+    return;
+  }
+
   checkAllTabsGuard(cfg, opts.allowProtected);
   const res = await brokerRpc(
     brokerOptsFor(cfg, { cdpUrl: opts.cdpUrl, idleTimeoutMs: opts.idleTimeoutMs ?? cfg.idleTimeoutMs }),
@@ -1639,35 +1983,100 @@ async function cmdEndpoint(argv) {
     }
     profileDir = profile.dir;
     profileName = profile.name;
-    session = session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+    const wantsExistingTab = Boolean(opts.tab || opts.tabMatch);
+    const bridge = await resolveProfileBridge(cfg, profile, opts, { requireOnline: wantsExistingTab });
     const color = opts.color || lookupSessionColor(profile, cfg);
-    let didAttach = false;
-    if (!sessionIsOpen(cfg, session)) {
-      await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
-        if (!sessionIsOpen(cfg, session)) {
-          attachExtensionSession(cfg, profile, {
-            session,
-            color,
-            background: opts.background ?? cfg.background,
-            interactive: opts.interactive,
-            resume: opts.resume,
-            noTabGroup: opts.noTabGroup,
-            idleTimeoutMs,
-            suppressBeforeunload: opts.suppressBeforeunload ?? cfg.suppressBeforeunload,
-            closeTabsOnDisconnect: shouldCloseTabsOnDisconnect(opts),
-          });
-          didAttach = true;
-        }
+
+    if (bridge && wantsExistingTab) {
+      if (opts.keepOpen === false) {
+        die("refusing --close-on-stop when attaching an existing tab (existing user tabs are never auto-closed)");
+      }
+      mode = "bridge-tab";
+      const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+        tab: opts.tab,
+        match: opts.tabMatch,
+        background: opts.background ?? cfg.background,
       });
+      cdpUrl = proxy.wsUrl;
+      target = proxy.target;
+      session = opts.session || defaultBridgeTabSessionName(profile, proxy.target.tabId, { sharedSession: opts.sharedSession });
+      if (!sessionIsOpen(cfg, session)) {
+        await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
+          if (!sessionIsOpen(cfg, session)) {
+            attachCdpSession(cfg, { session, idleTimeoutMs, cdpUrl });
+          }
+        });
+      }
+      recordConversationSession(cfg, {
+        session,
+        mode: "bridge-tab",
+        profileDir,
+        profileName,
+        bridgeSocket: bridge.socketPath,
+        keepOpenOverride: true,
+      });
+    } else if (bridge) {
+      mode = "bridge-session";
+      session = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+      let didAttach = false;
+      if (!sessionIsOpen(cfg, session)) {
+        await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
+          if (!sessionIsOpen(cfg, session)) {
+            const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+              create: true,
+              url: "about:blank",
+              session,
+              color,
+              tabGroup: !opts.noTabGroup,
+              background: opts.background ?? cfg.background,
+              closeOnDisconnect: shouldCloseTabsOnDisconnect(opts),
+            });
+            cdpUrl = proxy.wsUrl;
+            target = proxy.target;
+            attachCdpSession(cfg, { session, idleTimeoutMs, cdpUrl });
+            didAttach = true;
+          }
+        });
+      }
+      recordConversationSession(cfg, {
+        session,
+        mode: "bridge-session",
+        profileDir,
+        profileName,
+        bridgeSocket: bridge.socketPath,
+        keepOpenOverride: opts.keepOpen,
+      });
+      if (didAttach) maybeEmitHookNotice(cfg);
+    } else {
+      session = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
+      let didAttach = false;
+      if (!sessionIsOpen(cfg, session)) {
+        await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
+          if (!sessionIsOpen(cfg, session)) {
+            attachExtensionSession(cfg, profile, {
+              session,
+              color,
+              background: opts.background ?? cfg.background,
+              interactive: opts.interactive,
+              resume: opts.resume,
+              noTabGroup: opts.noTabGroup,
+              idleTimeoutMs,
+              suppressBeforeunload: opts.suppressBeforeunload ?? cfg.suppressBeforeunload,
+              closeTabsOnDisconnect: shouldCloseTabsOnDisconnect(opts),
+            });
+            didAttach = true;
+          }
+        });
+      }
+      recordConversationSession(cfg, {
+        session,
+        mode: "session",
+        profileDir,
+        profileName,
+        keepOpenOverride: opts.keepOpen,
+      });
+      if (didAttach) maybeEmitHookNotice(cfg);
     }
-    recordConversationSession(cfg, {
-      session,
-      mode: "session",
-      profileDir,
-      profileName,
-      keepOpenOverride: opts.keepOpen,
-    });
-    if (didAttach) maybeEmitHookNotice(cfg);
   }
 
   const all = listOpenSessions(cfg, { all: true });
@@ -1729,17 +2138,24 @@ async function cmdDetach(argv) {
     session = defaultSessionName(profile, { sharedSession: opts.sharedSession });
   }
 
-  const mode = opts.allTabs ? "all-tabs" : recordedSessionMode(cfg, session, process.cwd());
-  if (mode === "all-tabs" && opts.closeTabs) {
+  const rec = findRecordedSession(cfg, session, process.cwd());
+  const mode = opts.allTabs ? "all-tabs" : rec?.mode || recordedSessionMode(cfg, session, process.cwd());
+  if (isProtectedTabMode(mode) && opts.closeTabs) {
     die(
-      `refusing --close-tabs on all-tabs CDP session '${session}' (would risk closing user tabs); detach without --close-tabs or close specific tabs via 'pw-chrome tab-close <id>'`
+      `refusing --close-tabs on ${mode} session '${session}' (would risk closing user tabs); detach without --close-tabs or close specific tabs via 'pw-chrome tab-close <id>'`
     );
   }
 
   requirePlaywrightCli(cfg);
   const args = [`-s=${session}`, "detach"];
-  if (opts.closeTabs) args.push("--close-tabs");
+  if (opts.closeTabs && mode === "session") args.push("--close-tabs");
   const res = runPwCli(cfg, args, { inherit: true });
+  if (mode === "bridge-session" && opts.closeTabs && rec?.bridge_socket) {
+    await bridgeRpc({ socketPath: rec.bridge_socket }, "POST", "/session-close", {
+      session,
+      closeTabs: true,
+    }).catch(() => {});
+  }
   removeConversationSession(cfg, session);
   if (opts.stopBroker) {
     const bOpts = brokerOptsFor(cfg, { cdpUrl: opts.cdpUrl });
@@ -1748,7 +2164,7 @@ async function cmdDetach(argv) {
   process.exitCode = res.status;
 }
 
-function cleanupConversationDir(cfg, convDir, { closeOverride = null, quiet = false } = {}) {
+async function cleanupConversationDir(cfg, convDir, { closeOverride = null, quiet = false } = {}) {
   if (!fs.existsSync(convDir)) return;
   let files = [];
   try {
@@ -1765,8 +2181,8 @@ function cleanupConversationDir(cfg, convDir, { closeOverride = null, quiet = fa
       rec = JSON.parse(fs.readFileSync(recPath, "utf8"));
     } catch {}
     if (rec?.session && rec?.cwd && fs.existsSync(rec.cwd) && hasPwCli) {
-      const isAllTabs = rec.mode === "all-tabs";
-      const shouldClose = isAllTabs
+      const protectedTab = isProtectedTabMode(rec.mode);
+      const shouldClose = protectedTab
         ? false
         : closeOverride !== null
           ? closeOverride
@@ -1780,8 +2196,14 @@ function cleanupConversationDir(cfg, convDir, { closeOverride = null, quiet = fa
           );
         }
         const args = [`-s=${rec.session}`, "detach"];
-        if (shouldClose) args.push("--close-tabs");
+        if (shouldClose && rec.mode === "session") args.push("--close-tabs");
         runPwCli(cfg, args, { cwd: rec.cwd });
+      }
+      if (rec.mode === "bridge-session" && shouldClose && rec.bridge_socket) {
+        await bridgeRpc({ socketPath: rec.bridge_socket }, "POST", "/session-close", {
+          session: rec.session,
+          closeTabs: true,
+        }).catch(() => {});
       }
     }
     try {
@@ -1819,16 +2241,16 @@ async function cmdCleanup(argv) {
     const convRoot = path.join(cfg.paths.stateDir, "conversations");
     if (fs.existsSync(convRoot)) {
       for (const name of fs.readdirSync(convRoot)) {
-        cleanupConversationDir(cfg, path.join(convRoot, name), { closeOverride });
+        await cleanupConversationDir(cfg, path.join(convRoot, name), { closeOverride });
       }
     }
     const open = (listOpenSessions(cfg).browsers || []).filter((b) => b.status === "open");
     for (const b of open) {
       const mode = recordedSessionMode(cfg, b.name, process.cwd());
-      const shouldClose = mode === "all-tabs" ? false : closeOverride !== null ? closeOverride : true;
+      const shouldClose = isProtectedTabMode(mode) ? false : closeOverride !== null ? closeOverride : true;
       console.error(`pw-chrome: detaching current-workspace session '${b.name}'`);
       const args = [`-s=${b.name}`, "detach"];
-      if (shouldClose) args.push("--close-tabs");
+      if (shouldClose && mode === "session") args.push("--close-tabs");
       runPwCli(cfg, args);
     }
     await stopAllBrokers(cfg.paths.stateDir);
@@ -1837,7 +2259,7 @@ async function cmdCleanup(argv) {
 
   const targetConv = convId || conversationRawId();
   if (!targetConv) die("no active conversation ID; pass --conversation ID or --all");
-  cleanupConversationDir(cfg, convDirFor(cfg.paths.stateDir, targetConv), { closeOverride });
+  await cleanupConversationDir(cfg, convDirFor(cfg.paths.stateDir, targetConv), { closeOverride });
 }
 
 function emitStopHookOk(runtime) {
@@ -1903,7 +2325,7 @@ async function cmdStopHook(argv) {
     const cfg = loadConfig();
     const convDir = convDirFor(cfg.paths.stateDir, convId);
     if (fs.existsSync(convDir)) {
-      cleanupConversationDir(cfg, convDir, { quiet: true });
+      await cleanupConversationDir(cfg, convDir, { quiet: true });
     }
   } catch {}
 
@@ -2031,6 +2453,29 @@ async function cmdConfigure(argv) {
         i = r.next;
         break;
       }
+      case "--profile":
+      case "-p": {
+        const r = takeValue(argv, i, name);
+        opts.profileFlag = r.val;
+        i = r.next;
+        break;
+      }
+      case "--driver": {
+        const r = takeValue(argv, i, name);
+        const drv = r.val.toLowerCase();
+        if (!["auto", "bridge", "playwright-ext"].includes(drv)) {
+          die(`invalid --driver '${r.val}' (expected: auto, bridge, playwright-ext)`);
+        }
+        opts.driver = drv;
+        i = r.next;
+        break;
+      }
+      case "--group": {
+        const r = takeValue(argv, i, name);
+        opts.group = r.val;
+        i = r.next;
+        break;
+      }
       case "--browser": {
         const r = takeValue(argv, i, name);
         const b = ensureSingleLine(name, r.val).toLowerCase();
@@ -2140,6 +2585,170 @@ async function cmdConfigure(argv) {
   process.stdout.write(serialized);
 }
 
+async function cmdBridge(argv) {
+  const [action, ...rest] = argv;
+  if (!action || action === "-h" || action === "--help") {
+    console.log(`Usage: pw-chrome bridge <install|status|path|bind|uninstall> [options]
+
+Subcommands:
+  install   [--browser CH] [--user-data-dir DIR] [--extra-extension-id ID] [--json]
+            Copy bundled MV3 extension to stable local path and register Chrome Native Messaging host.
+  status    [--browser CH] [--json]
+            Show bridge install status and all currently online Chrome profile bridges.
+  path      Print the unpacked extension directory path for chrome://extensions Load unpacked.
+  bind      <profile> [--bridge-id ID] [--browser CH] [--user-data-dir DIR]
+            Explicitly bind an online bridge instance to a Chrome profile.
+  uninstall [--browser CH]
+            Remove pw-chrome Native Messaging host manifest, launcher, and copied extension dir.`);
+    return;
+  }
+
+  let browser = "";
+  let userDataDir = "";
+  let jsonOut = false;
+  let bridgeId = "";
+  const extraIds = [];
+  const positionals = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--json") {
+      jsonOut = true;
+      continue;
+    }
+    if (!a.startsWith("-")) {
+      positionals.push(a);
+      continue;
+    }
+    const name = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+    switch (name) {
+      case "--browser": {
+        const r = takeValue(rest, i, name);
+        browser = r.val;
+        i = r.next;
+        break;
+      }
+      case "--user-data-dir": {
+        const r = takeValue(rest, i, name);
+        userDataDir = r.val;
+        i = r.next;
+        break;
+      }
+      case "--extra-extension-id": {
+        const r = takeValue(rest, i, name);
+        extraIds.push(r.val.trim());
+        i = r.next;
+        break;
+      }
+      case "--bridge-id": {
+        const r = takeValue(rest, i, name);
+        bridgeId = r.val.trim();
+        i = r.next;
+        break;
+      }
+      default:
+        die(`unknown bridge option: ${a}`);
+    }
+  }
+
+  const cfg = loadConfig({ browserOverride: browser, userDataDirOverride: userDataDir });
+
+  if (action === "path") {
+    console.log(path.join(cfg.paths.dataDir, "extension"));
+    return;
+  }
+
+  if (action === "install") {
+    const meta = installBridge({
+      browser: cfg.browser,
+      userDataDir: cfg.userDataDir,
+      stateDir: cfg.paths.stateDir,
+      dataDir: cfg.paths.dataDir,
+      extraExtensionIds: extraIds,
+    });
+    if (jsonOut) {
+      console.log(JSON.stringify(meta, null, 2));
+      return;
+    }
+    console.log(`installed pw-chrome Native Messaging bridge (${meta.hostName})`);
+    console.log(`  extension_id:  ${meta.extensionId}`);
+    console.log(`  extension_dir: ${meta.extensionDir}`);
+    console.log(`  manifest:      ${meta.manifestPath}`);
+    console.log(`  native_host:   ${meta.launcherPath}`);
+    console.log("");
+    console.log("Next step (once per Chrome profile):");
+    console.log("  1. Open chrome://extensions in the target Chrome profile");
+    console.log("  2. Enable 'Developer mode' (top-right)");
+    console.log(`  3. Click 'Load unpacked' and select: ${meta.extensionDir}`);
+    console.log("  4. Verify connection with: pw-chrome bridge status");
+    return;
+  }
+
+  if (action === "uninstall") {
+    const out = uninstallBridge({ browser: cfg.browser, dataDir: cfg.paths.dataDir });
+    if (jsonOut) {
+      console.log(JSON.stringify(out, null, 2));
+    } else if (out.removed.length === 0) {
+      console.log("pw-chrome Native Bridge is already absent.");
+    } else {
+      for (const p of out.removed) console.log(`removed: ${p}`);
+    }
+    return;
+  }
+
+  if (action === "status") {
+    const st = bridgeInstallStatus({ browser: cfg.browser, dataDir: cfg.paths.dataDir });
+    const online = await listLiveBridges(cfg.paths.stateDir);
+    const payload = { ...st, online };
+    if (jsonOut) {
+      console.log(JSON.stringify(payload, null, 2));
+      return;
+    }
+    console.log(`pw-chrome Native Bridge: ${st.installed ? "installed" : "not installed"}`);
+    console.log(`  host_name:     ${st.hostName}`);
+    console.log(`  extension_id:  ${st.extensionId}`);
+    console.log(`  extension_dir: ${st.extensionDir} (${st.extensionExists ? "present" : "missing"})`);
+    console.log(`  manifest:      ${st.manifestPath} (${st.manifestExists ? "present" : "missing"})`);
+    console.log(`  online:        ${online.length} profile bridge(s)`);
+    for (const b of online) {
+      const label = b.profileDir ? `${b.profileName} (${b.profileDir})` : "(unbound)";
+      console.log(
+        `    - ${label} | pid=${b.pid} | id=${String(b.instanceId || "").slice(0, 8)} | attached=${b.attachedTabs || 0}${b.paused ? " [PAUSED]" : ""}`
+      );
+    }
+    return;
+  }
+
+  if (action === "bind") {
+    const targetQuery = positionals[0];
+    if (!targetQuery) die("usage: pw-chrome bridge bind <profile> [--bridge-id ID]");
+    const profiles = readChromeProfiles(cfg);
+    const profile = resolveProfile(targetQuery, cfg, profiles);
+    const online = await listLiveBridges(cfg.paths.stateDir);
+    if (online.length === 0) die("no online pw-chrome bridge instances found");
+    let chosen = null;
+    if (bridgeId) {
+      chosen = online.find((b) => String(b.instanceId || "").startsWith(bridgeId));
+      if (!chosen) die(`no online bridge matching --bridge-id '${bridgeId}'`);
+    } else if (online.length === 1) {
+      chosen = online[0];
+    } else {
+      const unbound = online.filter((b) => !b.profileDir);
+      if (unbound.length === 1) chosen = unbound[0];
+      else die(`multiple online bridges found; pass --bridge-id (<id> from 'pw-chrome bridge status')`);
+    }
+    const res = await bridgeRpc(chosen, "POST", "/bind", {
+      profileDir: profile.dir,
+      profileName: profile.name,
+    });
+    if (jsonOut) console.log(JSON.stringify(res, null, 2));
+    else console.log(`bound bridge ${String(chosen.instanceId).slice(0, 8)} -> ${profile.name} (${profile.dir})`);
+    return;
+  }
+
+  die(`unknown bridge subcommand: ${action} (expected: install, status, path, bind, uninstall)`);
+}
+
 async function cmdDoctor(argv) {
   let jsonOut = false;
   let browser = "";
@@ -2180,11 +2789,18 @@ async function cmdDoctor(argv) {
 
   let profiles = [];
   let profileError = "";
+  const liveBridges = await listLiveBridges(cfg.paths.stateDir);
+  const bridgeByDir = new Map(
+    liveBridges.filter((b) => b.profileDir).map((b) => [b.profileDir.toLowerCase(), b])
+  );
+  const bridgeSt = bridgeInstallStatus({ browser: cfg.browser, dataDir: cfg.paths.dataDir });
   try {
     const tokens = readTokensMap(cfg.paths.tokensFile, { warnPerms: false });
     profiles = readChromeProfiles(cfg).map((p) => ({
       dir: p.dir,
       name: p.name,
+      bridge_installed: p.bridgeInstalled,
+      bridge_online: bridgeByDir.has(p.dir.toLowerCase()),
       extension_installed: p.extensionInstalled,
       token_set: Boolean(lookupToken(tokens, p)),
       protected: isProtectedProfile(p, cfg),
@@ -2203,8 +2819,10 @@ async function cmdDoctor(argv) {
   const activeRuntime = detectActiveAgentRuntime();
   const activeAgentHook = activeRuntime ? checkAgentStopHook(activeRuntime) : null;
 
-  const readyProfiles = profiles.filter((p) => p.extension_installed && p.token_set && !p.protected);
-  const ready = Boolean(pwCliPath) && (readyProfiles.length > 0 || rdAvail);
+  const readyProfiles = profiles.filter(
+    (p) => !p.protected && (p.bridge_online || (p.extension_installed && p.token_set))
+  );
+  const ready = Boolean(pwCliPath) && (readyProfiles.length > 0 || liveBridges.length > 0 || rdAvail);
 
   const report = {
     readiness: ready ? "READY" : "NOT_READY",
@@ -2224,6 +2842,22 @@ async function cmdDoctor(argv) {
     local_config_file: { path: cfg.paths.localConfigFile, exists: fs.existsSync(cfg.paths.localConfigFile) },
     tokens_file: { path: cfg.paths.tokensFile, exists: tokensExists, mode: tokensMode },
     active_agent_hook: activeAgentHook,
+    native_bridge: {
+      installed: bridgeSt.installed,
+      host_name: BRIDGE_HOST_NAME,
+      extension_id: BRIDGE_EXT_ID,
+      extension_dir: bridgeSt.extensionDir,
+      manifest_path: bridgeSt.manifestPath,
+      online_count: liveBridges.length,
+      online: liveBridges.map((b) => ({
+        pid: b.pid,
+        instance_id: b.instanceId,
+        profile_dir: b.profileDir,
+        profile_name: b.profileName,
+        attached_tabs: b.attachedTabs || 0,
+        paused: Boolean(b.paused),
+      })),
+    },
     all_tabs: {
       available: rdAvail,
       allow_all_tabs: cfg.allowAllTabs,
@@ -2255,22 +2889,27 @@ async function cmdDoctor(argv) {
     );
   }
   console.log(
+    `native-bridge: ${bridgeSt.installed ? "installed" : "not installed"} (online=${liveBridges.length}, ext_id=${BRIDGE_EXT_ID})`
+  );
+  console.log(
     `all-tabs (CDP): ${rdAvail ? "available" : "unavailable"} (allow_all_tabs=${cfg.allowAllTabs}, broker=${bStat ? `running pid=${bStat.pid}` : "stopped"})`
   );
   if (profileError) {
     console.log(`profiles: error (${profileError})`);
   } else {
     const extCount = profiles.filter((p) => p.extension_installed).length;
+    const bridgeCount = profiles.filter((p) => p.bridge_online).length;
     const protCount = profiles.filter((p) => p.protected).length;
     console.log(
-      `profiles: total=${profiles.length}, ext=${extCount}, ready=${readyProfiles.length} (${readyProfiles.map((p) => p.name).join(", ") || "none"}), protected=${protCount}`
+      `profiles: total=${profiles.length}, bridge_online=${bridgeCount}, ext=${extCount}, ready=${readyProfiles.length} (${readyProfiles.map((p) => p.name).join(", ") || "none"}), protected=${protCount}`
     );
     for (const p of profiles) {
       const tags = [];
       if (p.protected) tags.push("PROTECTED");
       if (p.is_default) tags.push("DEFAULT");
+      const bLabel = p.bridge_online ? "online" : p.bridge_installed ? "installed" : "no";
       console.log(
-        `  - ${p.dir} (${p.name}): ext=${p.extension_installed ? "yes" : "no"}, token=${p.token_set ? "set" : "missing"}${tags.length ? `, ${tags.join(", ")}` : ""}`
+        `  - ${p.dir} (${p.name}): bridge=${bLabel}, ext=${p.extension_installed ? "yes" : "no"}, token=${p.token_set ? "set" : "missing"}${tags.length ? `, ${tags.join(", ")}` : ""}`
       );
     }
   }
@@ -2294,6 +2933,7 @@ Commands:
   configure   [--default-profile P] [--protect P] [--unprotect P] [--allow-all-tabs BOOL] [--write]
   install     [--bin-dir DIR]
   uninstall   [--bin-dir DIR]
+  bridge      <install|status|path|bind|uninstall> [options]
   attach      <profile|@all> [options]
   run         <profile|@all> [options] [--] <playwright-cli subcommand...>
   tabs        [--match STR] [--url STR] [--title STR] [--limit N] [--keep-query] [--json]
@@ -2313,8 +2953,10 @@ Common Options:
   --keep-open           Keep Session tabs open across turn-end stop-hook
   --close-on-stop       Close Session tabs on stop-hook (default for temp sessions; refused on @all)
   --allow-protected     Allow protected profile or @all access (aliases: --allow-personal, --allow-all-profiles)
-  --tab ID|IDX          Select single existing tab for @all Playwright commands
-  --tab-match STR       Select single existing tab matching title/URL substring for @all
+  --driver DRV          auto (default: prefer online Native Bridge) | bridge | playwright-ext
+  --profile/-p NAME     Target profile for tab-focus / tab-close / tab-new via Native Bridge
+  --tab ID|IDX          Select single existing tab (works on <profile> via Native Bridge or @all)
+  --tab-match STR       Select single existing tab matching title/URL substring
   --resume              Resume existing grey Tab Group in Session mode
   --interactive         Open Playwright Extension picker UI (skips tokens.env)
   --no-tab-group        Attach without creating a Tab Group
@@ -2342,6 +2984,8 @@ export async function main(argv = process.argv.slice(2)) {
       return cmdInstall(rest);
     case "uninstall":
       return cmdUninstall(rest);
+    case "bridge":
+      return cmdBridge(rest);
     case "attach":
       return cmdAttach(rest);
     case "run":

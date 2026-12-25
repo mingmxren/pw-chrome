@@ -1,0 +1,629 @@
+/**
+ * pw-chrome Bridge - Minimal auditable MV3 Service Worker.
+ *
+ * Connects to the local pw-chrome Native Messaging host (stdin/stdout pipe, no listening ports)
+ * to expose per-profile tab inspection/control, Tab Group session sandboxing, and on-demand
+ * single-tab chrome.debugger CDP relay without remote-debugging confirmation dialogs.
+ */
+
+const HOST_NAME = "io.mingmxren.pw_chrome";
+const STORAGE_KEY_INSTANCE = "pwChromeInstanceId";
+const STORAGE_KEY_BINDING = "pwChromeBinding";
+const STORAGE_KEY_PAUSED = "pwChromePaused";
+const SESSION_KEY_OWNED = "pwChromeOwnedSessions";
+
+const NON_DEBUGGABLE_SCHEMES = [
+  "chrome:",
+  "chrome-extension:",
+  "edge:",
+  "devtools:",
+  "view-source:",
+];
+const GROUP_COLORS = new Set([
+  "grey",
+  "blue",
+  "red",
+  "yellow",
+  "green",
+  "pink",
+  "purple",
+  "cyan",
+  "orange",
+]);
+
+let port = null;
+let connected = false;
+let lastError = "";
+let reconnectDelayMs = 1000;
+let reconnectTimer = null;
+
+let instanceId = "";
+let binding = null; // { profileDir, profileName }
+let paused = false;
+let availableProfiles = [];
+
+// tabId -> { targetInfo, attachedAt }
+const attachedTabs = new Map();
+// tabId -> sessionName (ONLY tabs created by pw-chrome sessions, never pre-existing user tabs)
+const ownedTabSession = new Map();
+// sessionName -> { groupId, color }
+const sessionGroups = new Map();
+// chunkId -> { total, received, parts }
+const incomingChunks = new Map();
+
+let groupQueue = Promise.resolve();
+
+function isDebuggableUrl(url) {
+  if (!url) return true;
+  return !NON_DEBUGGABLE_SCHEMES.some((scheme) => String(url).startsWith(scheme));
+}
+
+function enqueueGroupOp(fn) {
+  const next = groupQueue.then(() => retryOnTabDrag(fn));
+  groupQueue = next.catch(() => {});
+  return next;
+}
+
+async function retryOnTabDrag(action) {
+  for (const delay of [100, 200, 400, 800]) {
+    try {
+      return await action();
+    } catch (err) {
+      if (!String(err?.message || "").includes("user may be dragging a tab")) throw err;
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+  return await action();
+}
+
+function setTabBadge(tabId, active) {
+  const ops = active
+    ? [
+        chrome.action.setBadgeText({ tabId, text: "ON" }),
+        chrome.action.setBadgeBackgroundColor({ tabId, color: "#1a73e8" }),
+      ]
+    : [chrome.action.setBadgeText({ tabId, text: "" })];
+  Promise.all(ops).catch(() => {});
+}
+
+function setGlobalBadge() {
+  if (paused) {
+    chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#9aa0a6" }).catch(() => {});
+  } else if (connected) {
+    chrome.action.setBadgeText({ text: "" }).catch(() => {});
+  } else {
+    chrome.action.setBadgeText({ text: "!" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#d93025" }).catch(() => {});
+  }
+}
+
+async function persistOwnedState() {
+  try {
+    const ownedTabs = [...ownedTabSession.entries()];
+    const groups = [...sessionGroups.entries()];
+    await chrome.storage.session.set({
+      [SESSION_KEY_OWNED]: { ownedTabs, groups },
+    });
+  } catch {}
+}
+
+async function restoreState() {
+  const local = await chrome.storage.local.get([
+    STORAGE_KEY_INSTANCE,
+    STORAGE_KEY_BINDING,
+    STORAGE_KEY_PAUSED,
+  ]);
+  instanceId = local[STORAGE_KEY_INSTANCE] || crypto.randomUUID();
+  if (!local[STORAGE_KEY_INSTANCE]) {
+    await chrome.storage.local.set({ [STORAGE_KEY_INSTANCE]: instanceId });
+  }
+  binding = local[STORAGE_KEY_BINDING] || null;
+  paused = Boolean(local[STORAGE_KEY_PAUSED]);
+
+  try {
+    const sess = await chrome.storage.session.get(SESSION_KEY_OWNED);
+    const saved = sess[SESSION_KEY_OWNED];
+    if (saved && Array.isArray(saved.ownedTabs)) {
+      for (const [tid, sname] of saved.ownedTabs) ownedTabSession.set(tid, sname);
+    }
+    if (saved && Array.isArray(saved.groups)) {
+      for (const [sname, g] of saved.groups) sessionGroups.set(sname, g);
+    }
+  } catch {}
+
+  // Clean up any stale debugger attachments left over from a previous service worker run.
+  try {
+    const targets = await chrome.debugger.getTargets();
+    await Promise.all(
+      targets.map(async (t) => {
+        if (t.tabId !== undefined && t.attached) {
+          await chrome.debugger.detach({ tabId: t.tabId }).catch(() => {});
+          setTabBadge(t.tabId, false);
+        }
+      })
+    );
+  } catch {}
+}
+
+function sendToHost(msg) {
+  if (!port) return;
+  try {
+    port.postMessage(msg);
+  } catch (err) {
+    lastError = err?.message || String(err);
+  }
+}
+
+function scheduleReconnect() {
+  if (paused || reconnectTimer) return;
+  const delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectHost();
+  }, delay);
+}
+
+function disconnectHost() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (port) {
+    const p = port;
+    port = null;
+    try {
+      p.disconnect();
+    } catch {}
+  }
+  connected = false;
+  setGlobalBadge();
+}
+
+async function detachAllDebuggers() {
+  const tabIds = [...attachedTabs.keys()];
+  attachedTabs.clear();
+  await Promise.all(
+    tabIds.map(async (tabId) => {
+      await chrome.debugger.detach({ tabId }).catch(() => {});
+      setTabBadge(tabId, false);
+    })
+  );
+}
+
+function connectHost() {
+  if (paused || port) return;
+  try {
+    const p = chrome.runtime.connectNative(HOST_NAME);
+    port = p;
+    connected = true;
+    lastError = "";
+    setGlobalBadge();
+
+    p.onMessage.addListener((msg) => {
+      reconnectDelayMs = 1000;
+      void handleHostMessage(msg);
+    });
+
+    p.onDisconnect.addListener(() => {
+      const errMsg = chrome.runtime.lastError?.message || "";
+      if (port === p) {
+        port = null;
+        connected = false;
+        if (errMsg) lastError = errMsg;
+        setGlobalBadge();
+        void detachAllDebuggers();
+        scheduleReconnect();
+      }
+    });
+
+    sendToHost({
+      type: "hello",
+      extVersion: chrome.runtime.getManifest().version,
+      instanceId,
+      binding,
+      paused,
+      userAgent: navigator.userAgent,
+    });
+  } catch (err) {
+    port = null;
+    connected = false;
+    lastError = err?.message || String(err);
+    setGlobalBadge();
+    scheduleReconnect();
+  }
+}
+
+async function handleHostMessage(rawMsg) {
+  if (!rawMsg || typeof rawMsg !== "object") return;
+
+  let msg = rawMsg;
+  if (msg.type === "chunk") {
+    const { chunkId, index, total, data } = msg;
+    let entry = incomingChunks.get(chunkId);
+    if (!entry) {
+      entry = { total, received: 0, parts: new Array(total) };
+      incomingChunks.set(chunkId, entry);
+    }
+    if (entry.parts[index] === undefined) {
+      entry.parts[index] = data;
+      entry.received += 1;
+    }
+    if (entry.received < entry.total) return;
+    incomingChunks.delete(chunkId);
+    try {
+      msg = JSON.parse(entry.parts.join(""));
+    } catch {
+      return;
+    }
+  }
+
+  if (msg.type === "host.hello") {
+    if (Array.isArray(msg.availableProfiles)) {
+      availableProfiles = msg.availableProfiles;
+    }
+    if (msg.binding && msg.binding.profileDir) {
+      binding = {
+        profileDir: String(msg.binding.profileDir),
+        profileName: String(msg.binding.profileName || msg.binding.profileDir),
+      };
+      await chrome.storage.local.set({ [STORAGE_KEY_BINDING]: binding });
+    }
+    return;
+  }
+
+  if (msg.type !== "req") return;
+  const { id, method, params } = msg;
+  try {
+    const result = await dispatchRequest(method, params || {});
+    sendToHost({ type: "res", id, ok: true, result: result ?? {} });
+  } catch (err) {
+    sendToHost({
+      type: "res",
+      id,
+      ok: false,
+      error: parseCdpError(err),
+    });
+  }
+}
+
+function parseCdpError(err) {
+  const raw = err?.message || String(err);
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.message === "string") {
+      return { code: parsed.code, message: parsed.message };
+    }
+  } catch {}
+  return { message: raw };
+}
+
+async function moveTabIntoSessionGroup(tabId, sessionName, color) {
+  if (!sessionName) return null;
+  const safeColor = GROUP_COLORS.has(color) ? color : "blue";
+  return await enqueueGroupOp(async () => {
+    const tab = await chrome.tabs.get(tabId);
+    const existing = sessionGroups.get(sessionName);
+    let groupId = existing?.groupId;
+
+    if (groupId !== undefined) {
+      try {
+        const g = await chrome.tabGroups.get(groupId);
+        if (!g || g.windowId !== tab.windowId) groupId = undefined;
+      } catch {
+        groupId = undefined;
+      }
+    }
+
+    if (groupId === undefined) {
+      groupId = await chrome.tabs.group({
+        tabIds: [tabId],
+        createProperties: { windowId: tab.windowId },
+      });
+      await chrome.tabGroups.update(groupId, {
+        title: sessionName,
+        color: safeColor,
+      });
+    } else {
+      await chrome.tabs.group({ groupId, tabIds: [tabId] });
+      await chrome.tabGroups.update(groupId, { title: sessionName, color: safeColor });
+    }
+    sessionGroups.set(sessionName, { groupId, color: safeColor });
+    await persistOwnedState();
+    return groupId;
+  });
+}
+
+async function dispatchRequest(method, params) {
+  switch (method) {
+    case "ping":
+      return { ok: true, instanceId, binding, paused };
+
+    case "binding.set": {
+      binding = {
+        profileDir: String(params.profileDir || ""),
+        profileName: String(params.profileName || params.profileDir || ""),
+      };
+      await chrome.storage.local.set({ [STORAGE_KEY_BINDING]: binding });
+      return { binding };
+    }
+
+    case "tabs.list": {
+      const [tabs, groups] = await Promise.all([
+        chrome.tabs.query({}),
+        chrome.tabGroups.query({}).catch(() => []),
+      ]);
+      const groupById = new Map(groups.map((g) => [g.id, g]));
+      return {
+        tabs: tabs.map((t) => {
+          const grp = t.groupId >= 0 ? groupById.get(t.groupId) : null;
+          return {
+            tabId: t.id,
+            windowId: t.windowId,
+            windowIndex: t.index,
+            active: Boolean(t.active),
+            title: String(t.title || ""),
+            url: String(t.url || t.pendingUrl || ""),
+            discarded: Boolean(t.discarded),
+            groupId: t.groupId >= 0 ? t.groupId : null,
+            groupTitle: grp?.title || "",
+            groupColor: grp?.color || "",
+            attached: attachedTabs.has(t.id),
+            ownedBySession: ownedTabSession.get(t.id) || "",
+          };
+        }),
+      };
+    }
+
+    case "tabs.focus": {
+      const tabId = Number(params.tabId);
+      const tab = await chrome.tabs.update(tabId, { active: true });
+      if (tab?.windowId !== undefined) {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      return { tabId, windowId: tab?.windowId };
+    }
+
+    case "tabs.close": {
+      const ids = (Array.isArray(params.tabIds) ? params.tabIds : [params.tabId])
+        .map(Number)
+        .filter(Number.isFinite);
+      const closed = [];
+      for (const tabId of ids) {
+        try {
+          if (attachedTabs.has(tabId)) {
+            await chrome.debugger.detach({ tabId }).catch(() => {});
+            attachedTabs.delete(tabId);
+            setTabBadge(tabId, false);
+          }
+          await chrome.tabs.remove(tabId);
+          ownedTabSession.delete(tabId);
+          closed.push({ tabId, success: true });
+        } catch (err) {
+          closed.push({ tabId, success: false, error: err?.message || String(err) });
+        }
+      }
+      await persistOwnedState();
+      return { closed };
+    }
+
+    case "tabs.create": {
+      const createOpts = {
+        url: params.url || "about:blank",
+        active: Boolean(params.active),
+      };
+      const tab = await chrome.tabs.create(createOpts);
+      const session = params.session ? String(params.session) : "";
+      let groupId = null;
+      if (session) {
+        ownedTabSession.set(tab.id, session);
+        await persistOwnedState();
+        if (params.tabGroup !== false) {
+          groupId = await moveTabIntoSessionGroup(tab.id, session, params.color).catch(() => null);
+        }
+      }
+      return {
+        tabId: tab.id,
+        windowId: tab.windowId,
+        title: String(tab.title || ""),
+        url: String(tab.url || tab.pendingUrl || createOpts.url),
+        groupId,
+        ownedBySession: session,
+      };
+    }
+
+    case "session.closeTabs": {
+      const session = String(params.session || "");
+      if (!session) return { closed: [] };
+      const toClose = [];
+      for (const [tabId, owner] of ownedTabSession.entries()) {
+        if (owner === session) toClose.push(tabId);
+      }
+      const closed = [];
+      for (const tabId of toClose) {
+        if (attachedTabs.has(tabId)) {
+          await chrome.debugger.detach({ tabId }).catch(() => {});
+          attachedTabs.delete(tabId);
+          setTabBadge(tabId, false);
+        }
+        try {
+          await chrome.tabs.remove(tabId);
+          closed.push(tabId);
+        } catch {}
+        ownedTabSession.delete(tabId);
+      }
+      sessionGroups.delete(session);
+      await persistOwnedState();
+      return { closed };
+    }
+
+    case "session.orphanGroup": {
+      const session = String(params.session || "");
+      const grp = sessionGroups.get(session);
+      if (grp?.groupId !== undefined) {
+        await enqueueGroupOp(() =>
+          chrome.tabGroups.update(grp.groupId, { color: "grey" })
+        ).catch(() => {});
+      }
+      sessionGroups.delete(session);
+      for (const [tabId, owner] of ownedTabSession.entries()) {
+        if (owner === session) ownedTabSession.delete(tabId);
+      }
+      await persistOwnedState();
+      return { ok: true };
+    }
+
+    case "cdp.attach": {
+      const tabId = Number(params.tabId);
+      const tab = await chrome.tabs.get(tabId);
+      if (!isDebuggableUrl(tab.url || tab.pendingUrl || "")) {
+        throw new Error(`cannot attach debugger to restricted browser page: ${tab.url || tab.pendingUrl}`);
+      }
+      if (!attachedTabs.has(tabId)) {
+        await chrome.debugger.attach({ tabId }, "1.3");
+      }
+      const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo", {});
+      attachedTabs.set(tabId, { targetInfo, attachedAt: Date.now() });
+      setTabBadge(tabId, true);
+      return { tabId, targetInfo };
+    }
+
+    case "cdp.detach": {
+      const tabId = Number(params.tabId);
+      if (attachedTabs.has(tabId)) {
+        attachedTabs.delete(tabId);
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        setTabBadge(tabId, false);
+      }
+      return { ok: true };
+    }
+
+    case "cdp.send": {
+      const tabId = Number(params.tabId);
+      const target = params.cdpSessionId ? { tabId, sessionId: params.cdpSessionId } : { tabId };
+      return await chrome.debugger.sendCommand(target, params.method, params.params || {});
+    }
+
+    default:
+      throw new Error(`unknown bridge method: ${method}`);
+  }
+}
+
+// Forward debugger events and tab lifecycle events to the local native host.
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (source.tabId === undefined) return;
+  sendToHost({
+    type: "cdp.event",
+    tabId: source.tabId,
+    cdpSessionId: source.sessionId || "",
+    method,
+    params,
+  });
+});
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId === undefined) return;
+  attachedTabs.delete(source.tabId);
+  setTabBadge(source.tabId, false);
+  sendToHost({
+    type: "cdp.detached",
+    tabId: source.tabId,
+    reason,
+  });
+});
+
+// Inherit session Tab Group ownership for popup/window.open child tabs so no grey orphans leak.
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.openerTabId === undefined) return;
+  const owner = ownedTabSession.get(tab.openerTabId);
+  if (!owner) return;
+  ownedTabSession.set(tab.id, owner);
+  void persistOwnedState();
+  const grp = sessionGroups.get(owner);
+  if (grp) {
+    void moveTabIntoSessionGroup(tab.id, owner, grp.color).catch(() => {});
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  attachedTabs.delete(tabId);
+  if (ownedTabSession.delete(tabId)) {
+    void persistOwnedState();
+  }
+  sendToHost({ type: "tab.removed", tabId });
+});
+
+chrome.tabGroups.onRemoved.addListener((group) => {
+  for (const [session, entry] of sessionGroups.entries()) {
+    if (entry.groupId === group.id) {
+      sessionGroups.delete(session);
+      void persistOwnedState();
+    }
+  }
+});
+
+// Popup UI message channel.
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    switch (msg?.type) {
+      case "popup.getState":
+        return {
+          ok: true,
+          connected,
+          paused,
+          lastError,
+          instanceId,
+          binding,
+          availableProfiles,
+          attachedCount: attachedTabs.size,
+          ownedSessions: [...new Set(ownedTabSession.values())],
+          extensionId: chrome.runtime.id,
+        };
+      case "popup.setPaused":
+        paused = Boolean(msg.paused);
+        await chrome.storage.local.set({ [STORAGE_KEY_PAUSED]: paused });
+        if (paused) {
+          await detachAllDebuggers();
+          disconnectHost();
+        } else {
+          reconnectDelayMs = 1000;
+          connectHost();
+        }
+        return { ok: true, paused, connected };
+      case "popup.setBinding":
+        binding = {
+          profileDir: String(msg.profileDir || ""),
+          profileName: String(msg.profileName || msg.profileDir || ""),
+        };
+        await chrome.storage.local.set({ [STORAGE_KEY_BINDING]: binding });
+        sendToHost({ type: "binding.updated", binding });
+        return { ok: true, binding };
+      case "popup.detachAll":
+        await detachAllDebuggers();
+        return { ok: true };
+      default:
+        return { ok: false, error: "unknown popup message" };
+    }
+  })().then(sendResponse, (err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+  return true;
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void boot();
+});
+chrome.runtime.onInstalled.addListener(() => {
+  void boot();
+});
+
+let booted = false;
+async function boot() {
+  if (!booted) {
+    booted = true;
+    await restoreState();
+  }
+  if (!paused) connectHost();
+  setGlobalBadge();
+}
+
+void boot();

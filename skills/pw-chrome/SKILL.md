@@ -1,6 +1,6 @@
 ---
 name: pw-chrome
-description: 纯 Node.js 零外部依赖的本机 Chrome/Edge 自动化工具（基于 @playwright/cli），支持双模式：(1) Session Tab Group 模式（默认，Playwright Extension 多 Profile 强隔离、多会话并发、后台静默、受保护 Profile 护栏、--resume 续接与回合结束自动回收）；(2) All-Tabs CDP 模式（@all，内置零卡顿 CDP Broker + 单 Tab 过滤代理，毫秒级枚举/切焦点/开关浏览器内全部已有标签页，并仅对选中的 1 个 Tab 启用完整 Playwright 能力，永不自动关闭用户标签页）。Use when 需要操作带本机 Chrome/Edge 登录态的网页、查看或操控 Chrome 中已打开的任意标签页、多账号并行/切换、复杂 UI 回归，或首次配置 pw-chrome / 排查扩展、Token、远程调试问题。不用于无需本机登录态的公开页面预览或无头浏览器。
+description: 纯 Node.js 零外部依赖的本机 Chrome/Edge 自动化工具（基于 @playwright/cli），支持三种互补连接驱动：(1) Native Messaging Bridge（内置极简 MV3 扩展 + stdio 管道，免 tokens.env、永久免弹窗、单 Profile 硬隔离、毫秒枚举并静默接管该 Profile 全部已有 Tab + 临时任务彩色标签组自动回收）；(2) 微软 Playwright Extension（Session Tab Group 模式，商店可装）；(3) All-Tabs CDP 模式（@all，内置零卡顿 CDP Broker + 单 Tab 过滤代理，免扩展直连全浏览器已有标签页）。Use when 需要操作带本机 Chrome/Edge 登录态的网页、查看或操控 Chrome 中已打开的任意标签页、多账号并行/切换、复杂 UI 回归，或首次配置 pw-chrome / 安装内置扩展桥接 / 排查 Token 与远程调试问题。不用于无需本机登录态的公开页面预览或无头浏览器。
 ---
 
 # pw-chrome
@@ -9,12 +9,13 @@ description: 纯 Node.js 零外部依赖的本机 Chrome/Edge 自动化工具（
 
 优先调用 `PATH` 中的 `pw-chrome`；未安装 launcher 时直接运行 `node "$S/pw-chrome.mjs"`。
 
-## 两种模式如何选择
+## 模式与驱动如何选择
 
-| 模式 | 入口 | 适用场景 | 隔离与收尾 |
-| --- | --- | --- | --- |
-| **Session Tab Group（默认）** | `pw-chrome run <profile> --session=<slug> ...` | 日常自动化、多账号隔离、后台静默操作、自动回收临时页 | Playwright Extension 单 Profile 强隔离；默认受保护 Profile 护栏；支持 `--resume` 续接灰色标签组、`--interactive` 挑页 |
-| **All-Tabs CDP（全浏览器已有 Tab）** | `pw-chrome tabs` / `pw-chrome run @all --tab=<id> ...` | 查看、搜索、切焦点、关闭或操控 Chrome 中**已打开的任意标签页** | 内置零卡顿 CDP Broker（不发全局 `setAutoAttach`）；**跨全浏览器所有 Profile**；`detach` 与 `stop-hook` **永不自动关闭任何标签页** |
+| 能力 / 入口 | 适用场景 | 隔离与收尾 |
+| --- | --- | --- |
+| **Native Bridge（推荐，内置 MV3 扩展）** `pw-chrome tabs <profile>` / `pw-chrome run <profile> [--tab=<id>]` | 单 Profile 内**永久免弹窗 + 零 `tokens.env`**，既可毫秒查/管并静默接管该 Profile 全部已有 Tab，又可建彩色标签组跑临时任务 | 按 Profile 安装即硬隔离；通过 Chrome Native Messaging (`stdin/stdout`) 通信；接管已有 Tab 永不自动关闭，临时 Session 断连自动回收 |
+| **Playwright Extension（商店官方版）** `pw-chrome run <profile> --session=<slug> ...` | 企业策略禁用未打包扩展或已配置 `tokens.env` 时自动回退（当该 Profile 无在线 Native Bridge 时默认使用） | 微软官方扩展单 Profile 隔离；支持 `--resume`、`--interactive`；临时 Session 自动回收 |
+| **All-Tabs CDP（`@all`，免扩展）** `pw-chrome tabs` / `pw-chrome run @all --tab=<id> ...` | 未装任何扩展时快速查看、切焦点、关闭或操控全浏览器**已打开的任意标签页** | 内置零卡顿 CDP Broker（不发全局 `setAutoAttach`）；**跨全浏览器所有 Profile**；`detach` 与 `stop-hook` **永不自动关闭任何标签页** |
 
 ## Setup Gate
 
@@ -26,11 +27,21 @@ pw-chrome doctor   # 或 node "$S/pw-chrome.mjs" doctor
 
 - 返回 `READY` 直接使用；未就绪或需首次配置、多 Profile 规划、安装 `~/.local/bin/pw-chrome` 或配置 `Stop` Hook 时，阅读 [setup.md](references/setup.md)。
 
-## 模式 1：Session Tab Group（默认）
+## 模式 1：按 Profile 操控（自动优先 Native Bridge，否则回退微软扩展）
 
 1. **选 Profile 与有意义的 `--session`**
-   - 若未指定 Profile，先运行 `pw-chrome profiles` 查看 `DIR / NAME / EXT / TOKEN / GUARD / SESSION / STATUS`。
-   - 为当前任务起简短英文短横线 slug（如 `order-check`），全程复用同一个 `--session=<slug>`（直接作为 Chrome 标签组标题）。
+   - 若未指定 Profile，先运行 `pw-chrome profiles` 查看 `DIR / NAME / BRIDGE / EXT / TOKEN / GUARD / SESSION / STATUS`。
+   - 当目标 Profile 显示 `BRIDGE=online` 时，自动走内置 Native Bridge（免 `tokens.env`、免弹窗、不闪 `connect.html`）；也可用 `--driver=bridge` / `--driver=playwright-ext` 显式指定。
+   - **查看并静默接管该 Profile 已有标签页**（需 `BRIDGE=online`）：
+     ```bash
+     pw-chrome tabs <profile> [--match='rocketmq'] [--group=<name>] [--json]
+     pw-chrome tab-focus <tabId|idx> --profile <profile>
+     pw-chrome tab-close <tabId|idx> --profile <profile>
+     pw-chrome run <profile> --tab=<tabId|idx> snapshot
+     pw-chrome run <profile> --tab-match='rocketmq' eval 'document.title'
+     ```
+     接管已有 Tab 时自动开启单 Tab 过滤代理，绝不唤醒休眠页，且 `detach` / `stop-hook` **永不自动关闭用户已有页面**。
+   - 为临时自动化任务起简短英文短横线 slug（如 `order-check`），全程复用同一个 `--session=<slug>`（直接作为 Chrome 标签组标题）。
 2. **后台连接并执行**（乐观直连，未 attach 时自动加锁 attach）
    ```bash
    pw-chrome run <profile> --session=<slug> goto 'https://example.com/?a=1&b=2'
