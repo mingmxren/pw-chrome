@@ -64,6 +64,10 @@ const ownedTabSession = new Map();
 const sessionGroups = new Map();
 // sessionName -> SessionRecord (single source of truth for provenance, mode & TTL)
 const sessionMeta = new Map();
+// windowId -> { currentTabId, prevTabId } (for restoring active tab when a background session pops up target=_blank)
+const lastActiveTabByWindow = new Map();
+// popupTabId -> { restoreTabId, windowId, expiresAt } (handles onCreated firing before onActivated)
+const pendingBgRestore = new Map();
 // chunkId -> { total, received, parts }
 const incomingChunks = new Map();
 
@@ -270,6 +274,7 @@ function upsertSessionMeta(params = {}) {
     mode: effectiveMode,
     color,
     tabGroup: isExisting ? false : params.tabGroup !== undefined ? Boolean(params.tabGroup) : prev?.tabGroup !== false,
+    background: params.background !== undefined ? Boolean(params.background) : prev?.background !== false,
     closeOnExpire,
     closeOnDisconnect,
     agent: String(params.agent || prev?.agent || "cli"),
@@ -625,6 +630,11 @@ async function restoreState() {
   // Reconcile persisted sessionMeta with currently open tabs and sweep any expired ones.
   try {
     const openTabs = await chrome.tabs.query({});
+    for (const t of openTabs) {
+      if (t.active && t.windowId !== undefined && t.id !== undefined) {
+        lastActiveTabByWindow.set(t.windowId, { currentTabId: t.id, prevTabId: null });
+      }
+    }
     const openIds = new Set(openTabs.map((t) => t.id));
     let dirty = false;
     for (const [tid] of [...ownedTabSession.entries()]) {
@@ -1153,6 +1163,26 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   });
 });
 
+chrome.tabs.onActivated?.addListener((activeInfo) => {
+  if (!activeInfo || activeInfo.windowId === undefined || activeInfo.tabId === undefined) return;
+  const { tabId, windowId } = activeInfo;
+  const guard = pendingBgRestore.get(tabId);
+  if (guard) {
+    pendingBgRestore.delete(tabId);
+    if (guard.windowId === windowId && Date.now() <= guard.expiresAt && guard.restoreTabId !== tabId) {
+      void chrome.tabs.update(guard.restoreTabId, { active: true }).catch(() => {});
+      return;
+    }
+  }
+  const prev = lastActiveTabByWindow.get(windowId);
+  const prevTabId = prev && prev.currentTabId !== tabId ? prev.currentTabId : prev?.prevTabId ?? null;
+  lastActiveTabByWindow.set(windowId, { currentTabId: tabId, prevTabId });
+});
+
+chrome.windows.onRemoved?.addListener((windowId) => {
+  lastActiveTabByWindow.delete(windowId);
+});
+
 // Inherit session Tab Group ownership for popup/window.open child tabs (including cross-origin
 // or noopener popups that inherit groupId without openerTabId) so no grey orphans leak.
 chrome.tabs.onCreated.addListener((tab) => {
@@ -1168,6 +1198,33 @@ chrome.tabs.onCreated.addListener((tab) => {
     if (!owner) return;
     const meta = sessionMeta.get(owner);
     if (meta?.mode === "existing-tab") return;
+
+    // For background sessions, Chrome's native target="_blank"/window.open activates the new tab
+    // inside its window. Restore the user's previous active tab without touching OS window focus,
+    // unless the user was actively viewing the opener tab itself or the session is --foreground.
+    if (meta?.background !== false && tab.windowId !== undefined) {
+      const winState = lastActiveTabByWindow.get(tab.windowId);
+      const alreadyActivatedPopup = winState?.currentTabId === tab.id;
+      const restoreTabId = alreadyActivatedPopup ? winState?.prevTabId : winState?.currentTabId;
+      const shouldRestore =
+        Number.isFinite(restoreTabId) &&
+        restoreTabId !== tab.id &&
+        restoreTabId !== tab.openerTabId &&
+        ownedTabSession.get(restoreTabId) !== owner;
+      if (shouldRestore) {
+        if (alreadyActivatedPopup || tab.active) {
+          void chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
+        }
+        if (!alreadyActivatedPopup) {
+          pendingBgRestore.set(tab.id, {
+            restoreTabId,
+            windowId: tab.windowId,
+            expiresAt: Date.now() + 500,
+          });
+        }
+      }
+    }
+
     ownedTabSession.set(tab.id, owner);
     if (meta && !meta.tabIds.includes(tab.id)) {
       meta.tabIds.push(tab.id);
@@ -1192,6 +1249,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     if (bootPromise) await bootPromise;
     attachedTabs.delete(tabId);
+    pendingBgRestore.delete(tabId);
+    for (const st of lastActiveTabByWindow.values()) {
+      if (st.prevTabId === tabId) st.prevTabId = null;
+      if (st.currentTabId === tabId) st.currentTabId = st.prevTabId;
+    }
     const owned = ownedTabSession.get(tabId);
     let dirty = ownedTabSession.delete(tabId);
     for (const [sname, meta] of [...sessionMeta.entries()]) {

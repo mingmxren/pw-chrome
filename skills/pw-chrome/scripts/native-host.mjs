@@ -1116,6 +1116,7 @@ export class BridgeServer extends EventEmitter {
               mode,
               color: jsonBody.color || prev?.color || "",
               tabGroup: jsonBody.tabGroup !== false,
+              background: jsonBody.background !== false,
               closeOnDisconnect,
               tabId: created.tabId,
               tabIds: [...tabIds],

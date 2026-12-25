@@ -685,7 +685,9 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   let onMessageHandler = null;
   let onAlarmHandler = null;
   let onTabCreatedHandler = null;
+  let onTabActivatedHandler = null;
   let portMessageHandler = null;
+  const tabUpdateCalls = [];
 
   const mockChrome = {
     runtime: {
@@ -748,8 +750,14 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
         return t;
       },
       update: async (id, patch) => {
+        tabUpdateCalls.push({ id, patch });
         const t = tabs.get(id);
         if (!t) throw new Error(`no tab ${id}`);
+        if (patch.active) {
+          for (const x of tabs.values()) {
+            if (x.windowId === t.windowId) x.active = x.id === id;
+          }
+        }
         Object.assign(t, patch);
         return t;
       },
@@ -772,6 +780,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
         return gid;
       },
       onCreated: { addListener: (fn) => { onTabCreatedHandler = fn; } },
+      onActivated: { addListener: (fn) => { onTabActivatedHandler = fn; } },
       onRemoved: { addListener: () => {} },
     },
     tabGroups: {
@@ -786,6 +795,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     },
     windows: {
       update: async () => ({}),
+      onRemoved: { addListener: () => {} },
     },
     debugger: {
       getTargets: async () => [],
@@ -886,15 +896,61 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   await hostReq("cdp.attach", { tabId: 101, session: "bridge-tab-test-101" });
   await hostReq("cdp.send", { tabId: 101, method: "Runtime.evaluate", params: { expression: "1+1" } });
 
-  // 2b. Simulate window.open / <a target="_blank"> child tab created from temp-ui -> notifies host via session.tabCreated!
+  // 2b. Simulate window.open / <a target="_blank"> child tab created from background temp-ui:
+  // Order A: Chrome fires onActivated(popup) BEFORE onCreated(popup) while user is on tab 101 -> restores tab 101!
+  tabUpdateCalls.length = 0;
   const popupChild = { id: 301, windowId: 1, index: 3, active: true, title: "Popup", url: "https://example.com/child", openerTabId: created.tabId, groupId: -1, discarded: false, status: "complete" };
   tabs.set(301, popupChild);
+  onTabActivatedHandler({ tabId: 301, windowId: 1 });
   onTabCreatedHandler(popupChild);
   await new Promise((r) => setTimeout(r, 30));
   assert.ok(
     hostOutbox.some((m) => m.type === "session.tabCreated" && m.session === "temp-ui" && m.tabId === 301),
     "tabs.onCreated for popup child must emit session.tabCreated to host"
   );
+  assert.ok(
+    tabUpdateCalls.some((c) => c.id === 101 && c.patch.active === true),
+    "background popup child must restore user's previous active tab 101 (Order A: onActivated before onCreated)"
+  );
+  assert.equal(tabs.get(101).active, true);
+
+  // Order B: Chrome fires onCreated(popup2) BEFORE onActivated(popup2) -> pendingBgRestore catches onActivated and restores tab 101!
+  onTabActivatedHandler({ tabId: 101, windowId: 1 });
+  tabUpdateCalls.length = 0;
+  const popupChild2 = { id: 302, windowId: 1, index: 4, active: false, title: "Popup 2", url: "https://example.com/child2", openerTabId: created.tabId, groupId: -1, discarded: false, status: "complete" };
+  tabs.set(302, popupChild2);
+  onTabCreatedHandler(popupChild2);
+  await new Promise((r) => setTimeout(r, 20));
+  onTabActivatedHandler({ tabId: 302, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    tabUpdateCalls.some((c) => c.id === 101 && c.patch.active === true),
+    "background popup child must restore user's active tab 101 (Order B: onCreated before onActivated)"
+  );
+
+  // Guard 1: If user was actively viewing the opener tab itself, NEVER snap them back away from the popup!
+  onTabActivatedHandler({ tabId: created.tabId, windowId: 1 });
+  tabUpdateCalls.length = 0;
+  const popupChild3 = { id: 303, windowId: 1, index: 5, active: true, title: "User Click Popup", url: "https://example.com/child3", openerTabId: created.tabId, groupId: -1, discarded: false, status: "complete" };
+  tabs.set(303, popupChild3);
+  onTabActivatedHandler({ tabId: 303, windowId: 1 });
+  onTabCreatedHandler(popupChild3);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tabUpdateCalls.length, 0, "must NOT restore opener tab when user was actively viewing opener tab");
+
+  // Guard 2: --foreground session (background: false) must NEVER steal focus back from its popup!
+  onTabActivatedHandler({ tabId: 101, windowId: 1 });
+  const fgTab = await hostReq("tabs.create", { url: "https://fg.test", session: "fg-sess", color: "green", active: true });
+  await hostReq("session.upsert", { session: "fg-sess", mode: "keep-open", background: false, closeOnDisconnect: false, tabId: fgTab.tabId });
+  tabUpdateCalls.length = 0;
+  const fgPopup = { id: 304, windowId: 1, index: 6, active: true, title: "FG Popup", url: "https://fg.test/p", openerTabId: fgTab.tabId, groupId: -1, discarded: false, status: "complete" };
+  tabs.set(304, fgPopup);
+  onTabActivatedHandler({ tabId: 304, windowId: 1 });
+  onTabCreatedHandler(fgPopup);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tabUpdateCalls.length, 0, "foreground session popup must stay active");
+  await hostReq("session.closeTabs", { session: "fg-sess" });
+  onTabActivatedHandler({ tabId: 101, windowId: 1 });
 
   // 2c. cdp.attach on discarded/sleeping tab 102 wakes ONLY that tab via chrome.tabs.reload before attaching
   await hostReq("cdp.attach", { tabId: 102, session: "bridge-tab-test-102" });
