@@ -1,5 +1,5 @@
 /**
- * PW Browser Bridge (v0.2.0) - Auditable MV3 Service Worker.
+ * PW Browser Bridge (v0.2.1) - Auditable MV3 Service Worker.
  *
  * Connects to the local pw-chrome Native Messaging host (stdin/stdout pipe, no listening ports)
  * to expose per-profile tab inspection/control, Tab Group session sandboxing, session provenance

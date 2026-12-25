@@ -380,7 +380,7 @@ await test("extension lives at repo root (not inside skill), has v0.2.0 alarms +
   const manifestPath = path.join(repoRoot, "extension/manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "0.2.0");
+  assert.equal(manifest.version, "0.2.1");
   assert.ok(!manifest.host_permissions, "should not request host_permissions / <all_urls>");
   assert.ok(manifest.permissions.includes("debugger"));
   assert.ok(manifest.permissions.includes("nativeMessaging"));
@@ -1038,7 +1038,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     runtime: {
       id: hostMod.BRIDGE_EXT_ID,
       lastError: null,
-      getManifest: () => ({ version: "0.2.0" }),
+      getManifest: () => ({ version: "0.2.1" }),
       connectNative: () => ({
         postMessage: (m) => hostOutbox.push(m),
         disconnect: () => {},
