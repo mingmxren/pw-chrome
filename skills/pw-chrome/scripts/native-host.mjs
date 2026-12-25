@@ -263,6 +263,49 @@ export function isBridgeExtInstalledInProfile(profilePath, extIds = knownBridgeE
   return false;
 }
 
+function readLocalStateInfoCache(userDataDir) {
+  try {
+    const localState = JSON.parse(fs.readFileSync(path.join(userDataDir, "Local State"), "utf8"));
+    const cache = localState?.profile?.info_cache;
+    return cache && typeof cache === "object" ? cache : {};
+  } catch {
+    return {};
+  }
+}
+
+function listCandidateProfileDirs(userDataDir, infoCache = null, onError = null) {
+  const cache = infoCache || readLocalStateInfoCache(userDataDir);
+  let entries = [];
+  try {
+    entries = fs.readdirSync(userDataDir);
+  } catch (err) {
+    onError?.(`readdir(${userDataDir}): ${err.code || err.message}`);
+    return [];
+  }
+  const entrySet = new Set(entries);
+  const dirSet = new Set();
+  // Include all profile directories registered in Chrome Local State (handles custom --profile-directory=Test, etc.)
+  for (const key of Object.keys(cache)) {
+    if (entrySet.has(key)) dirSet.add(key);
+  }
+  // Always include standard Default / Profile N directories even if Local State is absent or delayed.
+  for (const e of entries) {
+    if (e === "Default" || /^Profile \d+$/.test(e)) dirSet.add(e);
+  }
+  const dirs = [...dirSet];
+  dirs.sort((a, b) => {
+    if (a === "Default") return -1;
+    if (b === "Default") return 1;
+    const aProf = /^Profile (\d+)$/.exec(a);
+    const bProf = /^Profile (\d+)$/.exec(b);
+    if (aProf && bProf) return Number.parseInt(aProf[1], 10) - Number.parseInt(bProf[1], 10);
+    if (aProf) return -1;
+    if (bProf) return 1;
+    return a.localeCompare(b);
+  });
+  return dirs;
+}
+
 export function findProfileDirByStorageProbe(userDataDir, extIds, needles, onError = null) {
   const validNeedles = (Array.isArray(needles) ? needles : [needles])
     .map((s) => String(s || "").trim())
@@ -270,14 +313,7 @@ export function findProfileDirByStorageProbe(userDataDir, extIds, needles, onErr
     .map((s) => Buffer.from(s, "utf8"));
   if (!userDataDir || validNeedles.length === 0) return "";
 
-  let entries = [];
-  try {
-    entries = fs.readdirSync(userDataDir);
-  } catch (err) {
-    onError?.(`readdir(${userDataDir}): ${err.code || err.message}`);
-    return "";
-  }
-  const dirs = entries.filter((e) => e === "Default" || /^Profile \d+$/.test(e));
+  const dirs = listCandidateProfileDirs(userDataDir, null, onError);
   const ids = Array.isArray(extIds) && extIds.length > 0 ? extIds : knownBridgeExtIds();
 
   for (const dir of dirs) {
@@ -313,23 +349,8 @@ export function findProfileDirByStorageProbe(userDataDir, extIds, needles, onErr
 
 export function readChromeProfileInfos(userDataDir, extIds = knownBridgeExtIds()) {
   if (!userDataDir || !fs.existsSync(userDataDir)) return [];
-  let infoCache = {};
-  try {
-    const localState = JSON.parse(fs.readFileSync(path.join(userDataDir, "Local State"), "utf8"));
-    infoCache = localState?.profile?.info_cache || {};
-  } catch {}
-  let entries = [];
-  try {
-    entries = fs.readdirSync(userDataDir);
-  } catch {
-    return [];
-  }
-  const dirs = entries.filter((e) => e === "Default" || /^Profile \d+$/.test(e));
-  dirs.sort((a, b) => {
-    if (a === "Default") return -1;
-    if (b === "Default") return 1;
-    return Number.parseInt(a.slice(8), 10) - Number.parseInt(b.slice(8), 10);
-  });
+  const infoCache = readLocalStateInfoCache(userDataDir);
+  const dirs = listCandidateProfileDirs(userDataDir, infoCache);
   return dirs.map((dir) => {
     const info = infoCache[dir] || {};
     const name = String(info.name || info.gaia_name || dir).trim() || dir;

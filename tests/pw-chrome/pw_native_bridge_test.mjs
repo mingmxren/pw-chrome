@@ -309,13 +309,17 @@ await test("findProfileDirByStorageProbe distinguishes multiple simultaneously i
       { dir: "Default", name: "Ming", bridgeInstalled: true },
       { dir: "Profile 1", name: "P1", bridgeInstalled: true },
       { dir: "Profile 14", name: "Test", bridgeInstalled: true },
+      { dir: "CustomTest", name: "CustomTest", bridgeInstalled: true },
     ]);
     const p1WalDir = path.join(userDataDir, "Profile 1", "Local Extension Settings", hostMod.BRIDGE_EXT_ID);
     const p14WalDir = path.join(userDataDir, "Profile 14", "Local Extension Settings", hostMod.BRIDGE_EXT_ID);
+    const customWalDir = path.join(userDataDir, "CustomTest", "Local Extension Settings", hostMod.BRIDGE_EXT_ID);
     fs.mkdirSync(p1WalDir, { recursive: true });
     fs.mkdirSync(p14WalDir, { recursive: true });
+    fs.mkdirSync(customWalDir, { recursive: true });
     fs.writeFileSync(path.join(p1WalDir, "000003.log"), Buffer.from('pwChromeProbe"nonce-profile-one-1111"'));
     fs.writeFileSync(path.join(p14WalDir, "000003.log"), Buffer.from('pwChromeProbe"nonce-profile-fourteen-2222"'));
+    fs.writeFileSync(path.join(customWalDir, "000003.log"), Buffer.from('pwChromeProbe"nonce-custom-dir-3333"'));
 
     assert.equal(
       hostMod.findProfileDirByStorageProbe(userDataDir, [hostMod.BRIDGE_EXT_ID], ["nonce-profile-one-1111"]),
@@ -325,6 +329,12 @@ await test("findProfileDirByStorageProbe distinguishes multiple simultaneously i
       hostMod.findProfileDirByStorageProbe(userDataDir, [hostMod.BRIDGE_EXT_ID], ["nonce-profile-fourteen-2222"]),
       "Profile 14"
     );
+    assert.equal(
+      hostMod.findProfileDirByStorageProbe(userDataDir, [hostMod.BRIDGE_EXT_ID], ["nonce-custom-dir-3333"]),
+      "CustomTest"
+    );
+    const infos = hostMod.readChromeProfileInfos(userDataDir, [hostMod.BRIDGE_EXT_ID]);
+    assert.ok(infos.some((p) => p.dir === "CustomTest" && p.bridgeInstalled === true));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
