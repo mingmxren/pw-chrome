@@ -4,6 +4,8 @@ check: lint test
 
 lint:
 	@node --check skills/pw-chrome/scripts/lib/ipc.mjs
+	@node --check skills/pw-chrome/scripts/lib/session.mjs
+	@node --check skills/pw-chrome/scripts/lib/browsers.mjs
 	@node --check skills/pw-chrome/scripts/native-host.mjs
 	@node --check skills/pw-chrome/scripts/pw-chrome.mjs
 	@node --check extension/background.js

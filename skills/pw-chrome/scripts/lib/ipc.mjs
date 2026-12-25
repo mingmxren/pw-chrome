@@ -1,5 +1,6 @@
 /**
- * lib/ipc.mjs - Zero-dependency local IPC, RFC 6455 WebSocket, and tab-matching helpers for pw-chrome.
+ * lib/ipc.mjs - Zero-dependency local IPC, chunked framing, RFC 6455 WebSocket,
+ * URL safety guards, and tab-matching helpers for pw-chrome.
  */
 
 import crypto from "node:crypto";
@@ -7,9 +8,11 @@ import { EventEmitter } from "node:events";
 import http from "node:http";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_PAYLOAD_BYTES = 256 * 1024 * 1024;
+const SLAB_COPY_THRESHOLD = 64 * 1024;
+
 export const DEFAULT_TEMP_TTL_MS = 15 * 60 * 1000;
 export const DEFAULT_KEEP_TTL_MS = 30 * 60 * 1000;
-export const DEFAULT_IDLE_TIMEOUT_MS = DEFAULT_TEMP_TTL_MS;
 
 export function parseDurationMs(raw, label = "duration") {
   const s = String(raw ?? "").trim().toLowerCase();
@@ -36,11 +39,112 @@ export function parseDurationMs(raw, label = "duration") {
 }
 
 // ---------------------------------------------------------------------------
+// O(N) Chunked Byte Buffer (Shared by RawWebSocket & NativeMessageDecoder)
+// ---------------------------------------------------------------------------
+
+/**
+ * Avoids O(N^2) repeated Buffer.concat() while waiting for large multi-chunk frames
+ * and prevents small trailing remainders from pinning multi-megabyte ArrayBuffers.
+ */
+export class ChunkBuffer {
+  constructor() {
+    this._chunks = [];
+    this._offset = 0; // byte offset into _chunks[0]
+    this.length = 0;
+  }
+
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buf.length === 0) return;
+    this._chunks.push(buf);
+    this.length += buf.length;
+  }
+
+  clear() {
+    this._chunks = [];
+    this._offset = 0;
+    this.length = 0;
+  }
+
+  peekBytes(count) {
+    if (count <= 0) return Buffer.alloc(0);
+    if (this.length < count) return null;
+    const first = this._chunks[0];
+    if (first.length - this._offset >= count) {
+      return first.subarray(this._offset, this._offset + count);
+    }
+    const out = Buffer.allocUnsafe(count);
+    let written = 0;
+    let chunkIdx = 0;
+    let off = this._offset;
+    while (written < count) {
+      const c = this._chunks[chunkIdx];
+      const avail = c.length - off;
+      const take = Math.min(avail, count - written);
+      c.copy(out, written, off, off + take);
+      written += take;
+      chunkIdx++;
+      off = 0;
+    }
+    return out;
+  }
+
+  consume(count) {
+    if (count <= 0) return Buffer.alloc(0);
+    if (this.length < count) return null;
+    const first = this._chunks[0];
+    const firstAvail = first.length - this._offset;
+    let out;
+    if (firstAvail >= count) {
+      out = Buffer.from(first.subarray(this._offset, this._offset + count));
+      this._offset += count;
+      if (this._offset >= first.length) {
+        this._chunks.shift();
+        this._offset = 0;
+      } else if (first.length >= SLAB_COPY_THRESHOLD && first.length - this._offset < SLAB_COPY_THRESHOLD / 4) {
+        this._chunks[0] = Buffer.from(first.subarray(this._offset));
+        this._offset = 0;
+      }
+    } else {
+      out = Buffer.allocUnsafe(count);
+      let written = 0;
+      while (written < count) {
+        const c = this._chunks[0];
+        const avail = c.length - this._offset;
+        const take = Math.min(avail, count - written);
+        c.copy(out, written, this._offset, this._offset + take);
+        written += take;
+        this._offset += take;
+        if (this._offset >= c.length) {
+          this._chunks.shift();
+          this._offset = 0;
+        } else if (c.length >= SLAB_COPY_THRESHOLD && c.length - this._offset < SLAB_COPY_THRESHOLD / 4) {
+          this._chunks[0] = Buffer.from(c.subarray(this._offset));
+          this._offset = 0;
+        }
+      }
+    }
+    this.length -= count;
+    return out;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Minimal Zero-Dependency RFC 6455 WebSocket Implementation (Client & Server)
 // ---------------------------------------------------------------------------
 
 function makeAcceptKey(secKey) {
   return crypto.createHash("sha1").update(String(secKey) + WS_GUID).digest("base64");
+}
+
+function truncateUtf8Bytes(str, maxBytes) {
+  const buf = Buffer.from(String(str || ""), "utf8");
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  // Back up over any UTF-8 continuation bytes (10xxxxxx) and incomplete lead byte.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end);
 }
 
 function encodeWsFrame(opcode, payloadBuf, maskPayload) {
@@ -86,6 +190,7 @@ function scheduleSocketDestroy(socket, delayMs = 150) {
     if (!socket.destroyed) socket.destroy();
   }, delayMs);
   t.unref?.();
+  socket.once("close", () => clearTimeout(t));
 }
 
 export class RawWebSocket extends EventEmitter {
@@ -94,15 +199,18 @@ export class RawWebSocket extends EventEmitter {
     this.socket = socket;
     this.isClient = isClient;
     this.closed = false;
-    this._chunks = [];
-    this._bufferedBytes = 0;
+    this._buf = new ChunkBuffer();
     this._fragOpcode = 0;
     this._fragParts = [];
+    this._fragBytes = 0;
 
     socket.setNoDelay(true);
     socket.on("data", (chunk) => this._onData(chunk));
     socket.on("error", (err) => {
-      if (!this.closed) this.emit("error", err);
+      if (!this.closed && this.listenerCount("error") > 0) {
+        this.emit("error", err);
+      }
+      this._markClosed(1006, err?.message || "");
     });
     socket.on("close", () => this._markClosed(1006, ""));
     socket.on("end", () => {
@@ -114,13 +222,8 @@ export class RawWebSocket extends EventEmitter {
     });
   }
 
-  destroy() {
-    if (!this.socket.destroyed) this.socket.destroy();
-    this._markClosed(1006, "destroyed");
-  }
-
   feed(head) {
-    if (head && head.length > 0) this._onData(head);
+    if (!this.closed && head && head.length > 0) this._onData(head);
   }
 
   send(text) {
@@ -128,14 +231,9 @@ export class RawWebSocket extends EventEmitter {
     this.socket.write(encodeWsFrame(0x1, Buffer.from(String(text), "utf8"), this.isClient));
   }
 
-  ping(data = Buffer.alloc(0)) {
-    if (this.closed || this.socket.destroyed) return;
-    this.socket.write(encodeWsFrame(0x9, data, this.isClient));
-  }
-
   close(code = 1000, reason = "") {
     if (this.closed) return;
-    const reasonBuf = Buffer.from(String(reason || ""), "utf8").subarray(0, 123);
+    const reasonBuf = truncateUtf8Bytes(reason, 123);
     const body = Buffer.allocUnsafe(2 + reasonBuf.length);
     body.writeUInt16BE(code, 0);
     reasonBuf.copy(body, 2);
@@ -152,28 +250,24 @@ export class RawWebSocket extends EventEmitter {
   _markClosed(code, reason) {
     if (this.closed) return;
     this.closed = true;
+    this._buf.clear();
+    this._fragOpcode = 0;
+    this._fragParts = [];
+    this._fragBytes = 0;
     this.emit("close", code, reason);
   }
 
   _onData(chunk) {
-    if (!chunk || chunk.length === 0) return;
-    this._chunks.push(chunk);
-    this._bufferedBytes += chunk.length;
+    if (this.closed || !chunk || chunk.length === 0) return;
+    this._buf.push(chunk);
     this._drain();
   }
 
-  _consumeBuffer() {
-    if (this._chunks.length === 1) return this._chunks[0];
-    const merged = Buffer.concat(this._chunks, this._bufferedBytes);
-    this._chunks = [merged];
-    return merged;
-  }
-
   _drain() {
-    while (this._bufferedBytes >= 2) {
-      const buf = this._consumeBuffer();
-      const b0 = buf[0];
-      const b1 = buf[1];
+    while (!this.closed && this._buf.length >= 2) {
+      const hdr2 = this._buf.peekBytes(2);
+      const b0 = hdr2[0];
+      const b1 = hdr2[1];
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
@@ -181,13 +275,13 @@ export class RawWebSocket extends EventEmitter {
       let offset = 2;
 
       if (payloadLen === 126) {
-        if (buf.length < 4) return;
-        payloadLen = buf.readUInt16BE(2);
+        if (this._buf.length < 4) return;
+        payloadLen = this._buf.peekBytes(4).readUInt16BE(2);
         offset = 4;
       } else if (payloadLen === 127) {
-        if (buf.length < 10) return;
-        const bigLen = buf.readBigUInt64BE(2);
-        if (bigLen > BigInt(256 * 1024 * 1024)) {
+        if (this._buf.length < 10) return;
+        const bigLen = this._buf.peekBytes(10).readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
           this.close(1009, "frame too large");
           return;
         }
@@ -195,32 +289,37 @@ export class RawWebSocket extends EventEmitter {
         offset = 10;
       }
 
+      // RFC 6455 section 5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+      if (opcode >= 0x8 && (!fin || payloadLen > 125)) {
+        this.close(1002, "invalid control frame");
+        return;
+      }
+
       const maskLen = masked ? 4 : 0;
       const frameLen = offset + maskLen + payloadLen;
-      if (buf.length < frameLen) return;
+      if (this._buf.length < frameLen) return;
 
+      const rawFrame = this._buf.consume(frameLen);
       let payload;
       if (masked) {
-        const mask = buf.subarray(offset, offset + 4);
+        const mask = rawFrame.subarray(offset, offset + 4);
         payload = Buffer.allocUnsafe(payloadLen);
         const dataStart = offset + 4;
         for (let i = 0; i < payloadLen; i++) {
-          payload[i] = buf[dataStart + i] ^ mask[i & 3];
+          payload[i] = rawFrame[dataStart + i] ^ mask[i & 3];
         }
       } else {
-        payload = Buffer.from(buf.subarray(offset, frameLen));
+        payload = rawFrame.subarray(offset, frameLen);
       }
 
-      const remaining = buf.subarray(frameLen);
-      this._chunks = remaining.length > 0 ? [remaining] : [];
-      this._bufferedBytes = remaining.length;
-
       if (opcode === 0x8) {
-        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
+        const validCode = payload.length >= 2;
+        const code = validCode ? payload.readUInt16BE(0) : payload.length === 1 ? 1002 : 1000;
         const reason = payload.length > 2 ? payload.subarray(2).toString("utf8") : "";
         if (!this.closed && !this.socket.destroyed) {
+          const replyBody = validCode ? payload.subarray(0, 2) : Buffer.alloc(0);
           try {
-            this.socket.write(encodeWsFrame(0x8, payload.subarray(0, 2), this.isClient));
+            this.socket.write(encodeWsFrame(0x8, replyBody, this.isClient));
           } catch {}
           this.socket.end();
           scheduleSocketDestroy(this.socket, 150);
@@ -247,14 +346,21 @@ export class RawWebSocket extends EventEmitter {
         } else {
           this._fragOpcode = opcode;
           this._fragParts = [payload];
+          this._fragBytes = payload.length;
         }
       } else if (opcode === 0x0 && this._fragOpcode !== 0) {
+        this._fragBytes += payload.length;
+        if (this._fragBytes > MAX_WS_PAYLOAD_BYTES) {
+          this.close(1009, "message too large");
+          return;
+        }
         this._fragParts.push(payload);
         if (fin) {
-          const full = Buffer.concat(this._fragParts);
+          const full = Buffer.concat(this._fragParts, this._fragBytes);
           const origOp = this._fragOpcode;
           this._fragOpcode = 0;
           this._fragParts = [];
+          this._fragBytes = 0;
           this.emit("message", origOp === 0x1 ? full.toString("utf8") : full);
         }
       }
@@ -319,7 +425,10 @@ export function wsConnect(wsUrl, { timeoutMs = 15000 } = {}) {
       settled = true;
       clearTimeout(timer);
       const ws = new RawWebSocket(socket, { isClient: true });
-      ws.feed(head);
+      if (head && head.length > 0) {
+        // Defer pipelined head frame until caller synchronously attaches listeners.
+        queueMicrotask(() => ws.feed(head));
+      }
       resolve(ws);
     });
 
@@ -357,18 +466,38 @@ export function wsAcceptUpgrade(req, socket, head) {
     ].join("\r\n")
   );
   const ws = new RawWebSocket(socket, { isClient: false });
-  ws.feed(head);
+  if (head && head.length > 0) {
+    // Defer pipelined head frame until caller registers message/close/error listeners.
+    queueMicrotask(() => ws.feed(head));
+  }
   return ws;
 }
 
 // ---------------------------------------------------------------------------
-// HTTP-over-Unix-Socket RPC & Tab Filtering Helpers
+// HTTP-over-Unix-Socket RPC & URL / Tab Helpers
 // ---------------------------------------------------------------------------
 
 export function unixRequest(socketPath, method, reqPath, body = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
-    const req = http.request(
+    let settled = false;
+    let req = null;
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const deadline = setTimeout(() => {
+      req?.destroy();
+      finish(new Error(`bridge request timeout (${method} ${reqPath})`));
+    }, timeoutMs);
+    deadline.unref?.();
+
+    req = http.request(
       {
         socketPath,
         method,
@@ -388,6 +517,10 @@ export function unixRequest(socketPath, method, reqPath, body = null, timeoutMs 
         res.on("data", (d) => {
           out += d;
         });
+        res.on("aborted", () => {
+          finish(new Error(`bridge response aborted (${method} ${reqPath})`));
+        });
+        res.on("error", (err) => finish(err));
         res.on("end", () => {
           let parsed;
           try {
@@ -396,49 +529,76 @@ export function unixRequest(socketPath, method, reqPath, body = null, timeoutMs 
             parsed = { ok: false, error: out || `HTTP ${res.statusCode}` };
           }
           if (res.statusCode && res.statusCode >= 400) {
-            reject(new Error(parsed.error || `bridge HTTP ${res.statusCode}`));
+            finish(new Error(parsed.error || `bridge HTTP ${res.statusCode}`));
           } else {
-            resolve(parsed);
+            finish(null, parsed);
           }
         });
       }
     );
     req.on("timeout", () => {
       req.destroy();
-      reject(new Error(`bridge request timeout (${method} ${reqPath})`));
+      finish(new Error(`bridge request timeout (${method} ${reqPath})`));
     });
-    req.on("error", reject);
+    req.on("error", (err) => finish(err));
     if (payload !== null) req.write(payload);
     req.end();
   });
 }
 
-export const NON_DEBUGGABLE_URL_PREFIXES = [
+export const RESTRICTED_PROTOCOLS = new Set([
   "chrome:",
   "chrome-extension:",
   "chrome-search:",
   "chrome-untrusted:",
+  "chrome-native:",
+  "chrome-error:",
+  "chrome-distiller:",
   "edge:",
   "devtools:",
   "view-source:",
-  "https://chrome.google.com/webstore",
-  "https://chromewebstore.google.com/",
-];
+  "isolated-app:",
+]);
 
 export function isDebuggableUrl(url) {
   if (!url) return true;
-  const s = String(url).trim().toLowerCase();
+  const s = String(url).trim();
   if (!s) return true;
-  return !NON_DEBUGGABLE_URL_PREFIXES.some((prefix) => s.startsWith(prefix));
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    const low = s.toLowerCase();
+    for (const proto of RESTRICTED_PROTOCOLS) {
+      if (low.startsWith(proto)) return false;
+    }
+    return true;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (RESTRICTED_PROTOCOLS.has(proto)) return false;
+  if (proto === "http:" || proto === "https:") {
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (host === "chromewebstore.google.com") return false;
+    if (host === "chrome.google.com" && (pathname === "/webstore" || pathname.startsWith("/webstore/"))) {
+      return false;
+    }
+    if (host === "microsoftedge.microsoft.com" && (pathname === "/addons" || pathname.startsWith("/addons/"))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function stripUrlQuery(rawUrl, keepQuery = false) {
   if (!rawUrl || keepQuery) return rawUrl || "";
   try {
     const u = new URL(rawUrl);
-    if (u.origin && u.origin !== "null") return `${u.origin}${u.pathname}`;
-    if (u.protocol && (u.host || u.protocol === "file:")) return `${u.protocol}//${u.host}${u.pathname}`;
-    return `${u.protocol}${u.pathname}`;
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return u.toString();
   } catch {
     return String(rawUrl).split("?")[0].split("#")[0];
   }

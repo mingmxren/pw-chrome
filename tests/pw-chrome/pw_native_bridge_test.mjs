@@ -298,24 +298,72 @@ await test("Native Messaging binary framing handles split chunks and UTF-8", asy
 // 2. stripUrlQuery & parseDurationMs
 await test("stripUrlQuery and parseDurationMs handle edge cases cleanly", async () => {
   assert.equal(brokerMod.stripUrlQuery("https://example.com/a/b?token=secret#frag"), "https://example.com/a/b");
+  assert.equal(brokerMod.stripUrlQuery("https://user:pass@example.com/a/b?k=v#h"), "https://example.com/a/b");
   assert.equal(brokerMod.stripUrlQuery("chrome://newtab/"), "chrome://newtab/");
   assert.equal(brokerMod.stripUrlQuery("chrome://inspect/#remote-debugging"), "chrome://inspect/");
   assert.equal(brokerMod.stripUrlQuery("file:///Users/ming/demo.html?token=abc#sec"), "file:///Users/ming/demo.html");
   assert.equal(brokerMod.stripUrlQuery("file:///C:/Users/demo/index.html?x=1"), "file:///C:/Users/demo/index.html");
   assert.equal(brokerMod.stripUrlQuery("file://fileserver/share/doc.html?k=v"), "file://fileserver/share/doc.html");
+  assert.equal(brokerMod.stripUrlQuery("blob:https://example.com/550e8400-e29b-41d4-a716-446655440000#frag"), "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000");
   assert.equal(brokerMod.stripUrlQuery("about:blank"), "about:blank");
   assert.equal(brokerMod.stripUrlQuery("about:blank#frag"), "about:blank");
   assert.equal(brokerMod.stripUrlQuery("data:text/html,<h1>hi</h1>"), "data:text/html,<h1>hi</h1>");
 
   assert.equal(brokerMod.isDebuggableUrl("https://example.com/"), true);
+  assert.equal(brokerMod.isDebuggableUrl("https://chrome.google.com/webstore2"), true);
   assert.equal(brokerMod.isDebuggableUrl("file:///Users/ming/demo.html"), true);
   assert.equal(brokerMod.isDebuggableUrl("about:blank"), true);
   assert.equal(brokerMod.isDebuggableUrl(""), true);
   assert.equal(brokerMod.isDebuggableUrl("chrome://newtab/"), false);
   assert.equal(brokerMod.isDebuggableUrl("chrome-extension://abcdef/popup.html"), false);
   assert.equal(brokerMod.isDebuggableUrl("devtools://devtools/bundled/inspector.html"), false);
+  assert.equal(brokerMod.isDebuggableUrl("https://chromewebstore.google.com"), false);
   assert.equal(brokerMod.isDebuggableUrl("https://chromewebstore.google.com/detail/abc"), false);
+  assert.equal(brokerMod.isDebuggableUrl("http://chromewebstore.google.com/"), false);
+  assert.equal(brokerMod.isDebuggableUrl("https://chrome.google.com/webstore"), false);
   assert.equal(brokerMod.isDebuggableUrl("https://chrome.google.com/webstore/detail/abc"), false);
+  assert.equal(brokerMod.isDebuggableUrl("https://microsoftedge.microsoft.com/addons/detail/abc"), false);
+
+  // ChunkBuffer O(N) multi-chunk peek/consume
+  const cb = new brokerMod.ChunkBuffer();
+  cb.push(Buffer.from("ab"));
+  cb.push(Buffer.from("cdef"));
+  cb.push(Buffer.from("gh"));
+  assert.equal(cb.length, 8);
+  assert.equal(cb.peekBytes(4).toString("utf8"), "abcd");
+  assert.equal(cb.consume(3).toString("utf8"), "abc");
+  assert.equal(cb.consume(5).toString("utf8"), "defgh");
+  assert.equal(cb.length, 0);
+
+  // RawWebSocket deferred head + stop draining after close + safe UTF-8 close truncation
+  const { EventEmitter } = await import("node:events");
+  const fakeSock = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    writes: [],
+    setNoDelay() {},
+    write(b) { this.writes.push(b); },
+    end() {},
+    destroy() { this.destroyed = true; },
+  });
+  const mkTextFrame = (s) => {
+    const p = Buffer.from(s, "utf8");
+    const out = Buffer.allocUnsafe(2 + p.length);
+    out[0] = 0x81;
+    out[1] = p.length;
+    p.copy(out, 2);
+    return out;
+  };
+  const wsDrainTest = new brokerMod.RawWebSocket(fakeSock, { isClient: false });
+  const got = [];
+  wsDrainTest.on("message", (m) => {
+    got.push(m);
+    if (m === "first") wsDrainTest.close(1000, "中".repeat(60)); // >123 UTF-8 bytes
+  });
+  wsDrainTest.feed(Buffer.concat([mkTextFrame("first"), mkTextFrame("second-must-not-emit")]));
+  assert.deepEqual(got, ["first"], "RawWebSocket must stop draining remaining frames after close()");
+  const closePayload = fakeSock.writes[0].subarray(2);
+  assert.ok(closePayload.length <= 125, "close frame payload must stay <= 125 bytes");
+  assert.equal(closePayload.subarray(2).toString("utf8").includes("\uFFFD"), false, "UTF-8 close reason must not split multibyte chars");
 
   assert.equal(brokerMod.parseDurationMs("0"), 0);
   assert.equal(brokerMod.parseDurationMs("900000"), 900000);
