@@ -1006,6 +1006,14 @@ await test("[P0-6] DownloadStager prevents pre-existing file steal, dedups concu
   const userDataDir = makeFakeUserDataDir(tmpRoot, [
     { dir: "Profile 1", name: "Work", bridgeInstalled: true, downloadDir: chromeDlDir },
   ]);
+  // Pre-seed user's existing invoice.txt BEFORE proxy init so DownloadStager's pre-click baseline captures it!
+  const userExisting = path.join(chromeDlDir, "invoice.txt");
+  fs.writeFileSync(userExisting, "USER_INVOICE_DO_NOT_STEAL");
+  const decoyFoo = path.join(chromeDlDir, "foo.txt");
+  fs.writeFileSync(decoyFoo, "PRE_EXISTING_FOO_DECOY");
+  const tDecoy = Date.now() / 1000 - 1.5;
+  fs.utimesSync(decoyFoo, tDecoy, tDecoy);
+
   const world = createMockChromeWorld({
     initialTabs: [{ id: 101, title: "Downloads", url: "https://dl.test/" }],
     downloadsPermission: false,
@@ -1026,11 +1034,7 @@ await test("[P0-6] DownloadStager prevents pre-existing file steal, dedups concu
     try {
       await wsRpc(ws, { id: 1, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
 
-      // (a) Zero pre-existing file steal: user file written 30ms BEFORE download begins must NEVER be moved!
-      const userExisting = path.join(chromeDlDir, "invoice.txt");
-      fs.writeFileSync(userExisting, "USER_INVOICE_DO_NOT_STEAL");
-      await new Promise((r) => setTimeout(r, 30));
-
+      // (a) Zero pre-existing file steal: baseline-captured invoice.txt must NEVER be moved even when no new file lands!
       stack.fireDebuggerEvent({ tabId: 101 }, "Page.downloadWillBegin", {
         frameId: "F1",
         guid: "guid-no-steal",
@@ -1050,6 +1054,32 @@ await test("[P0-6] DownloadStager prevents pre-existing file steal, dedups concu
       );
       assert.equal(fs.readFileSync(userExisting, "utf8"), "USER_INVOICE_DO_NOT_STEAL", "pre-existing user file must NEVER be stolen");
       assert.equal(fs.existsSync(path.join(pwDlDir, "guid-no-steal")), false);
+
+      // (a2) IPC-hop race regression (-5ms): Chrome writes foo (1).txt 5ms BEFORE Page.downloadWillBegin crosses IPC,
+      // alongside -1500ms decoy foo.txt -> foo (1).txt MUST stage cleanly while foo.txt stays untouched!
+      const hopReal = path.join(chromeDlDir, "foo (1).txt");
+      fs.writeFileSync(hopReal, "REAL_IPC_HOP_5MS");
+      const tHop = Date.now() / 1000 - 0.005;
+      fs.utimesSync(hopReal, tHop, tHop);
+      stack.fireDebuggerEvent({ tabId: 101 }, "Page.downloadWillBegin", {
+        frameId: "F1",
+        guid: "guid-ipc-hop",
+        url: "https://dl.test/foo.txt",
+        suggestedFilename: "foo.txt",
+      });
+      stack.fireDebuggerEvent({ tabId: 101 }, "Page.downloadProgress", {
+        guid: "guid-ipc-hop",
+        totalBytes: 16,
+        receivedBytes: 16,
+        state: "completed",
+      });
+      await waitUntil(
+        () => events.some((e) => e.method === "Browser.downloadProgress" && e.params?.guid === "guid-ipc-hop"),
+        { timeoutMs: 4000, label: "ipc-hop downloadProgress" }
+      );
+      assert.equal(fs.readFileSync(path.join(pwDlDir, "guid-ipc-hop"), "utf8"), "REAL_IPC_HOP_5MS");
+      assert.equal(fs.readFileSync(decoyFoo, "utf8"), "PRE_EXISTING_FOO_DECOY", "pre-existing -1500ms decoy must stay untouched");
+      assert.equal(fs.existsSync(hopReal), false);
 
       // (b) Concurrent downloads with same filename: claimedPaths dedup prevents collision
       stack.fireDebuggerEvent({ tabId: 101 }, "Page.downloadWillBegin", {

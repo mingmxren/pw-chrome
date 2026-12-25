@@ -686,6 +686,86 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
       "must never blindly move an unrelated file when filename doesn't match and expectedBytes === 0"
     );
 
+    // DownloadStager .crdownload deferral, stale abandoned .crdownload immunity, ranking, and throwOnReadError
+    const dlRankDir = path.join(tmpRoot, "dl-rank");
+    fs.mkdirSync(dlRankDir, { recursive: true });
+    const nowSec = Date.now() / 1000;
+    const f1 = path.join(dlRankDir, "foo (1).txt");
+    const f2 = path.join(dlRankDir, "foo (2).txt");
+    fs.writeFileSync(f1, "12345");
+    fs.writeFileSync(f2, "1234567890");
+    fs.utimesSync(f1, nowSec, nowSec);
+    fs.utimesSync(f2, nowSec, nowSec);
+    // Active recent .crdownload defers matching stem
+    const activeCr = path.join(dlRankDir, "foo (2).txt.crdownload");
+    fs.writeFileSync(activeCr, "part");
+    assert.equal(
+      hostMod.findCompletedDownloadFile(dlRankDir, {
+        suggestedFilename: "foo.txt",
+        expectedBytes: 10,
+        minMtimeMs: Date.now() - 250,
+      }),
+      null,
+      "active recent .crdownload must defer staging"
+    );
+    // Stale abandoned .crdownload from 1 hour ago must NOT permanently block future downloads
+    fs.utimesSync(activeCr, nowSec - 3600, nowSec - 3600);
+    assert.equal(
+      hostMod.findCompletedDownloadFile(dlRankDir, {
+        suggestedFilename: "foo.txt",
+        expectedBytes: 5,
+        minMtimeMs: Date.now() - 250,
+      }),
+      f1,
+      "exact expectedBytes match must outrank larger sibling and ignore stale abandoned .crdownload"
+    );
+    assert.equal(
+      hostMod.findCompletedDownloadFile(dlRankDir, {
+        suggestedFilename: "foo.txt",
+        expectedBytes: 0,
+        minMtimeMs: Date.now() - 250,
+      }),
+      f2,
+      "when mtimeMs ties and expectedBytes=0, higher Chrome dedup counter (2) must win over (1)"
+    );
+    assert.throws(
+      () =>
+        hostMod.findCompletedDownloadFile(path.join(tmpRoot, "does-not-exist-dl"), {
+          suggestedFilename: "foo.txt",
+          throwOnReadError: true,
+        }),
+      /ENOENT/
+    );
+
+    // DownloadStager IPC-hop regression: real file written -5ms BEFORE onWillBegin alongside -1500ms decoy foo.txt
+    const dlHopDir = path.join(tmpRoot, "dl-ipc-hop");
+    const dlHopOut = path.join(tmpRoot, "dl-ipc-hop-out");
+    fs.mkdirSync(dlHopDir, { recursive: true });
+    fs.mkdirSync(dlHopOut, { recursive: true });
+    const hopDecoy = path.join(dlHopDir, "foo.txt");
+    const hopReal = path.join(dlHopDir, "foo (1).txt");
+    const hopNowSec = Date.now() / 1000;
+    fs.writeFileSync(hopDecoy, "DECOY_1500MS_OLD");
+    fs.utimesSync(hopDecoy, hopNowSec - 1.5, hopNowSec - 1.5);
+    const hopStager = new hostMod.DownloadStager({
+      getDownloadDir: () => dlHopDir,
+      defaultDownloadPath: dlHopOut,
+    });
+    // Wait briefly past proxy/baseline init (T0), then simulate Chrome writing real download
+    // 5ms BEFORE Page.downloadWillBegin crosses IPC (mtime > T0, mtime = onWillBegin - 5ms).
+    await new Promise((r) => setTimeout(r, 25));
+    fs.writeFileSync(hopReal, "REAL_5MS_BEFORE_IPC");
+    fs.utimesSync(hopReal, Date.now() / 1000 - 0.005, Date.now() / 1000 - 0.005);
+    hopStager.onWillBegin({ guid: "guid-ipc-hop-unit", url: "https://example.test/foo.txt", suggestedFilename: "foo.txt" });
+    await hopStager.finalizeCompleted(
+      "guid-ipc-hop-unit",
+      { guid: "guid-ipc-hop-unit", totalBytes: 19, receivedBytes: 19, state: "completed" },
+      () => false
+    );
+    assert.equal(fs.readFileSync(path.join(dlHopOut, "guid-ipc-hop-unit"), "utf8"), "REAL_5MS_BEFORE_IPC");
+    assert.equal(fs.readFileSync(hopDecoy, "utf8"), "DECOY_1500MS_OLD", "pre-existing -1500ms decoy must stay untouched");
+    assert.equal(fs.existsSync(hopReal), false, "real -5ms IPC-hop file must be staged out of downloads dir");
+
     // Base64 UTF-8 chunking: 400k CJK chars (~1.2 MiB UTF-8) splits into < 1 MiB ASCII chunks cleanly
     const chunksBefore = harness.hostMessages.length;
     const bigCjk = "汉".repeat(400_000);

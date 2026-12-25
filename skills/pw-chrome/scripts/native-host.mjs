@@ -75,6 +75,7 @@ const GRANT_TOKEN_RE = /^[0-9a-f]{64}$/;
 const GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_GRANTS = 512;
 const CLAIMED_DOWNLOAD_TTL_MS = 5 * 60 * 1000;
+const DOWNLOAD_IPC_SLACK_MS = 250;
 const MAX_CHROME_DOWNLOADS = 256;
 const DEFAULT_SOCKET_WATCH_INTERVAL_MS = 15_000;
 
@@ -771,50 +772,139 @@ function matchesSuggestedOrDedup(name, suggestedFilename) {
   return Boolean(m && `${m[1]}${m[2]}` === target);
 }
 
+function chromeDedupIndex(name, suggestedFilename) {
+  if (!suggestedFilename) return 0;
+  const target = path.basename(String(suggestedFilename));
+  if (name === target) return 0;
+  const m = String(name).match(/^(.*) \((\d+)\)(.*)$/);
+  if (m && `${m[1]}${m[3]}` === target) return Number.parseInt(m[2], 10);
+  return -1;
+}
+
+function hasActiveTempDownloadFor(dir, entries, suggestedFilename, minMtimeMs = 0) {
+  const recencyCutoff = minMtimeMs > 0 ? minMtimeMs : Date.now() - 60_000;
+  for (const name of entries) {
+    const low = String(name || "").toLowerCase();
+    let isMatchingTemp = false;
+
+    if (low.endsWith(".crdownload")) {
+      const stripped = name.slice(0, -".crdownload".length);
+      if (
+        !suggestedFilename ||
+        matchesSuggestedOrDedup(stripped, suggestedFilename) ||
+        /^unconfirmed \d+$/i.test(stripped)
+      ) {
+        isMatchingTemp = true;
+      }
+    } else if (
+      low.startsWith(".com.google.chrome.") ||
+      low.startsWith(".org.chromium.chromium.") ||
+      low.startsWith(".com.microsoft.edge")
+    ) {
+      isMatchingTemp = true;
+    }
+
+    if (!isMatchingTemp) continue;
+    try {
+      const st = fs.lstatSync(path.join(dir, name));
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      // Require recency on ALL matching temp files (including exact-stem .crdownload) so an
+      // abandoned .crdownload from an earlier failed download can never permanently block staging.
+      if (st.mtimeMs >= recencyCutoff) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function isMatchedPreExisting(info, preExisting) {
+  if (!preExisting) return false;
+  if (preExisting instanceof Set) return preExisting.has(info.name);
+  if (preExisting instanceof Map) {
+    const base = preExisting.get(info.name);
+    if (!base) return false;
+    if (typeof base !== "object") return true;
+    return (
+      base.ino === info.ino &&
+      base.size === info.size &&
+      Math.abs(Number(base.mtimeMs) - info.mtimeMs) < 1
+    );
+  }
+  return false;
+}
+
 export function findCompletedDownloadFile(
   dir,
-  { preExisting = new Set(), claimedPaths = new Set(), suggestedFilename = "", expectedBytes = 0, minMtimeMs = 0 } = {}
+  {
+    preExisting = new Set(),
+    claimedPaths = new Set(),
+    suggestedFilename = "",
+    expectedBytes = 0,
+    minMtimeMs = 0,
+    throwOnReadError = false,
+  } = {}
 ) {
   let entries;
   try {
     entries = fs.readdirSync(dir);
-  } catch {
+  } catch (err) {
+    if (throwOnReadError) throw err;
     return null;
   }
-  const fresh = entries.filter((name) => {
-    if (preExisting.has(name) || isTempDownloadName(name)) return false;
-    return !claimedPaths.has(path.join(dir, name));
-  });
-  if (fresh.length === 0) return null;
+
+  // Defer while Chrome still has an in-progress .crdownload or intermediate staging file for this
+  // download so we wait for Chrome's atomic rename instead of grabbing an older sibling file.
+  if (hasActiveTempDownloadFor(dir, entries, suggestedFilename, minMtimeMs)) {
+    return null;
+  }
 
   const statOf = (name) => {
     try {
       const full = path.join(dir, name);
       const st = fs.lstatSync(full);
-      return !st.isSymbolicLink() && st.isFile() ? { name, full, size: st.size, mtimeMs: st.mtimeMs } : null;
+      return !st.isSymbolicLink() && st.isFile()
+        ? { name, full, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs }
+        : null;
     } catch {
       return null;
     }
   };
 
-  // Priority 1: exact suggestedFilename or Chrome's "stem (N).ext" dedup variant.
-  // Pick the most recently modified match within the download window so Chrome's newly written
-  // "report (1).bin" is chosen over an older "report.bin" without needing a pre-download readdir().
-  const named = fresh
-    .filter((name) => matchesSuggestedOrDedup(name, suggestedFilename))
-    .map(statOf)
-    .filter((info) => info && (!minMtimeMs || info.mtimeMs >= minMtimeMs));
+  const candidates = [];
+  for (const name of entries) {
+    if (isTempDownloadName(name)) continue;
+    if (preExisting instanceof Set && preExisting.has(name)) continue;
+    if (claimedPaths.has(path.join(dir, name))) continue;
+    const info = statOf(name);
+    if (!info) continue;
+    if (isMatchedPreExisting(info, preExisting)) continue;
+    candidates.push(info);
+  }
+  if (candidates.length === 0) return null;
+
+  // Priority 1: exact suggestedFilename or Chrome's "stem (N).ext" dedup variant within window.
+  // Rank by exact expectedBytes match first, then newest mtimeMs, then highest Chrome dedup counter (N).
+  const named = candidates.filter(
+    (info) => matchesSuggestedOrDedup(info.name, suggestedFilename) && (!minMtimeMs || info.mtimeMs >= minMtimeMs)
+  );
   if (named.length > 0) {
-    named.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    named.sort((a, b) => {
+      if (expectedBytes > 0) {
+        const aExact = a.size === expectedBytes ? 1 : 0;
+        const bExact = b.size === expectedBytes ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+      }
+      if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      return chromeDedupIndex(b.name, suggestedFilename) - chromeDedupIndex(a.name, suggestedFilename);
+    });
     return named[0].full;
   }
 
   // Priority 2: when Chrome sanitized characters in suggestedFilename, match a unique file written
   // within the download window with positive exact byte-size match (never touches older or zero-byte files).
   if (expectedBytes > 0) {
-    const sized = fresh
-      .map(statOf)
-      .filter((info) => info && info.size === expectedBytes && (!minMtimeMs || info.mtimeMs >= minMtimeMs));
+    const sized = candidates.filter(
+      (info) => info.size === expectedBytes && (!minMtimeMs || info.mtimeMs >= minMtimeMs)
+    );
     if (sized.length === 1) {
       return sized[0].full;
     }
@@ -894,14 +984,23 @@ async function runSnapshotDownloadsWorker() {
   const spec = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   const { chromeDlDir, beforeMs = 0 } = spec;
   if (!chromeDlDir) {
-    process.stdout.write(JSON.stringify({ ok: false, entries: [] }) + "\n");
+    process.stdout.write(JSON.stringify({ ok: false, entries: [], error: "missing chromeDlDir" }) + "\n");
     return;
   }
   let names;
   try {
     names = fs.readdirSync(chromeDlDir);
   } catch (err) {
-    process.stdout.write(JSON.stringify({ ok: false, entries: [], error: err?.code || err?.message }) + "\n");
+    const msg = String(err?.message || err);
+    const code = String(err?.code || "");
+    process.stdout.write(
+      JSON.stringify({
+        ok: false,
+        entries: [],
+        code,
+        error: code && !msg.startsWith(code) ? `${code}: ${msg}` : msg,
+      }) + "\n"
+    );
     return;
   }
   const cutoff = Number(beforeMs || 0);
@@ -912,11 +1011,11 @@ async function runSnapshotDownloadsWorker() {
       const st = fs.lstatSync(path.join(chromeDlDir, name));
       if (st.isSymbolicLink() || !st.isFile()) continue;
       if (cutoff > 0) {
-        const isPreExisting =
+        const isOlderThanCutoff =
           st.mtimeMs < cutoff && !(Number.isInteger(st.mtimeMs) && st.mtimeMs === Math.floor(cutoff));
-        if (!isPreExisting) continue;
+        if (!isOlderThanCutoff) continue;
       }
-      entries.push(name);
+      entries.push({ name, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs });
     } catch {}
   }
   process.stdout.write(JSON.stringify({ ok: true, entries }) + "\n");
@@ -936,6 +1035,7 @@ async function runStageDownloadWorker() {
     expectedBytes = 0,
     minMtimeMs = 0,
     preExisting = [],
+    preExistingEntries = [],
     claimedPaths = [],
   } = spec;
 
@@ -961,16 +1061,46 @@ async function runStageDownloadWorker() {
       } catch {}
     }
   } else {
-    const preSet = new Set(Array.isArray(preExisting) ? preExisting : []);
+    const preMap = new Map();
+    if (Array.isArray(preExisting)) {
+      for (const name of preExisting) {
+        if (typeof name === "string" && name) preMap.set(name, true);
+      }
+    }
+    if (Array.isArray(preExistingEntries)) {
+      for (const item of preExistingEntries) {
+        if (item && typeof item === "object" && item.name) {
+          preMap.set(String(item.name), {
+            ino: item.ino,
+            size: item.size,
+            mtimeMs: item.mtimeMs,
+          });
+        }
+      }
+    }
     for (const delayMs of [0, 30, 70, 150, 300, 500, 700]) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-      found = findCompletedDownloadFile(chromeDlDir, {
-        preExisting: preSet,
-        claimedPaths: claimed,
-        suggestedFilename,
-        expectedBytes: Number(expectedBytes || 0),
-        minMtimeMs: Number(minMtimeMs || 0),
-      });
+      try {
+        found = findCompletedDownloadFile(chromeDlDir, {
+          preExisting: preMap,
+          claimedPaths: claimed,
+          suggestedFilename,
+          expectedBytes: Number(expectedBytes || 0),
+          minMtimeMs: Number(minMtimeMs || 0),
+          throwOnReadError: true,
+        });
+      } catch (err) {
+        const msg = String(err?.message || err);
+        const code = String(err?.code || "");
+        process.stdout.write(
+          JSON.stringify({
+            ok: false,
+            code,
+            error: `readdir(${chromeDlDir}): ${code && !msg.startsWith(code) ? `${code}: ${msg}` : msg}`,
+          }) + "\n"
+        );
+        return;
+      }
       if (found) break;
     }
   }
@@ -1017,8 +1147,14 @@ export class DownloadStager {
     this._cancelledGuids = new Map(); // guid -> timestamp
     this._pendingCancels = new Map(); // guid -> { rec, timer }
     this._completionWaiters = new Map(); // guid -> { rec, resolve, timer }
+    this._baselineByDir = new Map(); // dir -> Map<name, { name, ino, size, mtimeMs }>
+    this._baselinePromises = new Map(); // dir -> Promise<void>
     this._stageChain = Promise.resolve();
     this._tccCooldownUntil = 0;
+
+    if (this._shouldStageCurrentBehavior() && !this._hasDownloadsPermission()) {
+      this._scheduleBaselineRefresh();
+    }
   }
 
   get claimedPaths() {
@@ -1122,13 +1258,55 @@ export class DownloadStager {
     this._pendingCancels.delete(guid);
   }
 
+  _scheduleBaselineRefresh(dirOverride = "") {
+    if (this._hasDownloadsPermission() || this._tccCooldownUntil > Date.now()) return null;
+    const chromeDlDir = String(dirOverride || this._getDownloadDir() || "");
+    if (!chromeDlDir) return null;
+    // Capture high-res cutoff synchronously BEFORE spawning child so files written after
+    // baseline scheduling (e.g. a fast download starting 2ms later) are never falsely marked pre-existing.
+    const baselineCutoff = performance.timeOrigin + performance.now();
+    const job = runDownloadWorkerOutOfProcess(
+      "snapshot-downloads",
+      { chromeDlDir, beforeMs: baselineCutoff },
+      600
+    )
+      .then((res) => {
+        if (res?.timedOut) {
+          this._tccCooldownUntil = Date.now() + 60_000;
+          return null;
+        }
+        if (res?.ok && Array.isArray(res.entries)) {
+          const map = new Map();
+          for (const item of res.entries) {
+            if (item && typeof item === "object" && item.name) {
+              map.set(String(item.name), item);
+            }
+          }
+          this._baselineByDir.set(chromeDlDir, map);
+          return map;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this._baselinePromises.get(chromeDlDir) === job) {
+          this._baselinePromises.delete(chromeDlDir);
+        }
+      });
+    this._baselinePromises.set(chromeDlDir, job);
+    return job;
+  }
+
   configure({ behavior = "default", downloadPath = "" } = {}) {
-    // Pure in-memory state update: NEVER touch ~/Downloads synchronously on connect/configure,
-    // which on macOS triggers a Chrome TCC permission prompt and freezes the Native Messaging host!
+    // Pure in-memory state update + non-blocking out-of-process baseline refresh (NEVER sync fs I/O
+    // on main thread, which on macOS would freeze the Native Messaging host on a TCC prompt).
     this.behavior = {
       behavior: String(behavior || "default"),
       downloadPath: String(downloadPath || ""),
     };
+    if (this._shouldStageCurrentBehavior() && !this._hasDownloadsPermission()) {
+      this._scheduleBaselineRefresh();
+    }
   }
 
   onWillBegin(params, { tabId = null } = {}) {
@@ -1136,21 +1314,22 @@ export class DownloadStager {
     if (!guid) return;
     const now = Date.now();
     this._pruneClaimedPaths(now);
-    const startedAtPrecise = performance.timeOrigin + performance.now();
+    const chromeDlDir = this._getDownloadDir();
     const rec = {
       guid,
       tabId,
       url: String(params?.url || ""),
       suggestedFilename: String(params?.suggestedFilename || ""),
-      chromeDlDir: this._getDownloadDir(),
+      chromeDlDir,
       startedAt: now,
-      startedAtPrecise,
       denied: false,
       cancelled: this._cancelledGuids.has(guid),
       chromeDownloadId: null,
       chromeDownloadState: "",
       exactSourcePath: "",
-      preExisting: new Set(),
+      baselineSnapshot: new Map(this._baselineByDir.get(chromeDlDir) || []),
+      baselinePromise: this._baselinePromises.get(chromeDlDir) || null,
+      deltaPreExisting: new Map(),
       snapshotPromise: null,
     };
 
@@ -1177,15 +1356,16 @@ export class DownloadStager {
     // Pure in-memory registration so Browser.downloadWillBegin is forwarded immediately with 0 sync fs I/O.
     this._active.set(guid, rec);
 
-    // When chrome.downloads permission is NOT granted, launch a fast non-blocking out-of-process
-    // snapshot of pre-existing files so stage-download can never steal pre-existing user files.
+    // When chrome.downloads permission is NOT granted, capture a per-download delta snapshot of any
+    // files created AFTER baseline and strictly BEFORE the IPC hop window (startedAt - 250ms), so
+    // files written by Chrome 1-20ms before Page.downloadWillBegin crosses IPC are NEVER marked pre-existing.
     if (!this._hasDownloadsPermission() && this._shouldStageCurrentBehavior() && this._tccCooldownUntil <= now) {
       rec.snapshotPromise = runDownloadWorkerOutOfProcess(
         "snapshot-downloads",
         {
           chromeDlDir: rec.chromeDlDir,
           suggestedFilename: rec.suggestedFilename,
-          beforeMs: rec.startedAtPrecise,
+          beforeMs: rec.startedAt - DOWNLOAD_IPC_SLACK_MS,
         },
         600
       )
@@ -1195,7 +1375,11 @@ export class DownloadStager {
             return;
           }
           if (res?.ok && Array.isArray(res.entries)) {
-            for (const name of res.entries) rec.preExisting.add(name);
+            for (const item of res.entries) {
+              if (item && typeof item === "object" && item.name) {
+                rec.deltaPreExisting.set(String(item.name), item);
+              }
+            }
           }
         })
         .catch(() => {});
@@ -1361,13 +1545,29 @@ export class DownloadStager {
       }
     }
 
-    // Path 2: Hardened out-of-process directory scan with preExisting snapshot, claimedPaths, and tight minMtimeMs.
+    // Path 2: Hardened out-of-process directory scan with pre-click baseline fingerprints,
+    // per-download delta snapshot (with IPC slack), .crdownload deferral, and claimedPaths.
     if (this._tccCooldownUntil > Date.now()) return;
+    if (rec.baselinePromise) {
+      // Consume the exact snapshot resolved by rec.baselinePromise (captured before this download began),
+      // never this._baselineByDir (which a concurrent download finishing earlier may have refreshed).
+      const resolvedBase = await rec.baselinePromise.catch(() => null);
+      if (resolvedBase instanceof Map) {
+        for (const [k, v] of resolvedBase.entries()) {
+          if (!rec.baselineSnapshot.has(k)) rec.baselineSnapshot.set(k, v);
+        }
+      }
+    }
     if (rec.snapshotPromise) {
       await rec.snapshotPromise.catch(() => {});
     }
     if (isDisposed() || rec.denied || rec.cancelled || this._cancelledGuids.has(rec.guid)) return;
     if (this._tccCooldownUntil > Date.now()) return;
+
+    const mergedPreExisting = new Map(rec.baselineSnapshot);
+    for (const [k, v] of rec.deltaPreExisting.entries()) {
+      mergedPreExisting.set(k, v);
+    }
 
     // Run directory scan + move in a hard-timeout subprocess so macOS TCC Downloads prompts or
     // slow/hung mounts can NEVER block native-host's main event loop.
@@ -1379,8 +1579,8 @@ export class DownloadStager {
         guid: rec.guid,
         suggestedFilename: rec.suggestedFilename,
         expectedBytes: Number(params?.totalBytes || params?.receivedBytes || 0),
-        minMtimeMs: rec.startedAt - 250,
-        preExisting: [...rec.preExisting],
+        minMtimeMs: rec.startedAt - DOWNLOAD_IPC_SLACK_MS,
+        preExistingEntries: [...mergedPreExisting.values()],
         claimedPaths: this._activeClaimedPathsList(),
       },
       3000
@@ -1394,10 +1594,17 @@ export class DownloadStager {
     }
     if (res.ok) {
       this._claimPath(res.src);
+      if (this._active.size === 0) {
+        this._scheduleBaselineRefresh(rec.chromeDlDir);
+      }
     } else if (res.missed) {
       this._log(`download stage missed file for guid=${rec.guid} suggested=${rec.suggestedFilename}`);
     } else {
-      this._log(`download stage error guid=${rec.guid}: ${res.error || "unknown error"}`);
+      const tccHint =
+        res.code === "EPERM" || res.code === "EACCES"
+          ? " (on macOS grant Google Chrome access to ~/Downloads in System Settings -> Privacy & Security -> Files and Folders)"
+          : "";
+      this._log(`download stage error guid=${rec.guid}: ${res.error || "unknown error"}${tccHint}`);
     }
   }
 }
