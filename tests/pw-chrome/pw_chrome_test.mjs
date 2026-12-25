@@ -71,6 +71,10 @@ if (!st.open[session]) {
   process.stderr.write("The browser '" + session + "' is not open, please run open first\\n");
   process.exit(1);
 }
+if (cmd === "fail-with-not-open") {
+  process.stderr.write("Page error: WebSocket is not open\\n");
+  process.exit(1);
+}
 process.stdout.write("RAN:" + session + ":" + rest.join(" ") + "\\n");
 process.exit(0);
 `;
@@ -693,9 +697,109 @@ process.exit(0);
   r = await runCli(["--help"]);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /--color COLOR/);
+  r = await runCli(["tabs", "--help"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /usage: pw-chrome tabs/);
   r = await runCli(["run", "Work", "--color=neon", "snapshot"]);
   assert.notEqual(r.code, 0);
   assert.match(r.stderr, /invalid --color/i);
+
+  // 9. Unit 4 CLI refactor regressions: positional-after-flag, flag-order independence,
+  //    no double-execution on already-open errors, Popup +15m preservation, batch cleanup safety,
+  //    detach protected guard, and doctor NOT_READY when all bridges are protected.
+  {
+    // Positional profile after flags works cleanly; foreign flags fail fast
+    r = await runCli(["tabs", "--json", "Work"]);
+    assert.equal(r.code, 0, r.stderr);
+    const tabsAfterFlag = JSON.parse(r.stdout);
+    assert.equal(tabsAfterFlag.total, workHarness.tabs.size);
+    assert.ok(tabsAfterFlag.tabs.some((t) => t.tabId === 701));
+
+    r = await runCli(["sessions", "--json", "Work"]);
+    assert.equal(r.code, 0, r.stderr);
+
+    r = await runCli(["tabs", "--close-tabs", "Work"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /unknown option/i);
+
+    // --foreground followed by --background must NOT leave keepOpen stuck on true
+    r = await runCli(["run", "Work", "--session=fg-then-bg", "--foreground", "--background", "goto", "https://order.test"]);
+    assert.equal(r.code, 0, r.stderr);
+    const fgBgRec = workHarness.sessions.get("fg-then-bg");
+    assert.equal(fgBgRec.mode, "temp-group", "--foreground --background must resolve to temp-group");
+    assert.equal(fgBgRec.closeOnDisconnect, true);
+    assert.equal(fgBgRec.ttlMs, 900000);
+
+    // Already-open session error containing "is not open" must NOT execute command twice
+    clearCliLogs();
+    r = await runCli(["run", "Work", "--session=fg-then-bg", "fail-with-not-open"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /Page error: WebSocket is not open/);
+    const failCalls = readCliLogs().filter((l) => l.args.includes("fail-with-not-open"));
+    assert.equal(failCalls.length, 1, "open session command error must execute once (never re-executed)");
+
+    // Positional profile after flag on detach (--keep-open Work)
+    workHarness.events.length = 0;
+    r = await runCli(["detach", "--keep-open", "Work", "--session=fg-then-bg"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(
+      workHarness.events.some((e) => e.method === "session.orphanGroup" && e.params.session === "fg-then-bg"),
+      "detach --keep-open Work must parse both flag and positional profile"
+    );
+
+    // Popup +15m (userExtendedUntil > now) must be preserved by detach and cleanup without --close-tabs,
+    // while explicit cleanup --close-tabs overrides +15m and still preserves existing-tab sessions without aborting!
+    r = await runCli(["run", "Work", "--session=ext-keep", "goto", "https://ext.test"], {
+      env: { ANTIGRAVITY_CONVERSATION_ID: "convExt1" },
+    });
+    assert.equal(r.code, 0, r.stderr);
+    r = await runCli(["run", "Work", "--tab=701", "snapshot"], {
+      env: { ANTIGRAVITY_CONVERSATION_ID: "convExt1" },
+    });
+    assert.equal(r.code, 0, r.stderr);
+    workHarness.sessions.get("ext-keep").userExtendedUntil = Date.now() + 900_000;
+
+    workHarness.events.length = 0;
+    r = await runCli(["detach", "Work", "--session=ext-keep"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(
+      workHarness.events.some((e) => e.method === "session.closeTabs" || e.method === "session.orphanGroup"),
+      false,
+      "detach without --close-tabs must preserve Popup +15m extended session tabs"
+    );
+
+    workHarness.events.length = 0;
+    r = await runCli(["cleanup", "--conversation=convExt1"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(
+      workHarness.events.some((e) => e.method === "session.closeTabs" && e.params.session === "ext-keep"),
+      false,
+      "cleanup without --close-tabs must preserve Popup +15m extended session tabs"
+    );
+
+    workHarness.events.length = 0;
+    r = await runCli(["cleanup", "--conversation=convExt1", "--close-tabs"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(
+      workHarness.events.some((e) => e.method === "session.closeTabs" && e.params.session === "ext-keep"),
+      "cleanup --close-tabs must close temp-group session even if extended"
+    );
+    assert.ok(workHarness.tabs.has(701), "batch cleanup --close-tabs must never close existing user tab");
+
+    // detach refuses protected profile without --allow-protected
+    r = await runCli(["detach", "Default", "--session=any-sess"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /protected profile/i);
+
+    // doctor reports NOT_READY when every installed/online profile is protected
+    r = await runCli(["doctor", "--json", "--bin-dir", customBin], {
+      env: { PW_CHROME_PROTECTED_PROFILES: "Default,Profile 1,Profile 2" },
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).readiness, "NOT_READY");
+
+    ok("CLI positional-after-flag, flag-order, no double-exec, Popup +15m, protected detach, and doctor readiness work");
+  }
 
   console.log(`\nPASS: pw_chrome_test.mjs (${passed} test groups passed)`);
 } finally {

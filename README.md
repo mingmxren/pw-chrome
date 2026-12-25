@@ -70,7 +70,9 @@ skills/pw-chrome/       # Lightweight Agent Skill installed via `npx skills add`
     pw-chrome.mjs       # Unified v3 Bridge-only CLI (auto-launch, tabs, sessions, run, endpoint, detach, cleanup)
     native-host.mjs     # Chrome Native Messaging stdio host & per-profile single-tab CDP proxy
     lib/
-      ipc.mjs           # Zero-dependency RFC 6455 WebSocket, Unix socket HTTP RPC, duration parsing, tab filtering
+      browsers.mjs      # Browser channel registry, atomic file writes, path/table utilities
+      ipc.mjs           # Zero-dependency RFC 6455 WebSocket, ChunkBuffer, Unix HTTP RPC, URL & tab helpers
+      session.mjs       # Shared session mode, color, and naming invariants
 scripts/
   pack-cws.mjs          # Automated Chrome Web Store preflight validator & key-stripped ZIP packager
 tests/pw-chrome/
