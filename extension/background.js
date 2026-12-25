@@ -484,12 +484,17 @@ async function buildSessionsSnapshot(allTabsInput = null) {
       if (!t) continue;
       tabs.push({
         tabId: tid,
+        windowId: Number(t.windowId ?? 0),
+        windowIndex: Number(t.index ?? 0),
         title: String(t.title || `Tab ${tid}`),
         url: String(t.url || t.pendingUrl || ""),
         active: Boolean(t.active),
         attached: attachedTabs.has(tid),
       });
     }
+    tabs.sort(
+      (a, b) => a.windowId - b.windowId || a.windowIndex - b.windowIndex || a.tabId - b.tabId
+    );
 
     if (tabs.length === 0) continue;
 
@@ -563,10 +568,12 @@ async function buildSessionsSnapshot(allTabsInput = null) {
     });
   }
 
-  // Sort: currently attached first, then soonest expiring / most recently active
+  // Stable deterministic order: earliest created first (matches Chrome tab strip; never jumps on activity/detach).
   result.sort((a, b) => {
-    if ((b.attachedCount > 0) !== (a.attachedCount > 0)) return b.attachedCount > 0 ? 1 : -1;
-    return (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+    const ca = Number(a.createdAt || 0);
+    const cb = Number(b.createdAt || 0);
+    if (ca !== cb) return ca - cb;
+    return String(a.session || "").localeCompare(String(b.session || ""));
   });
   return result;
 }

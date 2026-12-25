@@ -792,7 +792,8 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   await hostReq("cdp.attach", { tabId: created.tabId, session: "temp-ui" });
   await hostReq("cdp.send", { tabId: created.tabId, method: "Page.navigate", params: { url: "https://example.com" } });
 
-  // 2. Register existing-tab session on tab 101
+  // 2. Register existing-tab session on tab 101 slightly after temp-ui, then send CDP activity on it
+  await new Promise((r) => setTimeout(r, 15));
   await hostReq("session.upsert", {
     session: "bridge-tab-test-101",
     mode: "existing-tab",
@@ -804,13 +805,16 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     tabId: 101,
   });
   await hostReq("cdp.attach", { tabId: 101, session: "bridge-tab-test-101" });
+  await hostReq("cdp.send", { tabId: 101, method: "Runtime.evaluate", params: { expression: "1+1" } });
 
-  // 3. Popup state contains both sessions with full provenance & lastMethod & scheduled alarms
+  // 3. Popup state contains both sessions in stable createdAt ascending order (temp-ui stays first despite later activity on bridge-tab-test-101!)
   let state = await popupReq({ type: "popup.getState" });
   assert.equal(state.ok, true);
   assert.equal(state.sessions.length, 2);
-  const sTemp = state.sessions.find((s) => s.session === "temp-ui");
-  const sExist = state.sessions.find((s) => s.session === "bridge-tab-test-101");
+  assert.equal(state.sessions[0].session, "temp-ui", "sessions must stay in stable createdAt ascending order");
+  assert.equal(state.sessions[1].session, "bridge-tab-test-101");
+  const sTemp = state.sessions[0];
+  const sExist = state.sessions[1];
   assert.equal(sTemp.agent, "antigravity");
   assert.equal(sTemp.subagent, true);
   assert.equal(sTemp.conversationId, "9deea060-1234");

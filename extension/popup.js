@@ -155,12 +155,20 @@ function createCloseSvg() {
 
 function renderSessions(sessions, now) {
   liveNodes.length = 0;
-  const list = Array.isArray(sessions) ? sessions : [];
+  const list = Array.isArray(sessions)
+    ? [...sessions].sort((a, b) => {
+        const ca = Number(a?.createdAt || 0);
+        const cb = Number(b?.createdAt || 0);
+        if (ca !== cb) return ca - cb;
+        return String(a?.session || "").localeCompare(String(b?.session || ""));
+      })
+    : [];
   if (list.length === 0) {
     sessionsCard.classList.add("hidden");
     sessionsList.replaceChildren();
     return;
   }
+  const prevScrollTop = sessionsList.scrollTop;
 
   sessionsCard.classList.remove("hidden");
   sessionCountChip.textContent = String(list.length);
@@ -375,6 +383,7 @@ function renderSessions(sessions, now) {
   }
 
   sessionsList.replaceChildren(frag);
+  sessionsList.scrollTop = prevScrollTop;
 }
 
 function render(state) {
