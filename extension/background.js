@@ -1,5 +1,5 @@
 /**
- * PW Browser Bridge (v0.2.1) - Auditable MV3 Service Worker.
+ * PW Browser Bridge (v0.3.0) - Auditable MV3 Service Worker.
  *
  * Connects to the local pw-chrome Native Messaging host (stdin/stdout pipe, no listening ports)
  * to expose per-profile tab inspection/control, Tab Group session sandboxing, session provenance
@@ -24,11 +24,21 @@ const SESSION_KEY_STATE = "pwChromeSessionState";
 
 const ALARM_SWEEP = "pw-chrome-ttl-sweep";
 const ALARM_NEXT = "pw-chrome-next-expire";
+const ALARM_RECONNECT = "pw-chrome-reconnect";
 const DEFAULT_TEMP_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_KEEP_TTL_MS = 30 * 60 * 1000;
 const EXTEND_STEP_MS = 15 * 60 * 1000;
 const MAX_TRANSIENT_RECONNECTS = 6;
 const ALARM_COALESCE_WINDOW_MS = 5000;
+const DEFAULT_ATTACH_TIMEOUT_MS = 10_000;
+const SPURIOUS_DETACH_DELAY_MS = 150;
+const SPURIOUS_DETACH_RATE_LIMIT_MS = 3000;
+const SPURIOUS_DETACH_HINT =
+  "Tab debugger detached repeatedly — often caused by another Chrome extension injecting frames or custom-scheme iframes.";
+const REMOVED_TAB_TTL_MS = 5000;
+const CHUNK_TTL_MS = 60_000;
+const MAX_INCOMING_CHUNK_BYTES = 64 * 1024 * 1024;
+const MAX_CHUNKS_PER_MESSAGE = 4096;
 
 const RESTRICTED_PROTOCOLS = new Set([
   "chrome:",
@@ -347,7 +357,7 @@ class SessionStore {
     return this.toWireRecord(record);
   }
 
-  setPolicy(session, { closeOnDisconnect, ttlMs, forceClose = false } = {}) {
+  setPolicy(session, { closeOnDisconnect, ttlMs, forceClose = false, label, background } = {}) {
     const s = this.sessions.get(session);
     if (!s) return null;
     const now = Date.now();
@@ -364,6 +374,12 @@ class SessionStore {
     if (parsedTtl !== null) {
       s.ttlMs = Math.max(0, parsedTtl);
       this.recomputeExpiry(s, now, { resetFromNow: true });
+    }
+    if (typeof label === "string") {
+      s.label = label;
+    }
+    if (typeof background === "boolean") {
+      s.background = background;
     }
     this._onScheduleSync();
     this._onMutated();
@@ -466,10 +482,11 @@ class SessionStore {
     const emptiedSessions = [];
 
     for (const [sname, s] of [...this.sessions.entries()]) {
-      if (s.tabIds.delete(id)) {
+      const removedHere = s.tabIds.delete(id);
+      if (removedHere) {
         dirty = true;
       }
-      if (sname === ownedOwner || dirty) {
+      if (sname === ownedOwner || removedHere) {
         const stillOwned = this.collectOwnedTabs(sname).size > 0;
         if (s.tabIds.size === 0 && !stillOwned) {
           this.deleteSession(sname);
@@ -539,6 +556,89 @@ class SessionStore {
     }, 3000);
   }
 
+  hydrate(raw, liveGroupIds = null) {
+    if (!raw || typeof raw !== "object") return null;
+    const session = String(raw.session || "").trim();
+    if (!session) return null;
+
+    const now = Date.now();
+    const fallbackMode = raw.closeOnDisconnect === false ? "keep-open" : "temp-group";
+    const mode = normalizeMode(raw.mode, fallbackMode);
+    const isExisting = mode === "existing-tab";
+
+    const rawTtl = parseOptionalFiniteNumber(raw.ttlMs);
+    const ttlMs = rawTtl !== null ? Math.max(0, rawTtl) : defaultTtlForMode(mode);
+
+    const rawCreated = parseOptionalFiniteNumber(raw.createdAt);
+    const createdAt = rawCreated !== null ? rawCreated : now;
+    const rawLastAct = parseOptionalFiniteNumber(raw.lastActivityAt);
+    const lastActivityAt = rawLastAct !== null ? rawLastAct : createdAt;
+
+    // Restore persisted expiresAt verbatim (never call recomputeExpiry with resetFromNow: true)
+    // so already-expired sessions remain expired across MV3 Service Worker restarts.
+    let expiresAt;
+    if (raw.expiresAt === null) {
+      expiresAt = null;
+    } else {
+      const parsedExp = parseOptionalFiniteNumber(raw.expiresAt);
+      expiresAt = parsedExp !== null ? parsedExp : ttlMs > 0 ? lastActivityAt + ttlMs : null;
+    }
+
+    const colorRaw = String(raw.color || (isExisting ? "" : "blue")).toLowerCase();
+    const color = isExisting ? "" : GROUP_COLORS.has(colorRaw) ? colorRaw : "blue";
+
+    const tabIds = new Set();
+    if (Array.isArray(raw.tabIds)) {
+      for (const item of raw.tabIds) {
+        const tid = parseOptionalFiniteNumber(item);
+        if (tid !== null) tabIds.add(tid);
+      }
+    }
+
+    const groupIdsByWindow = new Map();
+    if (Array.isArray(raw.groupIdsByWindow)) {
+      for (const pair of raw.groupIdsByWindow) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const wid = parseOptionalFiniteNumber(pair[0]);
+        const gid = parseOptionalFiniteNumber(pair[1]);
+        if (wid === null || gid === null || gid < 0) continue;
+        if (liveGroupIds && !liveGroupIds.has(gid)) continue;
+        groupIdsByWindow.set(wid, gid);
+        this.groupToSession.set(gid, session);
+      }
+    }
+
+    const userExtendedUntil = parseOptionalFiniteNumber(raw.userExtendedUntil) ?? 0;
+
+    const record = {
+      session,
+      mode,
+      color,
+      tabGroup: isExisting ? false : raw.tabGroup !== undefined ? Boolean(raw.tabGroup) : true,
+      background: raw.background !== undefined ? Boolean(raw.background) : true,
+      userKept: Boolean(raw.userKept),
+      agent: String(raw.agent || "").trim() || "cli",
+      subagent: Boolean(raw.subagent),
+      conversationId: String(raw.conversationId || ""),
+      rootConversationId: String(raw.rootConversationId || ""),
+      workspace: String(raw.workspace || ""),
+      cwd: String(raw.cwd || ""),
+      label: String(raw.label || ""),
+      ttlMs,
+      createdAt,
+      lastActivityAt,
+      lastMethod: String(raw.lastMethod || ""),
+      expiresAt,
+      deferredClose: Boolean(raw.deferredClose),
+      userExtendedUntil,
+      tabIds,
+      groupIdsByWindow,
+    };
+
+    this.sessions.set(session, record);
+    return record;
+  }
+
   async restore(openTabs) {
     const openIds = new Set(openTabs.map((t) => t.id));
     const liveGroupIds = new Set(openTabs.map((t) => t.groupId).filter((g) => g !== undefined && g >= 0));
@@ -560,18 +660,7 @@ class SessionStore {
             if (!raw || !raw.session) continue;
             // After SW restart debuggers are detached; existing-tab sessions should not linger as zombies.
             if (normalizeMode(raw.mode) === "existing-tab") continue;
-            this.upsert(raw);
-            const rec = this.sessions.get(raw.session);
-            if (!rec) continue;
-            if (raw.userKept) rec.userKept = true;
-            if (Array.isArray(raw.groupIdsByWindow)) {
-              for (const [wid, gid] of raw.groupIdsByWindow) {
-                if (liveGroupIds.has(gid)) {
-                  rec.groupIdsByWindow.set(Number(wid), Number(gid));
-                  this.groupToSession.set(Number(gid), rec.session);
-                }
-              }
-            }
+            this.hydrate(raw, liveGroupIds);
           }
         }
         // Backward compatibility with v1 persisted group tuples.
@@ -721,7 +810,7 @@ class SessionStore {
 // 2. Event-Driven Tab State Waiter (Replaces Busy-Polling Loops in cdp.attach)
 // ---------------------------------------------------------------------------
 
-async function waitForTabState(tabId, evaluate, { timeoutMs = 5000, pollMs = 45 } = {}) {
+async function waitForTabState(tabId, evaluate, { timeoutMs = 5000, pollMs = 45, onRegisterCancel = null } = {}) {
   const id = Number(tabId);
   const deadline = Date.now() + timeoutMs;
 
@@ -736,11 +825,16 @@ async function waitForTabState(tabId, evaluate, { timeoutMs = 5000, pollMs = 45 
     let pollTimer = null;
     let idleTimer = null;
     let deadlineTimer = null;
+    let unregisterCancel = null;
 
     const cleanup = () => {
       if (pollTimer) clearTimeout(pollTimer);
       if (idleTimer) clearTimeout(idleTimer);
       if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (unregisterCancel) {
+        unregisterCancel();
+        unregisterCancel = null;
+      }
       if (hasEvents) chrome.tabs.onUpdated?.removeListener?.(onUpdated);
       chrome.tabs.onRemoved?.removeListener?.(onRemoved);
     };
@@ -793,6 +887,9 @@ async function waitForTabState(tabId, evaluate, { timeoutMs = 5000, pollMs = 45 
 
     if (hasEvents) chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved?.addListener?.(onRemoved);
+    if (typeof onRegisterCancel === "function") {
+      unregisterCancel = onRegisterCancel(() => finish(new Error(`debugger attach cancelled for tab ${id}`)));
+    }
 
     schedulePoll();
     deadlineTimer = setTimeout(() => {
@@ -813,19 +910,61 @@ async function waitForTabState(tabId, evaluate, { timeoutMs = 5000, pollMs = 45 
 // ---------------------------------------------------------------------------
 
 class DebuggerManager {
-  constructor({ store, sendToHost, onMutated, onTabDetachedSessionSync }) {
+  constructor({
+    store,
+    sendToHost,
+    onMutated,
+    onTabDetachedSessionSync,
+    isPaused = () => false,
+    isClosingTab = () => false,
+    wasRecentlyRemoved = () => false,
+    onIdleCheck = () => {},
+    attachTimeoutMs = DEFAULT_ATTACH_TIMEOUT_MS,
+    recoveryDelayMs = SPURIOUS_DETACH_DELAY_MS,
+    recoveryRateLimitMs = SPURIOUS_DETACH_RATE_LIMIT_MS,
+  }) {
     this.store = store;
     this.sendToHost = sendToHost;
     this.onMutated = onMutated;
     this.onTabDetachedSessionSync = onTabDetachedSessionSync;
+    this.isPaused = isPaused;
+    this.isClosingTab = isClosingTab;
+    this.wasRecentlyRemoved = wasRecentlyRemoved;
+    this.onIdleCheck = onIdleCheck;
+    this.attachTimeoutMs = attachTimeoutMs;
+    this.recoveryDelayMs = recoveryDelayMs;
+    this.recoveryRateLimitMs = recoveryRateLimitMs;
+
     // tabId -> { targetInfo, attachedAt, session }
     this.attached = new Map();
     // tabId -> Promise<{ tabId, targetInfo }> (coalesces concurrent cdp.attach calls)
     this._inflight = new Map();
+    // tabId -> number (generation token of the active _inflight promise)
+    this._inflightGen = new Map();
+    // tabId -> number (monotonic attach/cancel generation counter)
+    this._attachGen = new Map();
+    // tabId -> Set<() => void> (immediate abort hooks for waiting attaches)
+    this._cancelHooks = new Map();
+    // tabId -> { cancelled: boolean, timer: any } (active spurious target_closed recovery)
+    this._recovering = new Map();
+    // tabId -> number (last recovery attempt timestamp for 1/3000ms rate limit)
+    this._lastRecoveryAt = new Map();
   }
 
   has(tabId) {
     return this.attached.has(Number(tabId));
+  }
+
+  isAttached(tabId) {
+    return this.attached.has(Number(tabId));
+  }
+
+  isInflight(tabId) {
+    return this._inflight.has(Number(tabId));
+  }
+
+  isRecovering(tabId) {
+    return this._recovering.has(Number(tabId));
   }
 
   get(tabId) {
@@ -836,20 +975,132 @@ class DebuggerManager {
     return this.attached.size;
   }
 
-  async attach(tabId, { session = "", waitForCommit = false } = {}) {
+  _registerCancelHook(tabId, fn) {
     const id = Number(tabId);
-    const inflight = this._inflight.get(id);
-    if (inflight) return inflight;
+    let set = this._cancelHooks.get(id);
+    if (!set) {
+      set = new Set();
+      this._cancelHooks.set(id, set);
+    }
+    set.add(fn);
+    return () => {
+      const s = this._cancelHooks.get(id);
+      if (!s) return;
+      s.delete(fn);
+      if (s.size === 0) this._cancelHooks.delete(id);
+    };
+  }
 
-    const job = this._doAttach(id, { session, waitForCommit }).finally(() => {
-      this._inflight.delete(id);
+  _bumpGen(tabId) {
+    const id = Number(tabId);
+    const next = (this._attachGen.get(id) || 0) + 1;
+    this._attachGen.set(id, next);
+    const hooks = this._cancelHooks.get(id);
+    if (hooks) {
+      this._cancelHooks.delete(id);
+      for (const fn of [...hooks]) {
+        try {
+          fn();
+        } catch {}
+      }
+    }
+    return next;
+  }
+
+  cancelRecovery(tabId) {
+    const id = Number(tabId);
+    const rec = this._recovering.get(id);
+    if (!rec) return;
+    rec.cancelled = true;
+    if (rec.timer) {
+      clearTimeout(rec.timer);
+      rec.timer = null;
+    }
+    const resolve = rec.resolve;
+    rec.resolve = null;
+    this._recovering.delete(id);
+    resolve?.();
+  }
+
+  async _attachWithTimeout(tabId, timeoutMs) {
+    const boundedMs = Math.max(10, Number(timeoutMs || this.attachTimeoutMs || DEFAULT_ATTACH_TIMEOUT_MS));
+    const attachPromise = chrome.debugger.attach({ tabId }, "1.3");
+    let timedOut = false;
+    let timer = null;
+    try {
+      await Promise.race([
+        attachPromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`chrome.debugger.attach timed out after ${boundedMs}ms for tab ${tabId}`));
+          }, boundedMs);
+        }),
+      ]);
+    } catch (err) {
+      if (timedOut) {
+        // Detach immediately AND roll back again if the hung attachPromise resolves later.
+        void chrome.debugger.detach({ tabId }).catch(() => {});
+        attachPromise
+          .then(() => chrome.debugger.detach({ tabId }).catch(() => {}))
+          .catch(() => {});
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async _enableInspectorBestEffort(tabId) {
+    let timer = null;
+    try {
+      await Promise.race([
+        chrome.debugger.sendCommand({ tabId }, "Inspector.enable", {}).catch(() => {}),
+        new Promise((r) => {
+          timer = setTimeout(r, 1500);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async attach(tabId, { session = "", waitForCommit = false, attachTimeoutMs } = {}) {
+    const id = Number(tabId);
+    while (this._inflight.has(id)) {
+      const existing = this._inflight.get(id);
+      const inflightGen = this._inflightGen.get(id);
+      if (inflightGen !== undefined && inflightGen === this._attachGen.get(id) && !this.isPaused()) {
+        return existing;
+      }
+      // Prior attach was cancelled/paused and is rolling back; wait for clean teardown first.
+      await existing.catch(() => {});
+    }
+
+    if (this.isPaused()) {
+      throw new Error("bridge is paused");
+    }
+
+    const gen = this._bumpGen(id);
+    const job = this._doAttach(id, gen, { session, waitForCommit, attachTimeoutMs }).finally(() => {
+      if (this._inflight.get(id) === job) {
+        this._inflight.delete(id);
+        this._inflightGen.delete(id);
+      }
     });
     this._inflight.set(id, job);
+    this._inflightGen.set(id, gen);
     return job;
   }
 
-  async _doAttach(tabId, { session, waitForCommit }) {
+  async _doAttach(tabId, gen, { session, waitForCommit, attachTimeoutMs }) {
+    const isCancelled = () => this._attachGen.get(tabId) !== gen || this.isPaused();
+    const cancelError = () => new Error(`debugger attach cancelled for tab ${tabId}`);
+
+    if (isCancelled()) throw cancelError();
+
     let tab = await chrome.tabs.get(tabId);
+    if (isCancelled()) throw cancelError();
 
     // For newly popped-up child tabs, wait for initial cross-origin navigation to commit
     // before attaching chrome.debugger so we don't miss Page.frameNavigated across RFH swap.
@@ -868,8 +1119,13 @@ class DebuggerManager {
           idleSince = 0;
           return { done: false };
         },
-        { timeoutMs: 5000, pollMs: 40 }
+        {
+          timeoutMs: 5000,
+          pollMs: 40,
+          onRegisterCancel: (fn) => this._registerCancelHook(tabId, fn),
+        }
       );
+      if (isCancelled()) throw cancelError();
     }
 
     const preUrl = tab.url || tab.pendingUrl || "";
@@ -880,6 +1136,7 @@ class DebuggerManager {
     // Wake ONLY this explicitly targeted discarded/sleeping tab before attaching debugger.
     if (tab.discarded && typeof chrome.tabs.reload === "function") {
       await chrome.tabs.reload(tabId);
+      if (isCancelled()) throw cancelError();
       let sawUndiscardedAt = 0;
       tab = await waitForTabState(
         tabId,
@@ -891,17 +1148,33 @@ class DebuggerManager {
           }
           return { done: false };
         },
-        { timeoutMs: 5000, pollMs: 100 }
+        {
+          timeoutMs: 5000,
+          pollMs: 100,
+          onRegisterCancel: (fn) => this._registerCancelHook(tabId, fn),
+        }
       );
+      if (isCancelled()) throw cancelError();
       const postUrl = tab.url || tab.pendingUrl || "";
       if (!isDebuggableUrl(postUrl)) {
         throw new Error(`cannot attach debugger to restricted browser page: ${postUrl}`);
       }
     }
 
+    if (isCancelled()) throw cancelError();
+
     const newlyAttached = !this.attached.has(tabId);
+    let didChromeAttach = false;
     if (newlyAttached) {
-      await chrome.debugger.attach({ tabId }, "1.3");
+      await this._attachWithTimeout(tabId, attachTimeoutMs);
+      didChromeAttach = true;
+    }
+
+    if (isCancelled()) {
+      if (didChromeAttach) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+      }
+      throw cancelError();
     }
 
     let targetInfo;
@@ -910,14 +1183,33 @@ class DebuggerManager {
       targetInfo = res?.targetInfo;
     } catch (err) {
       // Roll back debugger attachment so Chrome does not keep a dangling yellow infobar.
-      if (newlyAttached) {
+      if (didChromeAttach) {
         await chrome.debugger.detach({ tabId }).catch(() => {});
       }
       throw err;
     }
 
+    if (isCancelled()) {
+      if (didChromeAttach) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+      }
+      throw cancelError();
+    }
+
+    // Enable Inspector domain (best-effort) so Inspector.targetCrashed / targetReloadedAfterCrash flow to host.
+    await this._enableInspectorBestEffort(tabId);
+
+    if (isCancelled()) {
+      if (didChromeAttach) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+      }
+      throw cancelError();
+    }
+
     const effectiveSession = String(session || this.store.ownerOfTab(tabId) || "");
     this.attached.set(tabId, { targetInfo, attachedAt: Date.now(), session: effectiveSession });
+    setTabBadge(tabId, true);
+    this.onMutated();
     if (effectiveSession) {
       const s = this.store.get(effectiveSession);
       if (s) {
@@ -928,15 +1220,32 @@ class DebuggerManager {
         await this.store.persist();
       }
     }
-    setTabBadge(tabId, true);
-    this.onMutated();
     return { tabId, targetInfo };
   }
 
   async detach(tabId, reason = "detached", { notifyHost = false, syncSession = false } = {}) {
     const id = Number(tabId);
+    const inflight = this._inflight.get(id);
+    if (inflight) {
+      this._bumpGen(id);
+      await inflight.catch(() => {});
+    }
+    this.cancelRecovery(id);
+
     const prev = this.attached.get(id);
-    if (!prev) return false;
+    if (!prev) {
+      if (inflight) {
+        await chrome.debugger.detach({ tabId: id }).catch(() => {});
+        setTabBadge(id, false);
+        if (notifyHost) {
+          this.sendToHost({ type: "cdp.detached", tabId: id, reason });
+        }
+        this.onMutated();
+        this.onIdleCheck();
+        return true;
+      }
+      return false;
+    }
     this.attached.delete(id);
     await chrome.debugger.detach({ tabId: id }).catch(() => {});
     setTabBadge(id, false);
@@ -947,23 +1256,143 @@ class DebuggerManager {
       await this.onTabDetachedSessionSync(prev.session, reason);
     }
     this.onMutated();
+    this.onIdleCheck();
     return true;
+  }
+
+  _finalizeExternalDetach(id, reason, { hint = "" } = {}) {
+    const prev = this.attached.get(id);
+    this.attached.delete(id);
+    setTabBadge(id, false);
+    const msg = { type: "cdp.detached", tabId: id, reason };
+    if (hint) msg.hint = hint;
+    this.sendToHost(msg);
+    this.onMutated();
+    if (prev?.session) {
+      void Promise.resolve(this.onTabDetachedSessionSync(prev.session, reason))
+        .catch(() => {})
+        .finally(() => this.onIdleCheck());
+    } else {
+      this.onIdleCheck();
+    }
   }
 
   handleExternalDetach(tabId, reason) {
     const id = Number(tabId);
     const prev = this.attached.get(id);
-    this.attached.delete(id);
-    setTabBadge(id, false);
-    this.sendToHost({ type: "cdp.detached", tabId: id, reason });
-    if (prev?.session) {
-      void this.onTabDetachedSessionSync(prev.session, reason);
+
+    // Playwright #42089: Chrome can emit spurious target_closed on custom-scheme iframes or
+    // foreign-extension injected frames while the tab itself remains open and debuggable.
+    if (
+      reason === "target_closed" &&
+      prev &&
+      !this.wasRecentlyRemoved(id) &&
+      !this.isClosingTab(id) &&
+      !this.isPaused()
+    ) {
+      if (this._recovering.has(id)) return;
+      const now = Date.now();
+      const lastAttempt = this._lastRecoveryAt.get(id) || 0;
+      if (now - lastAttempt < this.recoveryRateLimitMs) {
+        this._finalizeExternalDetach(id, reason, { hint: SPURIOUS_DETACH_HINT });
+        return;
+      }
+      this._lastRecoveryAt.set(id, now);
+      void this._attemptSpuriousRecovery(id, reason);
+      return;
     }
-    this.onMutated();
+
+    this._finalizeExternalDetach(id, reason);
+  }
+
+  async _attemptSpuriousRecovery(id, reason) {
+    const rec = { cancelled: false, timer: null, resolve: null };
+    this._recovering.set(id, rec);
+    try {
+      await new Promise((resolve) => {
+        rec.resolve = resolve;
+        rec.timer = setTimeout(() => {
+          rec.timer = null;
+          rec.resolve = null;
+          resolve();
+        }, this.recoveryDelayMs);
+      });
+
+      if (rec.cancelled || !this.attached.has(id)) return;
+      if (this.wasRecentlyRemoved(id) || this.isClosingTab(id) || this.isPaused()) {
+        if (!this.wasRecentlyRemoved(id) && !this.isClosingTab(id)) {
+          if (this._recovering.get(id) === rec) this._recovering.delete(id);
+          this._finalizeExternalDetach(id, reason);
+        }
+        return;
+      }
+
+      let tab = null;
+      try {
+        tab = await chrome.tabs.get(id);
+      } catch {
+        tab = null;
+      }
+
+      if (rec.cancelled || !this.attached.has(id)) return;
+
+      const tabUrl = tab?.url || tab?.pendingUrl || "";
+      if (!tab || !isDebuggableUrl(tabUrl)) {
+        if (this._recovering.get(id) === rec) this._recovering.delete(id);
+        this._finalizeExternalDetach(id, reason);
+        return;
+      }
+
+      let reattached = false;
+      try {
+        await this._attachWithTimeout(id, this.attachTimeoutMs);
+        reattached = true;
+      } catch {
+        if (!rec.cancelled && this.attached.has(id)) {
+          if (this._recovering.get(id) === rec) this._recovering.delete(id);
+          this._finalizeExternalDetach(id, reason);
+        }
+        return;
+      }
+
+      if (rec.cancelled || !this.attached.has(id) || this.isPaused() || this.wasRecentlyRemoved(id) || this.isClosingTab(id)) {
+        if (reattached) {
+          await chrome.debugger.detach({ tabId: id }).catch(() => {});
+        }
+        return;
+      }
+
+      await this._enableInspectorBestEffort(id);
+
+      if (rec.cancelled || !this.attached.has(id) || this.isPaused() || this.wasRecentlyRemoved(id) || this.isClosingTab(id)) {
+        if (reattached) {
+          await chrome.debugger.detach({ tabId: id }).catch(() => {});
+        }
+        return;
+      }
+
+      setTabBadge(id, true);
+      this.sendToHost({ type: "cdp.reattached", tabId: id, reason: "spurious_target_closed" });
+      this.onMutated();
+    } finally {
+      if (rec.timer) {
+        clearTimeout(rec.timer);
+        rec.timer = null;
+      }
+      rec.resolve = null;
+      if (this._recovering.get(id) === rec) {
+        this._recovering.delete(id);
+      }
+    }
   }
 
   clearTabSilently(tabId) {
     const id = Number(tabId);
+    this.cancelRecovery(id);
+    if (this._inflight.has(id)) {
+      this._bumpGen(id);
+    }
+    this._lastRecoveryAt.delete(id);
     if (this.attached.delete(id)) {
       setTabBadge(id, false);
       this.onMutated();
@@ -1002,15 +1431,16 @@ class TabCloser {
   handleDebuggerEvent(source, method, params) {
     if (
       source?.tabId !== undefined &&
-      this.closingTabs.has(source.tabId) &&
-      method === "Page.javascriptDialogOpening" &&
-      params?.type === "beforeunload"
+      this.closingTabs.has(Number(source.tabId)) &&
+      method === "Page.javascriptDialogOpening"
     ) {
       const target = source.sessionId
         ? { tabId: source.tabId, sessionId: source.sessionId }
         : { tabId: source.tabId };
+      // Accept beforeunload (leave page) & alert; dismiss confirm/prompt safely during tab close.
+      const accept = params?.type === "beforeunload" || params?.type === "alert";
       void chrome.debugger
-        .sendCommand(target, "Page.handleJavaScriptDialog", { accept: true })
+        .sendCommand(target, "Page.handleJavaScriptDialog", { accept })
         .catch(() => {});
       return true;
     }
@@ -1199,9 +1629,11 @@ class TabCloser {
 // ---------------------------------------------------------------------------
 
 class ExpiryScheduler {
-  constructor({ store, onSweepSession }) {
+  constructor({ store, onSweepSession, onSweepOrphans = null, onSweepDone = null }) {
     this.store = store;
     this.onSweepSession = onSweepSession;
+    this.onSweepOrphans = onSweepOrphans;
+    this.onSweepDone = onSweepDone;
     this._timer = null;
     this._scheduledAlarmWhen = 0;
     this._sweepActive = false;
@@ -1284,10 +1716,14 @@ class ExpiryScheduler {
         for (const item of expired) {
           await this.onSweepSession(item.name, item.mode).catch(() => {});
         }
+        if (typeof this.onSweepOrphans === "function") {
+          await this.onSweepOrphans().catch(() => {});
+        }
       } while (this._sweepAgain);
     })().finally(() => {
       this._sweepPromise = null;
       this.sync();
+      this.onSweepDone?.();
     });
     return this._sweepPromise;
   }
@@ -1471,7 +1907,120 @@ class WindowFocusGuard {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Global Runtime Wiring, HostTransport & PopupHub
+// 7. ChunkReassembler (Bounded TTL + Total-Byte-Cap Native Messaging Reassembly)
+// ---------------------------------------------------------------------------
+
+class ChunkReassembler {
+  constructor({ ttlMs = CHUNK_TTL_MS, maxTotalBytes = MAX_INCOMING_CHUNK_BYTES } = {}) {
+    this.ttlMs = ttlMs;
+    this.maxTotalBytes = maxTotalBytes;
+    // chunkId -> { total, received, parts, encoding, bytes, updatedAt } (Map order = LRU)
+    this.entries = new Map();
+    this.totalBytes = 0;
+  }
+
+  clear() {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+
+  _delete(chunkId) {
+    const entry = this.entries.get(chunkId);
+    if (!entry) return;
+    this.entries.delete(chunkId);
+    this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
+  }
+
+  evictExpired(now = Date.now()) {
+    for (const [cid, entry] of [...this.entries.entries()]) {
+      if (now - entry.updatedAt > this.ttlMs) {
+        this._delete(cid);
+      }
+    }
+  }
+
+  push(msg, now = Date.now()) {
+    const { chunkId, index, total, data, encoding } = msg;
+    if (
+      !chunkId ||
+      !Number.isInteger(total) ||
+      total <= 0 ||
+      total > MAX_CHUNKS_PER_MESSAGE ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= total ||
+      typeof data !== "string"
+    ) {
+      return null;
+    }
+
+    this.evictExpired(now);
+
+    const enc = encoding || "utf16";
+    const chunkBytes = enc === "base64" ? data.length : data.length * 2;
+    if (chunkBytes > this.maxTotalBytes) {
+      this._delete(chunkId);
+      return null;
+    }
+
+    let entry = this.entries.get(chunkId);
+    if (entry && (entry.total !== total || entry.encoding !== enc)) {
+      this._delete(chunkId);
+      entry = null;
+    }
+    if (!entry) {
+      entry = { total, received: 0, parts: new Array(total), encoding: enc, bytes: 0, updatedAt: now };
+      this.entries.set(chunkId, entry);
+    }
+
+    if (entry.parts[index] === undefined) {
+      if (entry.bytes + chunkBytes > this.maxTotalBytes) {
+        this._delete(chunkId);
+        return null;
+      }
+      // Evict oldest incomplete transfers until adding this chunk stays within maxTotalBytes.
+      while (this.totalBytes + chunkBytes > this.maxTotalBytes) {
+        let evicted = false;
+        for (const oldId of this.entries.keys()) {
+          if (oldId !== chunkId) {
+            this._delete(oldId);
+            evicted = true;
+            break;
+          }
+        }
+        if (!evicted) {
+          this._delete(chunkId);
+          return null;
+        }
+      }
+      entry.parts[index] = data;
+      entry.received += 1;
+      entry.bytes += chunkBytes;
+      this.totalBytes += chunkBytes;
+    }
+
+    entry.updatedAt = now;
+    // Refresh LRU order.
+    this.entries.delete(chunkId);
+    this.entries.set(chunkId, entry);
+
+    if (entry.received < entry.total) return null;
+
+    this._delete(chunkId);
+    try {
+      const text =
+        entry.encoding === "base64"
+          ? decodeBase64Utf8(entry.parts.join(""))
+          : entry.parts.join("");
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Global Runtime Wiring, HostTransport, Optional Downloads & PopupHub
 // ---------------------------------------------------------------------------
 
 let port = null;
@@ -1480,6 +2029,8 @@ let lastError = "";
 let reconnectDelayMs = 1000;
 let reconnectAttempts = 0;
 let reconnectTimer = null;
+let reconnectAlarmActive = false;
+let _connectPromise = null;
 
 let instanceId = "";
 let probeNonce = "";
@@ -1487,14 +2038,41 @@ let binding = null;
 let paused = false;
 let booted = false;
 let bootPromise = null;
+let pendingUpdate = false;
+let downloadsPermission = false;
+let downloadListenersRegistered = false;
 
-// chunkId -> { total, received, parts, encoding }
-const incomingChunks = new Map();
+const incomingChunks = new ChunkReassembler();
+// tabId -> expiresAt (synchronously populated on chrome.tabs.onRemoved for spurious target_closed detection)
+const _removedTabIds = new Map();
 const popupPorts = new Set();
 let popupPushTimer = null;
 
+function recordRemovedTab(tabId) {
+  const id = Number(tabId);
+  if (!Number.isFinite(id)) return;
+  const now = Date.now();
+  if (_removedTabIds.size > 64) {
+    for (const [tid, exp] of [..._removedTabIds.entries()]) {
+      if (now > exp) _removedTabIds.delete(tid);
+    }
+  }
+  _removedTabIds.set(id, now + REMOVED_TAB_TTL_MS);
+}
+
+function wasRecentlyRemovedTab(tabId) {
+  const id = Number(tabId);
+  const exp = _removedTabIds.get(id);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    _removedTabIds.delete(id);
+    return false;
+  }
+  return true;
+}
+
 function isConnected() {
-  return connectionState === "connected" || connectionState === "connecting";
+  return connectionState === "connected";
 }
 
 function isHostMissing() {
@@ -1506,7 +2084,7 @@ function setGlobalBadge() {
     chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#64748B" }).catch(() => {});
     chrome.action.setBadgeTextColor?.({ color: "#FFFFFF" }).catch(() => {});
-  } else if (isConnected() || isHostMissing()) {
+  } else if (isConnected() || connectionState === "connecting" || isHostMissing()) {
     chrome.action.setBadgeText({ text: "" }).catch(() => {});
   } else {
     chrome.action.setBadgeText({ text: "!" }).catch(() => {});
@@ -1534,6 +2112,135 @@ function schedulePopupPush() {
   }, 80);
 }
 
+function isBridgeIdle() {
+  return (
+    debuggerMgr.size === 0 &&
+    debuggerMgr._inflight.size === 0 &&
+    debuggerMgr._recovering.size === 0 &&
+    store.sessions.size === 0
+  );
+}
+
+function maybeApplyPendingUpdate() {
+  if (!pendingUpdate) return false;
+  if (!isBridgeIdle()) return false;
+  if (typeof chrome.runtime?.reload === "function") {
+    pendingUpdate = false;
+    try {
+      chrome.runtime.reload();
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+// Optional `downloads` permission helpers & event forwarding
+function serializeDownloadItem(item) {
+  if (!item || typeof item !== "object") return null;
+  return {
+    id: Number(item.id),
+    url: String(item.url || ""),
+    finalUrl: String(item.finalUrl || ""),
+    referrer: String(item.referrer || ""),
+    filename: String(item.filename || ""),
+    mime: String(item.mime || ""),
+    state: String(item.state || ""),
+    paused: Boolean(item.paused),
+    danger: String(item.danger || ""),
+    error: item.error ? String(item.error) : "",
+    bytesReceived: Number(item.bytesReceived || 0),
+    totalBytes: Number(item.totalBytes ?? -1),
+    fileSize: Number(item.fileSize ?? -1),
+    startTime: String(item.startTime || ""),
+    endTime: String(item.endTime || ""),
+    ...(item.exists !== undefined ? { exists: Boolean(item.exists) } : {}),
+  };
+}
+
+function handleDownloadCreated(item) {
+  if (!downloadsPermission || !item) return;
+  const download = serializeDownloadItem(item);
+  if (download) {
+    sendToHost({ type: "download.created", download });
+  }
+}
+
+function handleDownloadChanged(delta) {
+  if (!downloadsPermission || !delta || delta.id === undefined) return;
+  const id = Number(delta.id);
+  if (!Number.isFinite(id)) return;
+  const needsFullItem = Boolean(
+    delta.state?.current === "complete" ||
+      delta.state?.current === "interrupted" ||
+      delta.filename?.current ||
+      delta.error?.current
+  );
+  const buildFallbackPatch = () => {
+    const patch = { id };
+    if (delta.filename?.current !== undefined) patch.filename = String(delta.filename.current || "");
+    if (delta.url?.current !== undefined) patch.url = String(delta.url.current || "");
+    if (delta.finalUrl?.current !== undefined) patch.finalUrl = String(delta.finalUrl.current || "");
+    if (delta.state?.current !== undefined) patch.state = String(delta.state.current || "");
+    if (delta.error?.current !== undefined) patch.error = String(delta.error.current || "");
+    if (delta.paused?.current !== undefined) patch.paused = Boolean(delta.paused.current);
+    return patch;
+  };
+  if (needsFullItem && typeof chrome.downloads?.search === "function") {
+    Promise.resolve(chrome.downloads.search({ id }))
+      .then((items) => {
+        const full = Array.isArray(items) && items.length > 0 ? serializeDownloadItem(items[0]) : null;
+        sendToHost({ type: "download.changed", download: full || buildFallbackPatch() });
+      })
+      .catch(() => {
+        sendToHost({ type: "download.changed", download: buildFallbackPatch() });
+      });
+  } else {
+    sendToHost({ type: "download.changed", download: buildFallbackPatch() });
+  }
+}
+
+function syncDownloadListeners() {
+  if (
+    downloadsPermission &&
+    chrome.downloads?.onCreated?.addListener &&
+    chrome.downloads?.onChanged?.addListener
+  ) {
+    if (!downloadListenersRegistered) {
+      chrome.downloads.onCreated.addListener(handleDownloadCreated);
+      chrome.downloads.onChanged.addListener(handleDownloadChanged);
+      downloadListenersRegistered = true;
+    }
+  } else if (!downloadsPermission && downloadListenersRegistered) {
+    try {
+      chrome.downloads?.onCreated?.removeListener?.(handleDownloadCreated);
+      chrome.downloads?.onChanged?.removeListener?.(handleDownloadChanged);
+    } catch {}
+    downloadListenersRegistered = false;
+  }
+}
+
+async function checkDownloadsPermission() {
+  if (typeof chrome.permissions?.contains !== "function") return false;
+  try {
+    return Boolean(await chrome.permissions.contains({ permissions: ["downloads"] }));
+  } catch {
+    return false;
+  }
+}
+
+function applyDownloadsPermission(granted, { notifyHost = true } = {}) {
+  const next = Boolean(granted);
+  const changed = next !== downloadsPermission;
+  downloadsPermission = next;
+  syncDownloadListeners();
+  if (changed) {
+    if (notifyHost) {
+      sendToHost({ type: "permissions.changed", downloadsPermission });
+    }
+    schedulePopupPush();
+  }
+}
+
 const store = new SessionStore({
   onMutated: () => schedulePopupPush(),
   onScheduleSync: (opts) => scheduler.sync(opts),
@@ -1544,10 +2251,45 @@ const debuggerMgr = new DebuggerManager({
   sendToHost,
   onMutated: () => schedulePopupPush(),
   onTabDetachedSessionSync: (session, reason) => onSessionTabDetached(session, reason),
+  isPaused: () => paused,
+  isClosingTab: (tabId) => tabCloser.closingTabs.has(Number(tabId)),
+  wasRecentlyRemoved: (tabId) => wasRecentlyRemovedTab(tabId),
+  onIdleCheck: () => maybeApplyPendingUpdate(),
 });
 
 const tabCloser = new TabCloser({ debuggerMgr, store });
 const focusGuard = new WindowFocusGuard({ store });
+
+async function sweepOrphanDebuggers() {
+  if (typeof chrome.debugger?.getTargets !== "function") return 0;
+  let targets;
+  try {
+    targets = await chrome.debugger.getTargets();
+  } catch {
+    return 0;
+  }
+  if (!Array.isArray(targets)) return 0;
+  let detachedCount = 0;
+  for (const target of targets) {
+    if (!target || !target.attached) continue;
+    const tid = Number(target.tabId);
+    if (!Number.isFinite(tid)) continue;
+    if (
+      debuggerMgr.has(tid) ||
+      debuggerMgr.isInflight(tid) ||
+      debuggerMgr.isRecovering(tid) ||
+      tabCloser.closingTabs.has(tid)
+    ) {
+      continue;
+    }
+    try {
+      await chrome.debugger.detach({ tabId: tid });
+      setTabBadge(tid, false);
+      detachedCount += 1;
+    } catch {}
+  }
+  return detachedCount;
+}
 
 const scheduler = new ExpiryScheduler({
   store,
@@ -1559,6 +2301,11 @@ const scheduler = new ExpiryScheduler({
     } else {
       await detachSessionOnly(name, "expired");
     }
+  },
+  onSweepOrphans: () => sweepOrphanDebuggers(),
+  onSweepDone: () => {
+    incomingChunks.evictExpired();
+    maybeApplyPendingUpdate();
   },
 });
 
@@ -1584,6 +2331,7 @@ async function onSessionTabDetached(session, reason) {
     store.deleteSession(session);
     await store.persist();
     sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
+    maybeApplyPendingUpdate();
   } else if (s.mode === "keep-open") {
     await orphanSessionGroup(session, reason).catch(() => {});
   } else if (s.mode === "temp-group") {
@@ -1655,6 +2403,7 @@ async function closeSessionTabs(session, reason = "closed") {
     }
     await store.persist();
     sendToHost({ type: "session.closed", session, reason, closedTabs: closed });
+    maybeApplyPendingUpdate();
     return { closed };
   });
 }
@@ -1668,13 +2417,14 @@ async function orphanSessionGroup(session, reason = "orphaned") {
     }
     const tabIds = new Set([...store.collectOwnedTabs(session), ...(s ? s.tabIds : [])]);
     for (const tid of tabIds) {
-      if (debuggerMgr.has(tid)) {
+      if (debuggerMgr.has(tid) || debuggerMgr.isInflight(tid) || debuggerMgr.isRecovering(tid)) {
         await debuggerMgr.detach(tid, reason, { notifyHost: true, syncSession: false });
       }
     }
     store.deleteSession(session);
     await store.persist();
     sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
+    maybeApplyPendingUpdate();
     return { ok: true };
   });
 }
@@ -1687,8 +2437,12 @@ async function detachSessionOnly(session, reason = "detached") {
     for (const [tid, att] of debuggerMgr.attached.entries()) {
       if (att.session === session || `tab-${tid}` === session) tabIds.add(tid);
     }
+    if (s?.mode === "temp-group") {
+      // Mark deferred before detaching so any concurrent onClientDisconnected honors deferral.
+      s.deferredClose = true;
+    }
     for (const tid of tabIds) {
-      if (debuggerMgr.has(tid)) {
+      if (debuggerMgr.has(tid) || debuggerMgr.isInflight(tid) || debuggerMgr.isRecovering(tid)) {
         await debuggerMgr.detach(tid, reason, { notifyHost: true, syncSession: false });
       }
     }
@@ -1700,6 +2454,7 @@ async function detachSessionOnly(session, reason = "detached") {
       store.deleteSession(session);
       await store.persist();
       sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
+      maybeApplyPendingUpdate();
     } else if (s?.mode === "temp-group") {
       s.deferredClose = true;
       await store.persist();
@@ -1709,6 +2464,7 @@ async function detachSessionOnly(session, reason = "detached") {
       store.deleteSession(session);
       await store.persist();
       sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
+      maybeApplyPendingUpdate();
     }
     return { ok: true };
   });
@@ -1727,7 +2483,7 @@ async function handleClientDisconnected(session, { forceClose = false } = {}) {
     await orphanSessionGroup(session, "client_disconnected");
     return { action: "orphaned", closed: [] };
   }
-  if (!forceClose && s.userExtendedUntil > Date.now()) {
+  if (!forceClose && (s.deferredClose || s.userExtendedUntil > Date.now())) {
     await detachSessionOnly(session, "deferred_ttl");
     return { action: "deferred", closed: [] };
   }
@@ -1736,12 +2492,28 @@ async function handleClientDisconnected(session, { forceClose = false } = {}) {
 }
 
 async function detachAllDebuggers(reason = "detached_all", { preserveKeepOpen = false } = {}) {
-  const tabIds = [...debuggerMgr.attached.keys()];
+  // Pre-mark deferredClose BEFORE notifying host of cdp.detached so any immediate
+  // session.onClientDisconnected callback defers closing temp-group tabs instead of racing.
+  let changed = false;
+  for (const s of store.sessions.values()) {
+    if (s.mode === "temp-group" || (s.mode === "keep-open" && preserveKeepOpen)) {
+      if (!s.deferredClose) {
+        s.deferredClose = true;
+        changed = true;
+      }
+    }
+  }
+
+  const tabIdSet = new Set([
+    ...debuggerMgr.attached.keys(),
+    ...debuggerMgr._inflight.keys(),
+    ...debuggerMgr._recovering.keys(),
+  ]);
+  const tabIds = [...tabIdSet];
   await Promise.all(
     tabIds.map((tid) => debuggerMgr.detach(tid, reason, { notifyHost: true, syncSession: false }))
   );
 
-  let changed = false;
   const keepOpenToOrphan = [];
   for (const [name, s] of [...store.sessions.entries()]) {
     if (s.mode === "existing-tab") {
@@ -1768,6 +2540,7 @@ async function detachAllDebuggers(reason = "detached_all", { preserveKeepOpen = 
     scheduler.sync();
   }
   schedulePopupPush();
+  maybeApplyPendingUpdate();
 }
 
 async function focusTabAndWindow(tabId) {
@@ -1784,8 +2557,28 @@ async function focusTabAndWindow(tabId) {
 // Native Messaging Transport
 // ---------------------------------------------------------------------------
 
+function ensureReconnectAlarm() {
+  if (reconnectAlarmActive || paused || isHostMissing()) return;
+  try {
+    chrome.alarms?.create(ALARM_RECONNECT, { periodInMinutes: 0.5 });
+    reconnectAlarmActive = true;
+  } catch {}
+}
+
+function clearReconnectAlarm() {
+  reconnectAlarmActive = false;
+  chrome.alarms?.clear(ALARM_RECONNECT)?.catch?.(() => {});
+}
+
 function scheduleReconnect() {
-  if (paused || isHostMissing() || reconnectTimer) return;
+  if (paused || isHostMissing()) {
+    clearReconnectAlarm();
+    return;
+  }
+  // Always keep a persistent 30s MV3 alarm fallback so SW suspension or fast-backoff exhaustion
+  // never permanently stops reconnecting to the local host.
+  ensureReconnectAlarm();
+  if (reconnectTimer) return;
   if (reconnectAttempts >= MAX_TRANSIENT_RECONNECTS) return;
   const delay = reconnectDelayMs;
   reconnectAttempts += 1;
@@ -1801,6 +2594,9 @@ function disconnectHost() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (paused) {
+    clearReconnectAlarm();
+  }
   incomingChunks.clear();
   if (port) {
     const p = port;
@@ -1814,8 +2610,18 @@ function disconnectHost() {
   schedulePopupPush();
 }
 
-async function connectHost() {
+function connectHost() {
+  if (paused || port) return Promise.resolve();
+  if (_connectPromise) return _connectPromise;
+  _connectPromise = _doConnectHost().finally(() => {
+    _connectPromise = null;
+  });
+  return _connectPromise;
+}
+
+async function _doConnectHost() {
   if (paused || port) return;
+  let p = null;
   try {
     if (!probeNonce) {
       probeNonce = crypto.randomUUID();
@@ -1823,17 +2629,20 @@ async function connectHost() {
     }
     if (paused || port) return;
 
-    const p = chrome.runtime.connectNative(HOST_NAME);
+    p = chrome.runtime.connectNative(HOST_NAME);
     port = p;
     connectionState = "connecting";
     lastError = "";
     setGlobalBadge();
+    schedulePopupPush();
 
     p.onMessage.addListener((msg) => {
+      if (port !== p) return;
       reconnectDelayMs = 1000;
       reconnectAttempts = 0;
       if (connectionState !== "connected") {
         connectionState = "connected";
+        clearReconnectAlarm();
         setGlobalBadge();
         schedulePopupPush();
       }
@@ -1850,6 +2659,7 @@ async function connectHost() {
         connectionState = paused ? "paused" : missing ? "host_missing" : "disconnected";
         setGlobalBadge();
         schedulePopupPush();
+        if (missing || paused) clearReconnectAlarm();
         // Transient host disconnect preserves keep-open tab groups so reconnect doesn't destroy them.
         void detachAllDebuggers("host_disconnected", { preserveKeepOpen: !missing && !paused });
         if (!missing && !paused) scheduleReconnect();
@@ -1857,6 +2667,8 @@ async function connectHost() {
     });
 
     const sessions = await store.buildSnapshot(null, debuggerMgr.attached);
+    // Guard against port disconnect/replacement while awaiting buildSnapshot().
+    if (port !== p || paused) return;
     sendToHost({
       type: "hello",
       extVersion: chrome.runtime.getManifest().version,
@@ -1864,17 +2676,21 @@ async function connectHost() {
       probeNonce,
       binding,
       paused,
+      downloadsPermission,
       sessions,
       userAgent: navigator.userAgent,
     });
   } catch (err) {
-    port = null;
+    if (!p || port === p) {
+      port = null;
+    }
     incomingChunks.clear();
     lastError = err?.message || String(err);
     connectionState = isHostMissingError(lastError) ? "host_missing" : "disconnected";
     setGlobalBadge();
     schedulePopupPush();
-    if (!isHostMissing()) scheduleReconnect();
+    if (isHostMissing() || paused) clearReconnectAlarm();
+    else scheduleReconnect();
   }
 }
 
@@ -1884,39 +2700,8 @@ async function handleHostMessage(rawMsg) {
 
   let msg = rawMsg;
   if (msg.type === "chunk") {
-    const { chunkId, index, total, data, encoding } = msg;
-    if (
-      !chunkId ||
-      !Number.isInteger(total) ||
-      total <= 0 ||
-      total > 4096 ||
-      !Number.isInteger(index) ||
-      index < 0 ||
-      index >= total ||
-      typeof data !== "string"
-    ) {
-      return;
-    }
-    let entry = incomingChunks.get(chunkId);
-    if (!entry) {
-      entry = { total, received: 0, parts: new Array(total), encoding: encoding || "utf16" };
-      incomingChunks.set(chunkId, entry);
-    }
-    if (entry.parts[index] === undefined) {
-      entry.parts[index] = data;
-      entry.received += 1;
-    }
-    if (entry.received < entry.total) return;
-    incomingChunks.delete(chunkId);
-    try {
-      const text =
-        entry.encoding === "base64"
-          ? decodeBase64Utf8(entry.parts.join(""))
-          : entry.parts.join("");
-      msg = JSON.parse(text);
-    } catch {
-      return;
-    }
+    msg = incomingChunks.push(msg);
+    if (!msg) return;
   }
 
   if (msg.type === "host.hello") {
@@ -1934,9 +2719,24 @@ async function handleHostMessage(rawMsg) {
   const { id, method, params } = msg;
   try {
     const result = await dispatchRequest(method, params || {});
-    sendToHost({ type: "res", id, ok: true, result: result ?? {} });
+    if (!sendToHost({ type: "res", id, ok: true, result: result ?? {} }) && port) {
+      const detail = lastError ? `: ${lastError}` : "";
+      sendToHost({
+        type: "res",
+        id,
+        ok: false,
+        error: { message: `response exceeded Native Messaging size limit${detail}` },
+      });
+    }
   } catch (err) {
-    sendToHost({ type: "res", id, ok: false, error: parseCdpError(err) });
+    if (!sendToHost({ type: "res", id, ok: false, error: parseCdpError(err) }) && port) {
+      sendToHost({
+        type: "res",
+        id,
+        ok: false,
+        error: { message: "response exceeded Native Messaging size limit" },
+      });
+    }
   }
 }
 
@@ -1947,7 +2747,7 @@ async function handleHostMessage(rawMsg) {
 async function dispatchRequest(method, params) {
   switch (method) {
     case "ping":
-      return { ok: true, instanceId, binding, paused };
+      return { ok: true, instanceId, binding, paused, downloadsPermission };
 
     case "binding.set": {
       binding = {
@@ -1976,6 +2776,8 @@ async function dispatchRequest(method, params) {
         closeOnDisconnect: params.closeOnDisconnect,
         ttlMs: params.ttlMs,
         forceClose: Boolean(params.forceClose),
+        label: typeof params.label === "string" ? params.label : undefined,
+        background: typeof params.background === "boolean" ? params.background : undefined,
       });
       await store.persist();
       return { ok: true, updated: true, session: updated };
@@ -2134,6 +2936,7 @@ async function dispatchRequest(method, params) {
       return await debuggerMgr.attach(params.tabId, {
         session: params.session || "",
         waitForCommit: Boolean(params.waitForCommit),
+        attachTimeoutMs: parseOptionalFiniteNumber(params.attachTimeoutMs) ?? undefined,
       });
 
     case "cdp.detach": {
@@ -2147,6 +2950,43 @@ async function dispatchRequest(method, params) {
       store.touchActivity(tabId, params.method || "", att?.session || "");
       const target = params.cdpSessionId ? { tabId, sessionId: params.cdpSessionId } : { tabId };
       return await chrome.debugger.sendCommand(target, params.method, params.params || {});
+    }
+
+    case "downloads.cancel": {
+      if (!downloadsPermission || typeof chrome.downloads?.cancel !== "function") {
+        return {
+          ok: false,
+          supported: false,
+          error: "optional 'downloads' permission not granted",
+        };
+      }
+      const downloadId = Number(params.downloadId);
+      if (!Number.isFinite(downloadId)) {
+        throw new Error("valid downloadId required");
+      }
+      await chrome.downloads.cancel(downloadId);
+      return { ok: true, supported: true };
+    }
+
+    case "downloads.query": {
+      if (!downloadsPermission || typeof chrome.downloads?.search !== "function") {
+        return {
+          supported: false,
+          downloads: [],
+        };
+      }
+      const query = {};
+      const parsedId = parseOptionalFiniteNumber(params.id);
+      if (parsedId !== null) {
+        query.id = parsedId;
+      } else {
+        query.orderBy = ["-startTime"];
+        const parsedLimit = parseOptionalFiniteNumber(params.limit);
+        query.limit = parsedLimit !== null ? Math.max(1, Math.min(200, Math.floor(parsedLimit))) : 20;
+      }
+      const items = await chrome.downloads.search(query);
+      const downloads = (Array.isArray(items) ? items : []).map(serializeDownloadItem).filter(Boolean);
+      return { supported: true, downloads };
     }
 
     default:
@@ -2171,8 +3011,19 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
-  if (source.tabId === undefined) return;
+  if (source?.tabId === undefined) return;
+  // Suppress side effects while TabCloser owns a tab teardown (prevents tempAttached spurious cdp.detached).
+  if (tabCloser.closingTabs.has(Number(source.tabId))) return;
   debuggerMgr.handleExternalDetach(source.tabId, reason);
+});
+
+chrome.tabs.onUpdated?.addListener?.((tabId, changeInfo) => {
+  if (!changeInfo) return;
+  if (changeInfo.url || changeInfo.status === "complete") {
+    if (debuggerMgr.isAttached(tabId)) {
+      setTabBadge(tabId, true);
+    }
+  }
 });
 
 chrome.tabs.onActivated?.addListener((activeInfo) => {
@@ -2185,6 +3036,9 @@ chrome.windows.onRemoved?.addListener((windowId) => {
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
+  if (tab?.id !== undefined) {
+    _removedTabIds.delete(Number(tab.id));
+  }
   const handleCreated = () => {
     let owner = "";
     if (tab.openerTabId !== undefined) {
@@ -2225,6 +3079,9 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  // Record synchronously before any async boot so spurious target_closed recovery never races a real close.
+  recordRemovedTab(tabId);
+  debuggerMgr.cancelRecovery(tabId);
   const handleRemoved = () => {
     tabCloser.notifyTabRemoved(tabId);
     debuggerMgr.clearTabSilently(tabId);
@@ -2234,6 +3091,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       sendToHost({ type: "session.closed", session: sname, reason: "tab_removed", closedTabs: [] });
     }
     sendToHost({ type: "tab.removed", tabId });
+    maybeApplyPendingUpdate();
   };
 
   if (booted) {
@@ -2256,7 +3114,34 @@ chrome.tabGroups.onRemoved.addListener((group) => {
 chrome.alarms?.onAlarm.addListener((alarm) => {
   if (alarm?.name === ALARM_SWEEP || alarm?.name === ALARM_NEXT) {
     void ensureBooted().then(() => scheduler.sweep());
+  } else if (alarm?.name === ALARM_RECONNECT) {
+    void ensureBooted().then(() => {
+      if (paused || isHostMissing() || connectionState === "connected") {
+        clearReconnectAlarm();
+        return;
+      }
+      if (!port) {
+        void connectHost();
+      }
+    });
   }
+});
+
+chrome.permissions?.onAdded?.addListener?.((perms) => {
+  if (Array.isArray(perms?.permissions) && perms.permissions.includes("downloads")) {
+    applyDownloadsPermission(true, { notifyHost: true });
+  }
+});
+
+chrome.permissions?.onRemoved?.addListener?.((perms) => {
+  if (Array.isArray(perms?.permissions) && perms.permissions.includes("downloads")) {
+    applyDownloadsPermission(false, { notifyHost: true });
+  }
+});
+
+chrome.runtime.onUpdateAvailable?.addListener?.(() => {
+  pendingUpdate = true;
+  maybeApplyPendingUpdate();
 });
 
 // ---------------------------------------------------------------------------
@@ -2277,6 +3162,7 @@ async function buildPopupState() {
     connected: isConnected(),
     hostMissing: isHostMissing(),
     paused,
+    downloadsPermission,
     lastError,
     instanceId,
     binding,
@@ -2394,16 +3280,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         lastError = "";
         reconnectDelayMs = 1000;
         reconnectAttempts = 0;
+        clearReconnectAlarm();
         await chrome.storage.local.set({ [STORAGE_KEY_PAUSED]: false }).catch(() => {});
         disconnectHost();
+        if (_connectPromise) await _connectPromise.catch(() => {});
         await connectHost();
-        return { ok: true, connected: isConnected(), hostMissing: isHostMissing() };
+        return { ok: true, connected: isConnected(), connectionState, hostMissing: isHostMissing() };
       }
 
       case "popup.setPaused":
         paused = Boolean(msg.paused);
         await chrome.storage.local.set({ [STORAGE_KEY_PAUSED]: paused });
         if (paused) {
+          clearReconnectAlarm();
           await detachAllDebuggers("user_pause");
           disconnectHost();
         } else {
@@ -2412,11 +3301,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           reconnectAttempts = 0;
           await connectHost();
         }
-        return { ok: true, paused, connected: isConnected(), hostMissing: isHostMissing() };
+        return { ok: true, paused, connected: isConnected(), connectionState, hostMissing: isHostMissing() };
 
       case "popup.detachAll":
         await detachAllDebuggers("user_detach_all");
         return { ok: true };
+
+      case "popup.syncPermissions": {
+        const granted = await checkDownloadsPermission();
+        applyDownloadsPermission(granted, { notifyHost: true });
+        return { ok: true, downloadsPermission };
+      }
 
       default:
         return { ok: false, error: "unknown popup message" };
@@ -2445,9 +3340,16 @@ async function restoreState() {
     })
     .catch(() => {});
 
+  if (paused) {
+    clearReconnectAlarm();
+  }
+  const hasDownloads = await checkDownloadsPermission();
+  applyDownloadsPermission(hasDownloads, { notifyHost: false });
+
   const openTabs = await chrome.tabs.query({}).catch(() => []);
   focusGuard.seedFromTabs(openTabs);
   await store.restore(openTabs);
+  await sweepOrphanDebuggers();
   scheduler.sync();
   booted = true;
 }
@@ -2460,6 +3362,7 @@ function ensureBooted() {
       await scheduler.sweep();
       if (!paused) await connectHost();
       setGlobalBadge();
+      maybeApplyPendingUpdate();
     })().catch((err) => {
       bootPromise = null;
       throw err;

@@ -20,6 +20,9 @@ const detachBtn = document.getElementById("detachBtn");
 const footerMeta = document.getElementById("footerMeta");
 const copyIdBtn = document.getElementById("copyIdBtn");
 const extIdShort = document.getElementById("extIdShort");
+const permBar = document.getElementById("permBar");
+const downloadsEnableBtn = document.getElementById("downloadsEnableBtn");
+const downloadsGrantedBadge = document.getElementById("downloadsGrantedBadge");
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const GROUP_COLOR_HEX = {
@@ -517,7 +520,14 @@ function render(state) {
     setupCard.classList.add("hidden");
   } else if (state.connected) {
     statusPill.className = "status-pill ok";
-    statusText.textContent = state.connectionState === "connecting" ? "Connecting" : "Connected";
+    statusText.textContent = "Connected";
+    setActionIcon("pause");
+    toggleLabel.textContent = "Pause";
+    toggleBtn.classList.remove("primary");
+    setupCard.classList.add("hidden");
+  } else if (state.connectionState === "connecting") {
+    statusPill.className = "status-pill warn";
+    statusText.textContent = "Connecting";
     setActionIcon("pause");
     toggleLabel.textContent = "Pause";
     toggleBtn.classList.remove("primary");
@@ -544,6 +554,8 @@ function render(state) {
       profileName && profileName !== profileDir ? `${profileName} · ${profileDir}` : profileDir;
   } else if (state.hostMissing) {
     profileSubtitle.textContent = "Companion CLI required";
+  } else if (state.connectionState === "connecting") {
+    profileSubtitle.textContent = "Connecting to local host…";
   } else {
     profileSubtitle.textContent = state.connected ? "Auto-detecting profile…" : "Disconnected";
   }
@@ -559,6 +571,18 @@ function render(state) {
 
   renderSessions(state.sessions, Date.now());
   renderErrorBox();
+
+  const hasDownloadsPerm = Boolean(state.downloadsPermission);
+  const canRequestDownloads = typeof chrome.permissions?.request === "function";
+  if (permBar) {
+    permBar.classList.toggle("hidden", !hasDownloadsPerm && !canRequestDownloads);
+  }
+  if (downloadsEnableBtn) {
+    downloadsEnableBtn.classList.toggle("hidden", hasDownloadsPerm || !canRequestDownloads);
+  }
+  if (downloadsGrantedBadge) {
+    downloadsGrantedBadge.classList.toggle("hidden", !hasDownloadsPerm);
+  }
 
   footerMeta.textContent = `Native Messaging · v${state.version || chrome.runtime.getManifest?.().version || ""}`;
   if (!copyIdFlashActive) {
@@ -579,7 +603,7 @@ async function refresh() {
 
 toggleBtn.addEventListener("click", () => {
   if (!currentState) return;
-  if (!currentState.paused && !currentState.connected) {
+  if (!currentState.paused && !currentState.connected && currentState.connectionState !== "connecting") {
     void runAction(toggleBtn, { type: "popup.reconnect" });
   } else {
     void runAction(toggleBtn, { type: "popup.setPaused", paused: !currentState.paused });
@@ -588,6 +612,25 @@ toggleBtn.addEventListener("click", () => {
 
 detachBtn.addEventListener("click", () => {
   void runAction(detachBtn, { type: "popup.detachAll" });
+});
+
+downloadsEnableBtn?.addEventListener("click", async () => {
+  if (downloadsEnableBtn.disabled) return;
+  if (typeof chrome.permissions?.request !== "function") return;
+  downloadsEnableBtn.disabled = true;
+  actionError = "";
+  try {
+    // Must be invoked directly in the click user-gesture handler for Chrome optional permissions.
+    const granted = await chrome.permissions.request({ permissions: ["downloads"] });
+    if (granted) {
+      await chrome.runtime.sendMessage({ type: "popup.syncPermissions" }).catch(() => {});
+    }
+  } catch (err) {
+    actionError = err?.message || String(err);
+  } finally {
+    downloadsEnableBtn.disabled = false;
+    await refresh();
+  }
 });
 
 copyCmdBtn.addEventListener("click", async () => {

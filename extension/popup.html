@@ -91,6 +91,7 @@
     #setupCard,
     .error-banner,
     .actions,
+    .perm-bar,
     .footer {
       flex-shrink: 0;
     }
@@ -618,6 +619,74 @@
     .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
     .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
 
+    .perm-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 9px;
+      margin-bottom: 8px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .perm-info {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .perm-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .perm-btn {
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--accent);
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .perm-btn:hover:not(:disabled) {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    .perm-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .perm-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+      flex-shrink: 0;
+      user-select: none;
+    }
+
     .footer {
       display: flex;
       align-items: center;
@@ -726,8 +795,16 @@
     </button>
   </section>
 
+  <section id="permBar" class="perm-bar" title="Optional Chrome downloads permission enables exact download file-path correlation and cancel support without scanning ~/Downloads.">
+    <div class="perm-info">
+      <span class="perm-label">Precise Downloads</span>
+    </div>
+    <button id="downloadsEnableBtn" class="perm-btn hidden" type="button" title="Grant optional downloads permission for exact download tracking and cancel support">Enable</button>
+    <span id="downloadsGrantedBadge" class="perm-badge hidden" title="Optional downloads permission granted">✓ Enabled</span>
+  </section>
+
   <footer class="footer">
-    <span id="footerMeta">Native Messaging · v0.2.1</span>
+    <span id="footerMeta">Native Messaging · v0.3.0</span>
     <button id="copyIdBtn" class="copy-id" type="button" title="Copy Extension ID">
       <span id="extIdShort">-</span>
     </button>
