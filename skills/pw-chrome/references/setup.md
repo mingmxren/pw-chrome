@@ -37,7 +37,7 @@ npm install -g @playwright/cli@latest
    - 打开 `chrome://extensions`
    - 开启右上角 **开发者模式**
    - 点击 **加载已解压的扩展程序**，选择 `~/.local/share/pw-chrome/extension`（可通过 `pw-chrome bridge path` 查看）
-3. 校验在线状态（首次加载单个 Profile 时会自动绑定，多 Profile 同时加载可用 `pw-chrome bridge bind <profile>` 或在扩展弹窗中切换）：
+3. 校验在线状态（扩展通过本 Profile 私有存储探针自动识别所属 Profile，多 Profile 并行也零配置自动绑定）：
    ```bash
    node "$S/pw-chrome.mjs" bridge status
    node "$S/pw-chrome.mjs" tabs <profile>

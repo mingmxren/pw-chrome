@@ -8,7 +8,7 @@
 
 const HOST_NAME = "io.mingmxren.pw_chrome";
 const STORAGE_KEY_INSTANCE = "pwChromeInstanceId";
-const STORAGE_KEY_BINDING = "pwChromeBinding";
+const STORAGE_KEY_PROBE = "pwChromeProbe";
 const STORAGE_KEY_PAUSED = "pwChromePaused";
 const SESSION_KEY_OWNED = "pwChromeOwnedSessions";
 
@@ -38,9 +38,8 @@ let reconnectDelayMs = 1000;
 let reconnectTimer = null;
 
 let instanceId = "";
-let binding = null; // { profileDir, profileName }
+let binding = null; // auto-detected by native-host: { profileDir, profileName }
 let paused = false;
-let availableProfiles = [];
 
 // tabId -> { targetInfo, attachedAt }
 const attachedTabs = new Map();
@@ -79,9 +78,10 @@ async function retryOnTabDrag(action) {
 function setTabBadge(tabId, active) {
   const ops = active
     ? [
-        chrome.action.setBadgeText({ tabId, text: "ON" }),
-        chrome.action.setBadgeBackgroundColor({ tabId, color: "#1a73e8" }),
-      ]
+        chrome.action.setBadgeText({ tabId, text: "●" }),
+        chrome.action.setBadgeBackgroundColor({ tabId, color: "#2563EB" }),
+        chrome.action.setBadgeTextColor?.({ tabId, color: "#FFFFFF" }),
+      ].filter(Boolean)
     : [chrome.action.setBadgeText({ tabId, text: "" })];
   Promise.all(ops).catch(() => {});
 }
@@ -89,12 +89,14 @@ function setTabBadge(tabId, active) {
 function setGlobalBadge() {
   if (paused) {
     chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
-    chrome.action.setBadgeBackgroundColor({ color: "#9aa0a6" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#64748B" }).catch(() => {});
+    chrome.action.setBadgeTextColor?.({ color: "#FFFFFF" }).catch(() => {});
   } else if (connected) {
     chrome.action.setBadgeText({ text: "" }).catch(() => {});
   } else {
     chrome.action.setBadgeText({ text: "!" }).catch(() => {});
-    chrome.action.setBadgeBackgroundColor({ color: "#d93025" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#DC2626" }).catch(() => {});
+    chrome.action.setBadgeTextColor?.({ color: "#FFFFFF" }).catch(() => {});
   }
 }
 
@@ -111,14 +113,12 @@ async function persistOwnedState() {
 async function restoreState() {
   const local = await chrome.storage.local.get([
     STORAGE_KEY_INSTANCE,
-    STORAGE_KEY_BINDING,
     STORAGE_KEY_PAUSED,
   ]);
   instanceId = local[STORAGE_KEY_INSTANCE] || crypto.randomUUID();
   if (!local[STORAGE_KEY_INSTANCE]) {
     await chrome.storage.local.set({ [STORAGE_KEY_INSTANCE]: instanceId });
   }
-  binding = local[STORAGE_KEY_BINDING] || null;
   paused = Boolean(local[STORAGE_KEY_PAUSED]);
 
   try {
@@ -192,9 +192,16 @@ async function detachAllDebuggers() {
   );
 }
 
-function connectHost() {
+async function connectHost() {
   if (paused || port) return;
   try {
+    // Write a fresh probe nonce to chrome.storage.local so Chrome flushes it into this
+    // profile's own Local Extension Settings WAL (.log), letting native-host identify the
+    // exact profile directory with 100% certainty even when multiple profiles run at once.
+    const probeNonce = crypto.randomUUID();
+    await chrome.storage.local.set({ [STORAGE_KEY_PROBE]: probeNonce }).catch(() => {});
+    if (paused || port) return;
+
     const p = chrome.runtime.connectNative(HOST_NAME);
     port = p;
     connected = true;
@@ -222,6 +229,7 @@ function connectHost() {
       type: "hello",
       extVersion: chrome.runtime.getManifest().version,
       instanceId,
+      probeNonce,
       binding,
       paused,
       userAgent: navigator.userAgent,
@@ -260,15 +268,11 @@ async function handleHostMessage(rawMsg) {
   }
 
   if (msg.type === "host.hello") {
-    if (Array.isArray(msg.availableProfiles)) {
-      availableProfiles = msg.availableProfiles;
-    }
     if (msg.binding && msg.binding.profileDir) {
       binding = {
         profileDir: String(msg.binding.profileDir),
         profileName: String(msg.binding.profileName || msg.binding.profileDir),
       };
-      await chrome.storage.local.set({ [STORAGE_KEY_BINDING]: binding });
     }
     return;
   }
@@ -345,7 +349,6 @@ async function dispatchRequest(method, params) {
         profileDir: String(params.profileDir || ""),
         profileName: String(params.profileName || params.profileDir || ""),
       };
-      await chrome.storage.local.set({ [STORAGE_KEY_BINDING]: binding });
       return { binding };
     }
 
@@ -567,19 +570,42 @@ chrome.tabGroups.onRemoved.addListener((group) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
-      case "popup.getState":
+      case "popup.getState": {
+        const allTabs = await chrome.tabs.query({}).catch(() => []);
+        const attachedTabInfos = [];
+        for (const tabId of attachedTabs.keys()) {
+          const t = allTabs.find((x) => x.id === tabId);
+          attachedTabInfos.push({
+            tabId,
+            title: String(t?.title || `Tab ${tabId}`),
+            url: String(t?.url || ""),
+            session: ownedTabSession.get(tabId) || "",
+          });
+        }
         return {
           ok: true,
+          version: chrome.runtime.getManifest().version,
           connected,
           paused,
           lastError,
           instanceId,
           binding,
-          availableProfiles,
+          openTabCount: allTabs.length,
           attachedCount: attachedTabs.size,
+          attachedTabInfos,
           ownedSessions: [...new Set(ownedTabSession.values())],
           extensionId: chrome.runtime.id,
         };
+      }
+      case "popup.detachTab": {
+        const tabId = Number(msg.tabId);
+        if (Number.isFinite(tabId) && attachedTabs.has(tabId)) {
+          attachedTabs.delete(tabId);
+          await chrome.debugger.detach({ tabId }).catch(() => {});
+          setTabBadge(tabId, false);
+        }
+        return { ok: true };
+      }
       case "popup.setPaused":
         paused = Boolean(msg.paused);
         await chrome.storage.local.set({ [STORAGE_KEY_PAUSED]: paused });
@@ -588,17 +614,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           disconnectHost();
         } else {
           reconnectDelayMs = 1000;
-          connectHost();
+          void connectHost();
         }
         return { ok: true, paused, connected };
-      case "popup.setBinding":
-        binding = {
-          profileDir: String(msg.profileDir || ""),
-          profileName: String(msg.profileName || msg.profileDir || ""),
-        };
-        await chrome.storage.local.set({ [STORAGE_KEY_BINDING]: binding });
-        sendToHost({ type: "binding.updated", binding });
-        return { ok: true, binding };
       case "popup.detachAll":
         await detachAllDebuggers();
         return { ok: true };
@@ -616,13 +634,13 @@ chrome.runtime.onInstalled.addListener(() => {
   void boot();
 });
 
-let booted = false;
+let bootPromise = null;
 async function boot() {
-  if (!booted) {
-    booted = true;
-    await restoreState();
+  if (!bootPromise) {
+    bootPromise = restoreState();
   }
-  if (!paused) connectHost();
+  await bootPromise;
+  if (!paused) await connectHost();
   setGlobalBadge();
 }
 

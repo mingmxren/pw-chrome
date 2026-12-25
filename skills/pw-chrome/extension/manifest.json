@@ -14,9 +14,21 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "action": {
     "default_title": "pw-chrome Bridge",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxfJDRm0Aesn9k/ScOlWuSAI4u9ehakhbVP2f2tvhBOLtLgYnY8oYKlACYDPpLU0tmZtx5fcm/ewnSmMqsAxtkwlS2Q3gwlRkgr4q0EI3/S646Foa4oLbajVISfJ8MHiq/W7UVlSKClU6JSppSvbQt4EbrlkZ6QNgvupNccss2R2T3HpsszeUqQCX7Fia9drjVMT5m1WhrqOeQ6tzHeMuMBaaC8OipecUouoL+z/qfSWM10AVdEfFPRCTaohjxdohrci4x95G1acRADtr9CYgyQ3xrvDW0jiocQ/hQQf/oxKJ/jgtUhAyJVak/FiwTlIwD2VHBDKwRZfkTBTf2xfUrwIDAQAB"
 }

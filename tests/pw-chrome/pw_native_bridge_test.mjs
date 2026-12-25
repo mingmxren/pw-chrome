@@ -248,6 +248,39 @@ await test("bundled MV3 manifest has deterministic BRIDGE_EXT_ID and no <all_url
   const hex = crypto.createHash("sha256").update(der).digest("hex").slice(0, 32);
   const derivedId = [...hex].map((c) => String.fromCharCode("a".charCodeAt(0) + parseInt(c, 16))).join("");
   assert.equal(derivedId, hostMod.BRIDGE_EXT_ID);
+  for (const sz of ["16", "32", "48", "128"]) {
+    const iconFile = path.join(repoRoot, "skills/pw-chrome/extension", manifest.icons[sz]);
+    assert.ok(fs.existsSync(iconFile), `missing icon ${sz}`);
+  }
+});
+
+// 3b. Storage WAL probe deterministically identifies exact profile even with multiple profiles installed
+await test("findProfileDirByStorageProbe distinguishes multiple simultaneously installed profiles", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-probe-test-"));
+  try {
+    const userDataDir = makeFakeUserDataDir(tmpRoot, [
+      { dir: "Default", name: "Ming", bridgeInstalled: true },
+      { dir: "Profile 1", name: "P1", bridgeInstalled: true },
+      { dir: "Profile 14", name: "Test", bridgeInstalled: true },
+    ]);
+    const p1WalDir = path.join(userDataDir, "Profile 1", "Local Extension Settings", hostMod.BRIDGE_EXT_ID);
+    const p14WalDir = path.join(userDataDir, "Profile 14", "Local Extension Settings", hostMod.BRIDGE_EXT_ID);
+    fs.mkdirSync(p1WalDir, { recursive: true });
+    fs.mkdirSync(p14WalDir, { recursive: true });
+    fs.writeFileSync(path.join(p1WalDir, "000003.log"), Buffer.from('pwChromeProbe"nonce-profile-one-1111"'));
+    fs.writeFileSync(path.join(p14WalDir, "000003.log"), Buffer.from('pwChromeProbe"nonce-profile-fourteen-2222"'));
+
+    assert.equal(
+      hostMod.findProfileDirByStorageProbe(userDataDir, [hostMod.BRIDGE_EXT_ID], ["nonce-profile-one-1111"]),
+      "Profile 1"
+    );
+    assert.equal(
+      hostMod.findProfileDirByStorageProbe(userDataDir, [hostMod.BRIDGE_EXT_ID], ["nonce-profile-fourteen-2222"]),
+      "Profile 14"
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 // 4. BridgeServer end-to-end: auto-bind, 200 tabs list, single-tab existing attach, temp session cleanup

@@ -75,8 +75,9 @@ skills/pw-chrome/
   extension/
     manifest.json     # Minimal MV3 extension (no <all_urls>, deterministic ID via public key)
     background.js     # Native Messaging client + tabs/tabGroups/debugger relay
-    popup.html        # Status, profile binding selector, Pause/Detach controls
+    popup.html        # Live status, open/attached tab stats, Pause/Detach controls
     popup.js
+    icons/            # 16/32/48/128 PNG toolbar & store icons
   scripts/
     pw-chrome.mjs     # Unified CLI (bridge, profiles, init, configure, doctor, install, run, tabs, detach, stop-hook)
     native-host.mjs   # Chrome Native Messaging stdio host & per-profile single-tab CDP proxy

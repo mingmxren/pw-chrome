@@ -241,6 +241,51 @@ export function isBridgeExtInstalledInProfile(profilePath, extIds = [BRIDGE_EXT_
   return false;
 }
 
+export function findProfileDirByStorageProbe(userDataDir, extIds, needles) {
+  const validNeedles = (Array.isArray(needles) ? needles : [needles])
+    .map((s) => String(s || "").trim())
+    .filter((s) => s.length >= 8)
+    .map((s) => Buffer.from(s, "utf8"));
+  if (!userDataDir || validNeedles.length === 0 || !fs.existsSync(userDataDir)) return "";
+
+  let entries = [];
+  try {
+    entries = fs.readdirSync(userDataDir);
+  } catch {
+    return "";
+  }
+  const dirs = entries.filter((e) => e === "Default" || /^Profile \d+$/.test(e));
+  const ids = Array.isArray(extIds) && extIds.length > 0 ? extIds : [BRIDGE_EXT_ID];
+
+  for (const dir of dirs) {
+    for (const extId of ids) {
+      const storageDir = path.join(userDataDir, dir, "Local Extension Settings", extId);
+      let files = [];
+      try {
+        files = fs.readdirSync(storageDir);
+      } catch {
+        continue;
+      }
+      // Prefer uncompressed LevelDB WAL (.log) first, then .ldb tables.
+      files.sort((a, b) => {
+        const aLog = a.endsWith(".log") ? 0 : 1;
+        const bLog = b.endsWith(".log") ? 0 : 1;
+        return aLog - bLog || b.localeCompare(a);
+      });
+      for (const file of files) {
+        if (!file.endsWith(".log") && !file.endsWith(".ldb")) continue;
+        try {
+          const buf = fs.readFileSync(path.join(storageDir, file));
+          for (const needle of validNeedles) {
+            if (buf.includes(needle)) return dir;
+          }
+        } catch {}
+      }
+    }
+  }
+  return "";
+}
+
 export function readChromeProfileInfos(userDataDir, extIds = [BRIDGE_EXT_ID]) {
   if (!userDataDir || !fs.existsSync(userDataDir)) return [];
   let infoCache = {};
@@ -363,6 +408,7 @@ export class BridgeServer extends EventEmitter {
     this.startedAt = Date.now();
     this.proxyToken = crypto.randomBytes(24).toString("hex");
     this.instanceId = "";
+    this.probeNonce = "";
     this.extVersion = "";
     this.binding = null; // { profileDir, profileName }
     this.paused = false;
@@ -440,6 +486,7 @@ export class BridgeServer extends EventEmitter {
 
     if (msg.type === "hello") {
       this.instanceId = String(msg.instanceId || crypto.randomUUID());
+      this.probeNonce = String(msg.probeNonce || "");
       this.extVersion = String(msg.extVersion || "");
       this.paused = Boolean(msg.paused);
       const initialBinding =
@@ -450,13 +497,9 @@ export class BridgeServer extends EventEmitter {
             }
           : null;
       this.binding = this._resolveBinding(initialBinding);
-      const availableProfiles = readChromeProfileInfos(this.userDataDir, this.extIds).map(
-        ({ dir, name, bridgeInstalled }) => ({ dir, name, bridgeInstalled })
-      );
       this._sendToExtension({
         type: "host.hello",
         binding: this.binding,
-        availableProfiles,
       });
       await this._ensureServersStarted();
       this._writeMeta();
@@ -529,6 +572,21 @@ export class BridgeServer extends EventEmitter {
 
   _resolveBinding(existing) {
     const profiles = readChromeProfileInfos(this.userDataDir, this.extIds);
+
+    // 1. Primary deterministic identification: match our probeNonce / instanceId directly inside
+    //    <userDataDir>/<profileDir>/Local Extension Settings/<extId>/*.log (works with N profiles!).
+    const probedDir = findProfileDirByStorageProbe(this.userDataDir, this.extIds, [
+      this.probeNonce,
+      this.instanceId,
+    ]);
+    if (probedDir) {
+      const match = profiles.find((p) => p.dir.toLowerCase() === probedDir.toLowerCase());
+      return {
+        profileDir: match ? match.dir : probedDir,
+        profileName: match ? match.name : probedDir,
+      };
+    }
+
     if (existing?.profileDir) {
       const match = profiles.find((p) => p.dir.toLowerCase() === existing.profileDir.toLowerCase());
       return {
@@ -567,7 +625,7 @@ export class BridgeServer extends EventEmitter {
   _scheduleAutoBindRetry() {
     // Chrome flushes newly loaded unpacked extension entries to Preferences asynchronously.
     // Retry auto-binding briefly so first-time installs bind without manual intervention.
-    for (const delayMs of [1500, 4000, 9000]) {
+    for (const delayMs of [300, 1200, 3500]) {
       const t = setTimeout(() => {
         if (this._closed || this.binding) return;
         const resolved = this._resolveBinding(null);
@@ -577,9 +635,6 @@ export class BridgeServer extends EventEmitter {
         this._sendToExtension({
           type: "host.hello",
           binding: this.binding,
-          availableProfiles: readChromeProfileInfos(this.userDataDir, this.extIds).map(
-            ({ dir, name, bridgeInstalled }) => ({ dir, name, bridgeInstalled })
-          ),
         });
         this.log(`auto-bound profile=${resolved.profileDir} (${resolved.profileName})`);
       }, delayMs);

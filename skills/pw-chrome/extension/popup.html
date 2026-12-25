@@ -2,114 +2,408 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>pw-chrome Bridge</title>
   <style>
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      margin: 0;
-      padding: 12px 14px;
-      width: 280px;
-      color: #202124;
-      background: #fff;
-      font-size: 13px;
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --border: rgba(15, 23, 42, 0.08);
+      --border-strong: rgba(15, 23, 42, 0.14);
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #94a3b8;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok-bg: rgba(16, 185, 129, 0.12);
+      --ok-fg: #059669;
+      --ok-dot: #10b981;
+      --off-bg: rgba(100, 116, 139, 0.12);
+      --off-fg: #475569;
+      --off-dot: #94a3b8;
+      --err-bg: rgba(239, 68, 68, 0.10);
+      --err-fg: #dc2626;
+      --err-border: rgba(239, 68, 68, 0.20);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1117;
+        --surface: #171a23;
+        --surface-subtle: #1e2330;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.14);
+        --text: #f1f5f9;
+        --text-secondary: #94a3b8;
+        --text-muted: #64748b;
+        --accent: #3b82f6;
+        --accent-hover: #2563eb;
+        --ok-bg: rgba(16, 185, 129, 0.16);
+        --ok-fg: #34d399;
+        --ok-dot: #34d399;
+        --off-bg: rgba(148, 163, 184, 0.14);
+        --off-fg: #94a3b8;
+        --off-dot: #64748b;
+        --err-bg: rgba(239, 68, 68, 0.14);
+        --err-fg: #f87171;
+        --err-border: rgba(248, 113, 113, 0.26);
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      width: 312px;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 10px;
+      gap: 10px;
+      margin-bottom: 12px;
     }
-    .title {
-      font-weight: 600;
-      font-size: 14px;
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
     }
-    .pill {
-      padding: 2px 8px;
+
+    .brand-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      flex-shrink: 0;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-size: 13.5px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      line-height: 1.2;
+    }
+
+    .brand-profile {
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
+      letter-spacing: -0.01em;
+      flex-shrink: 0;
+      user-select: none;
     }
-    .pill.ok { background: #e6f4ea; color: #137333; }
-    .pill.off { background: #f1f3f4; color: #5f6368; }
-    .pill.err { background: #fce8e6; color: #c5221f; }
-    .row {
-      margin: 8px 0;
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
     }
-    .label {
-      color: #5f6368;
-      font-size: 11px;
-      margin-bottom: 3px;
-    }
-    select {
-      width: 100%;
-      padding: 5px 6px;
-      border: 1px solid #dadce0;
-      border-radius: 6px;
-      font-size: 12px;
-      background: #fff;
-    }
-    .meta {
-      font-size: 12px;
-      color: #3c4043;
-      word-break: break-all;
-    }
-    .error {
-      color: #c5221f;
-      font-size: 11px;
-      margin-top: 6px;
-      word-break: break-word;
-    }
-    .actions {
-      display: flex;
+
+    .status-pill.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .status-pill.ok .status-dot { background: var(--ok-dot); box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22); }
+    .status-pill.off { background: var(--off-bg); color: var(--off-fg); }
+    .status-pill.off .status-dot { background: var(--off-dot); }
+    .status-pill.err { background: var(--err-bg); color: var(--err-fg); }
+    .status-pill.err .status-dot { background: var(--err-fg); }
+
+    .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
       gap: 8px;
-      margin-top: 12px;
+      margin-bottom: 10px;
     }
-    button {
-      flex: 1;
-      padding: 6px 10px;
-      border: 1px solid #dadce0;
-      border-radius: 6px;
-      background: #fff;
-      color: #202124;
+
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .stat-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+
+    .stat-value-row {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+
+    .stat-value {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+
+    .stat-value.active { color: var(--accent); }
+    .stat-sub { font-size: 11px; color: var(--text-muted); }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 10px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+    }
+
+    .card-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .count-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      background: var(--surface-subtle);
+      padding: 1px 6px;
+      border-radius: 5px;
+    }
+
+    .attached-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .attached-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      background: var(--surface-subtle);
+      border-radius: 7px;
+    }
+
+    .attached-info { min-width: 0; flex: 1; }
+
+    .attached-title {
       font-size: 12px;
       font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .attached-sub {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .icon-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.15s ease, color 0.15s ease;
     }
-    button.primary {
-      background: #1a73e8;
-      border-color: #1a73e8;
-      color: #fff;
+
+    .icon-btn:hover { background: var(--err-bg); color: var(--err-fg); }
+
+    .error-banner {
+      display: none;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      border-radius: 8px;
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err-fg);
+      font-size: 11.5px;
+      line-height: 1.4;
+      word-break: break-word;
     }
-    button:hover { opacity: 0.92; }
+
+    .error-banner.visible { display: block; }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .btn {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      cursor: pointer;
+      box-shadow: var(--shadow-sm);
+      transition: background 0.15s ease, opacity 0.15s ease, transform 0.08s ease;
+    }
+
+    .btn:hover:not(:disabled) { background: var(--surface-subtle); }
+    .btn:active:not(:disabled) { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: transparent; color: #ffffff; }
+    .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .copy-id {
+      display: inline-flex;
+      align-items: center;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      padding: 2px 5px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .copy-id:hover { background: var(--surface-subtle); color: var(--text-secondary); }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
-  <div class="header">
-    <div class="title">pw-chrome Bridge</div>
-    <span id="statusPill" class="pill off">Loading</span>
-  </div>
+  <header class="header">
+    <div class="brand">
+      <img class="brand-icon" src="icons/icon-48.png" alt="pw-chrome" />
+      <div class="brand-text">
+        <span class="brand-title">pw-chrome Bridge</span>
+        <span id="profileSubtitle" class="brand-profile">Detecting profile…</span>
+      </div>
+    </div>
+    <div id="statusPill" class="status-pill off">
+      <span class="status-dot"></span>
+      <span id="statusText">Loading</span>
+    </div>
+  </header>
 
-  <div class="row">
-    <div class="label">Chrome Profile Binding</div>
-    <select id="profileSelect"></select>
-  </div>
+  <section class="stats">
+    <div class="stat-card">
+      <div class="stat-label">Open Tabs</div>
+      <div class="stat-value-row">
+        <span id="openTabsCount" class="stat-value">-</span>
+        <span class="stat-sub">in profile</span>
+      </div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Attached</div>
+      <div class="stat-value-row">
+        <span id="attachedCount" class="stat-value">0</span>
+        <span class="stat-sub">active</span>
+      </div>
+    </div>
+  </section>
 
-  <div class="row">
-    <div class="label">Active Debugging</div>
-    <div id="debugMeta" class="meta">0 attached tab(s)</div>
-  </div>
+  <section id="attachedCard" class="card hidden">
+    <div class="card-header">
+      <span class="card-label">Active Sessions</span>
+      <span id="sessionCountChip" class="count-chip">0</span>
+    </div>
+    <div id="attachedList" class="attached-list"></div>
+  </section>
 
-  <div class="row">
-    <div class="label">Extension ID</div>
-    <div id="extId" class="meta">-</div>
-  </div>
+  <div id="errorBox" class="error-banner" role="alert"></div>
 
-  <div id="errorBox" class="error"></div>
+  <section class="actions">
+    <button id="toggleBtn" class="btn" type="button">
+      <svg id="toggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+        <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+      </svg>
+      <span id="toggleLabel">Pause</span>
+    </button>
+    <button id="detachBtn" class="btn" type="button" disabled>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 6 6 18"></path>
+        <path d="m6 6 12 12"></path>
+      </svg>
+      <span>Detach All</span>
+    </button>
+  </section>
 
-  <div class="actions">
-    <button id="toggleBtn" class="primary">Pause</button>
-    <button id="detachBtn">Detach All</button>
-  </div>
+  <footer class="footer">
+    <span id="footerMeta">Native Messaging · v0.1.0</span>
+    <button id="copyIdBtn" class="copy-id" type="button" title="Copy Extension ID">
+      <span id="extIdShort">-</span>
+    </button>
+  </footer>
 
   <script src="popup.js"></script>
 </body>
