@@ -65,16 +65,34 @@
 
     * { box-sizing: border-box; }
 
+    html {
+      max-height: 590px;
+      overflow: hidden;
+    }
+
     body {
       margin: 0;
       width: 368px;
-      padding: 14px;
+      max-height: 590px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
       background: var(--bg);
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
       font-size: 13px;
       line-height: 1.4;
       -webkit-font-smoothing: antialiased;
+    }
+
+    .header,
+    .stats,
+    #setupCard,
+    .error-banner,
+    .actions,
+    .footer {
+      flex-shrink: 0;
     }
 
     .header {
@@ -225,12 +243,46 @@
       border-radius: 5px;
     }
 
+    #sessionsCard {
+      display: flex;
+      flex-direction: column;
+      flex: 0 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    #sessionsCard > .card-header {
+      flex-shrink: 0;
+    }
+
     .sessions-list {
       display: flex;
       flex-direction: column;
-      gap: 9px;
-      max-height: 380px;
+      gap: 8px;
+      flex: 1 1 auto;
+      min-height: 0;
       overflow-y: auto;
+      overscroll-behavior: contain;
+      padding-right: 3px;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border-strong) transparent;
+    }
+
+    .sessions-list::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .sessions-list::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .sessions-list::-webkit-scrollbar-thumb {
+      background: var(--border-strong);
+      border-radius: 999px;
+    }
+
+    .sessions-list::-webkit-scrollbar-thumb:hover {
+      background: var(--text-muted);
     }
 
     .session-card {
