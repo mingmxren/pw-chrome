@@ -5,7 +5,7 @@ description: 纯 Node.js 零外部依赖的本机 Chrome/Edge 自动化工具，
 
 # pw-chrome (v3)
 
-通过 Chrome Native Messaging（`stdin`/`stdout` 本地管道）配合配套 MV3 扩展 **PW Browser Bridge**（独立维护于 <https://github.com/mingmxren/pw-chrome> 与 Chrome Web Store，不打包在 Skill 内）驱动本机已有登录态的 Chrome / Edge。纯 Node.js 零外部依赖，仅需 Node.js 18+ 与 `@playwright/cli`，**无需修改任何 Agent Hook 配置**。下文 `$S` 表示本 Skill 的 `scripts/` 目录绝对路径。
+通过 Chrome Native Messaging（`stdin`/`stdout` 本地管道）配合配套 MV3 扩展 **PW Browser Bridge**（独立维护于 <https://github.com/mingmxren/pw-chrome> 与 Chrome Web Store，不打包在 Skill 内）驱动本机已有登录态的 Chromium 系浏览器（Chrome / Edge / Brave / Arc / Chromium / Vivaldi / Opera，通过 `--browser` 选择或 `pw-chrome bridge install --all-browsers` 一键注册全部已装浏览器）。纯 Node.js 零外部依赖，仅需 Node.js 18+ 与 `@playwright/cli`，**无需修改任何 Agent Hook 配置**。下文 `$S` 表示本 Skill 的 `scripts/` 目录绝对路径。
 
 优先调用 `PATH` 中的 `pw-chrome`；未安装 launcher 时直接运行 `node "$S/pw-chrome.mjs"`。
 
@@ -68,8 +68,17 @@ pw-chrome run <profile> --session=order-check run-code --filename=/path/to/task.
 # 外部脚本直连浏览器管道（已热会话同样返回 cdp_url，不重复建页）
 pw-chrome endpoint <profile> --session=order-check --json
 
-# 明确完成时主动关闭整组临时标签页（含 tab-new 与 window.open 子页）
+# 复接之前置灰保留的同名孤儿标签组（不重复新建彩色标签组）
+pw-chrome run <profile> --session=order-check --resume snapshot
+
+# 实时操控运行中会话（切前台移交人工、锁定保留、延长时间）
+pw-chrome handoff <profile> --session=order-check [--label='请完成 2FA'] [--ttl=30m]
+pw-chrome keep <profile> --session=order-check [--ttl=30m]
+pw-chrome extend <profile> --session=order-check [--by=15m]
+
+# 明确完成时：关闭全部临时页，或 --deliverable 解组保留成品页（0 灰色孤儿组）
 pw-chrome detach <profile> --session=order-check --close-tabs
+pw-chrome detach <profile> --session=order-check --deliverable
 ```
 
 ### 4. 扩展内置生命周期、来源可视化与用户接管
@@ -77,7 +86,7 @@ pw-chrome detach <profile> --session=order-check --close-tabs
 不再依赖侵入式 Agent Stop Hook；生命周期统一由 **PW Browser Bridge** 扩展（`chrome.alarms` + 弹窗）可视化接管：
 
 - **默认（`Temp Group` 临时任务）**：空闲 **15 分钟**（可用 `--ttl 30m` / `--ttl 0` 覆盖）自动解绑并清空该组全部临时页（含 `window.open` 子页），0 灰色孤儿残留；任务结束时也建议主动 `detach --close-tabs`。
-- **移交用户查看或人工登录 / 2FA（`Keep Open`）**：传 `--foreground`（隐含 `--keep-open`）、`--handoff`（等价 `--foreground --keep-open`）或 `--keep-open`；空闲 **30 分钟**或断开时只解绑调试器并将标签组置灰、保留页面。对运行中的热会话追加 `--handoff` / `--keep-open` / `--close-on-stop` / `--ttl` / `--label` 会实时更新会话策略。
+- **移交用户查看或人工登录 / 2FA（`Keep Open`）**：传 `--foreground`（隐含 `--keep-open`）、`--handoff`（等价 `--foreground --keep-open`）或 `--keep-open`；空闲 **30 分钟**或断开时只解绑调试器并将标签组置灰、保留页面（后续可用 `--resume` 复接该同名灰色组）。对运行中的热会话可用 `pw-chrome handoff` / `keep` / `extend` 或追加 `--handoff` / `--keep-open` / `--close-on-stop` / `--ttl` / `--label` 实时更新策略；交付成品页给用户可用 `pw-chrome detach --deliverable` 解组留页。
 - **接管已有页（`Existing Tab`）**：空闲 **30 分钟**仅自动解绑调试器，**永不自动关闭**。
 - **用户在扩展弹窗直接干预**：弹窗按 Session 分组展示控制来源（Agent、工作区、可复制的会话 ID、`--label`）、模式、最近动作和实时倒计时，用户可随时点 **切过去**、**Keep**（升级为不自动关闭，优先级高于后续 CLI 断开）、**+15m**（延长倒计时）、**Detach** 或 **Close Group**；另可在弹窗点击 **Precise Downloads → Enable** 授予可选 `downloads` 权限，实现下载文件精确路径关联与取消。
 

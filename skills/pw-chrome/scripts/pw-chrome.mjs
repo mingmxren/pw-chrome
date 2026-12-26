@@ -43,6 +43,7 @@ import {
   normalizeSessionMode,
   profileSessionBase,
 } from "./lib/session.mjs";
+import * as nativeHost from "./native-host.mjs";
 import {
   BRIDGE_CWS_EXT_ID,
   BRIDGE_CWS_STORE_URL,
@@ -64,7 +65,9 @@ import {
 
 const SCRIPT_PATH = fs.realpathSync(fileURLToPath(import.meta.url));
 const LAUNCHER_MARKER = "# pw-chrome-launcher-v1";
+const WIN_LAUNCHER_MARKER = "rem pw-chrome-launcher-v1";
 const DEFAULT_LAUNCH_TIMEOUT_MS = 12000;
+const DEFAULT_EXTEND_BY_MS = 15 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Basic Helpers & Runtime Environment
@@ -361,6 +364,10 @@ const FLAG_DEFS = {
     names: ["--allow-browser-state-mutation"],
     apply: (o) => (o.allowBrowserStateMutation = true),
   },
+  resume: { names: ["--resume"], apply: (o) => (o.resume = true) },
+  deliverable: { names: ["--deliverable"], apply: (o) => (o.deliverable = true) },
+  by: { names: ["--by"], value: true, apply: (o, v, n) => (o.extendByMs = parseDurationOpt(v, n)) },
+  allBrowsers: { names: ["--all-browsers"], apply: (o) => (o.allBrowsers = true) },
   ttl: { names: ["--ttl", "--idle-timeout"], value: true, apply: (o, v, n) => (o.idleTimeoutMs = parseDurationOpt(v, n)) },
   tab: { names: ["--tab"], value: true, apply: (o, v) => (o.tab = v) },
   tabMatch: { names: ["--tab-match"], value: true, apply: (o, v) => (o.tabMatch = v) },
@@ -395,6 +402,7 @@ const OPT_GROUPS = {
     "closeOnStop",
     "noTabGroup",
     "allowBrowserStateMutation",
+    "resume",
     "ttl",
     "tab",
     "tabMatch",
@@ -427,6 +435,10 @@ function parseFlags(argv, allowedKeys, { runMode = false, usage = "" } = {}) {
     keepOpen: null,
     noTabGroup: false,
     allowBrowserStateMutation: null,
+    resume: false,
+    deliverable: false,
+    extendByMs: null,
+    allBrowsers: false,
     idleTimeoutMs: null,
     tab: "",
     tabMatch: "",
@@ -543,6 +555,14 @@ function resolveProfile(query, cfg, profiles) {
   die(`Chrome profile not found: ${target} (run 'pw-chrome profiles' to list)`);
 }
 
+function bridgeFilterOpts(cfg) {
+  return {
+    browser: cfg.browser,
+    userDataDir: cfg.userDataDir,
+    dataDir: cfg.paths.dataDir,
+  };
+}
+
 async function resolveTargetProfile(query, cfg, { allowProtected = false, commandHint = "pw-chrome tabs Work" } = {}) {
   const profiles = readChromeProfiles(cfg);
   if (query) {
@@ -555,10 +575,7 @@ async function resolveTargetProfile(query, cfg, { allowProtected = false, comman
     assertProfileAllowed(profile, cfg, allowProtected);
     return profile;
   }
-  const live = await listLiveBridges(cfg.paths.stateDir, {
-    userDataDir: cfg.userDataDir,
-    dataDir: cfg.paths.dataDir,
-  });
+  const live = await listLiveBridges(cfg.paths.stateDir, bridgeFilterOpts(cfg));
   const allowedOnline = live.filter((b) => {
     if (!b.profileDir) return false;
     const p = profiles.find((x) => x.dir.toLowerCase() === b.profileDir.toLowerCase());
@@ -607,6 +624,7 @@ function defaultBridgeTabSessionName(profile, tabId, { sharedSession = false } =
 function shouldCloseTabsOnDisconnect(opts) {
   if (opts.keepOpen === true) return false;
   if (opts.keepOpen === false) return true;
+  if (opts.resume === true) return false;
   if (opts.background === false) return false;
   return true;
 }
@@ -794,15 +812,19 @@ async function withDirLock(stateDir, lockName, fn, { timeoutMs = 15000 } = {}) {
   }
 }
 
-function withAttachLock(stateDir, session, cwd, fn) {
-  return withDirLock(stateDir, `${sanitizeKey(session, "session")}__${shortHash(canonicalDir(cwd), 8)}`, fn);
+export function attachLockKey({ browser = "chrome", profileDir = "", session = "session" } = {}) {
+  const b = sanitizeKey(browser, "chrome");
+  const p = sanitizeKey(profileDir, "profile");
+  const s = sanitizeKey(session, "session");
+  return `attach-${b}__${p}__${s}__${shortHash(`${browser}\0${profileDir}\0${session}`, 8)}`;
+}
+
+function withAttachLock(stateDir, target, fn) {
+  return withDirLock(stateDir, attachLockKey(target), fn);
 }
 
 async function ensureProfileBridge(cfg, profile, { allowLaunch = true } = {}) {
-  const existing = await findBridgeForProfile(cfg.paths.stateDir, profile, {
-    userDataDir: cfg.userDataDir,
-    dataDir: cfg.paths.dataDir,
-  });
+  const existing = await findBridgeForProfile(cfg.paths.stateDir, profile, bridgeFilterOpts(cfg));
   if (existing) {
     if (existing.paused) {
       die(
@@ -853,10 +875,7 @@ async function ensureProfileBridge(cfg, profile, { allowLaunch = true } = {}) {
     cfg.paths.stateDir,
     launchLockKey,
     async () => {
-      const raced = await findBridgeForProfile(cfg.paths.stateDir, profile, {
-        userDataDir: cfg.userDataDir,
-        dataDir: cfg.paths.dataDir,
-      });
+      const raced = await findBridgeForProfile(cfg.paths.stateDir, profile, bridgeFilterOpts(cfg));
       if (raced) {
         if (raced.paused) {
           die(
@@ -882,10 +901,7 @@ async function ensureProfileBridge(cfg, profile, { allowLaunch = true } = {}) {
       while (Date.now() < deadline) {
         if (spawnErr) die(`failed to launch '${exe}': ${spawnErr.message}`);
         await new Promise((r) => setTimeout(r, 250));
-        const live = await findBridgeForProfile(cfg.paths.stateDir, profile, {
-          userDataDir: cfg.userDataDir,
-          dataDir: cfg.paths.dataDir,
-        });
+        const live = await findBridgeForProfile(cfg.paths.stateDir, profile, bridgeFilterOpts(cfg));
         if (live) {
           if (live.paused) {
             die(
@@ -952,10 +968,7 @@ function buildCallerMeta({ label = "", mode = "temp-group", ttlMs = DEFAULT_TEMP
 }
 
 async function listAllLiveSessions(cfg, { profile = null } = {}) {
-  const bridges = await listLiveBridges(cfg.paths.stateDir, {
-    userDataDir: cfg.userDataDir,
-    dataDir: cfg.paths.dataDir,
-  });
+  const bridges = await listLiveBridges(cfg.paths.stateDir, bridgeFilterOpts(cfg));
   let targetBridges = bridges;
   if (profile) {
     const dirLow = profile.dir.toLowerCase();
@@ -1081,6 +1094,9 @@ function buildSessionIntent(cfg, profile, opts) {
       "refusing --no-keep-open/--close-on-stop when attaching an existing tab (existing user tabs are never auto-closed)"
     );
   }
+  if (isExisting && opts.resume) {
+    die("cannot combine --resume with --tab / --tab-match");
+  }
 
   const closeOnDisconnect = isExisting ? false : shouldCloseTabsOnDisconnect(opts);
   const mode = isExisting ? "existing-tab" : closeOnDisconnect ? "temp-group" : "keep-open";
@@ -1090,6 +1106,7 @@ function buildSessionIntent(cfg, profile, opts) {
   const livePolicyPatch = buildLivePolicyPatch(opts, { isExisting });
   const hasExplicitPolicyChange = livePolicyPatch !== null;
   const allowBrowserStateMutation = Boolean(opts.allowBrowserStateMutation ?? cfg.allowBrowserStateMutation);
+  const resume = Boolean(opts.resume);
 
   // Optimistic session name allows a 1-subprocess, 0-bridge-RPC warm path in `pw-chrome run`
   // when no explicit policy/focus/TTL/label mutation was requested.
@@ -1119,6 +1136,7 @@ function buildSessionIntent(cfg, profile, opts) {
     label: opts.label || "",
     allowLaunch: opts.allowLaunch !== false,
     allowBrowserStateMutation,
+    resume,
     livePolicyPatch,
     hasExplicitPolicyChange,
     optimisticSession,
@@ -1206,7 +1224,7 @@ async function ensureSession(
     let attachedNow = false;
     let attachRes = null;
     if (!sessionIsOpen(cfg, session)) {
-      await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
+      await withAttachLock(cfg.paths.stateDir, { browser: cfg.browser, profileDir: profile.dir, session }, async () => {
         if (!sessionIsOpen(cfg, session)) {
           try {
             attachRes = attachCdpSession(cfg, { session, idleTimeoutMs: intent.ttlMs, cdpUrl });
@@ -1238,6 +1256,7 @@ async function ensureSession(
       cdpUrl,
       target: proxy.target,
       attachedNow,
+      resumed: false,
       attachStdout: attachRes?.stdout || "",
     };
   }
@@ -1247,12 +1266,15 @@ async function ensureSession(
   let attachRes = null;
   let cdpUrl = "";
   let target = null;
+  let resumed = false;
+  let mode = intent.mode;
 
   if (!sessionIsOpen(cfg, session)) {
-    await withAttachLock(cfg.paths.stateDir, session, process.cwd(), async () => {
+    await withAttachLock(cfg.paths.stateDir, { browser: cfg.browser, profileDir: profile.dir, session }, async () => {
       if (!sessionIsOpen(cfg, session)) {
         const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
           create: true,
+          resume: Boolean(intent.resume),
           url: "about:blank",
           session,
           color: intent.color,
@@ -1265,15 +1287,21 @@ async function ensureSession(
         });
         cdpUrl = proxyCdpUrl(proxy);
         target = proxy.target;
+        resumed = Boolean(proxy.resumed);
+        if (proxy?.mode) mode = normalizeSessionMode(proxy.mode, mode);
         try {
           attachRes = attachCdpSession(cfg, { session, idleTimeoutMs: intent.ttlMs, cdpUrl });
           attachedNow = true;
         } catch (err) {
-          await bridgeRpc(bridge, "POST", "/session-close", { session, closeTabs: true }).catch(() => {});
+          await bridgeRpc(bridge, "POST", "/session-close", {
+            session,
+            closeTabs: !resumed,
+          }).catch(() => {});
           throw err;
         }
         if (announce) {
-          console.error(`pw-chrome: attached session '${session}' -> Chrome '${profile.name}' (${profile.dir})`);
+          const verb = resumed ? "resumed" : "attached";
+          console.error(`pw-chrome: ${verb} session '${session}' -> Chrome '${profile.name}' (${profile.dir})`);
         }
       }
     });
@@ -1283,7 +1311,6 @@ async function ensureSession(
     await syncLiveSessionPolicy(bridge, session, intent.livePolicyPatch);
   }
 
-  let mode = intent.mode;
   if (!attachedNow && (queryLiveMode || needCdpUrl)) {
     const liveRec = await fetchLiveSessionRecord(bridge, session);
     if (liveRec?.mode) {
@@ -1326,6 +1353,7 @@ async function ensureSession(
     cdpUrl,
     target,
     attachedNow,
+    resumed,
     attachStdout: attachRes?.stdout || "",
   };
 }
@@ -1343,6 +1371,7 @@ async function teardownSession(
     liveRec = null,
     explicitClose = false,
     explicitKeep = false,
+    deliverable = false,
     cwd = process.cwd(),
     inherit = false,
     requireCli = true,
@@ -1354,6 +1383,28 @@ async function teardownSession(
     session.startsWith("bridge-tab-") ? "existing-tab" : "temp-group"
   );
   const protectedTab = isProtectedTabMode(mode);
+
+  if (deliverable && explicitClose) {
+    die("cannot combine --deliverable with --close-tabs / --close-on-stop");
+  }
+
+  if (deliverable) {
+    let ungroupedTabs = [];
+    if (bridge) {
+      const deliv = await bridgeRpc(bridge, "POST", "/session-deliverable", {
+        session,
+        reason: "cli_deliverable",
+      });
+      if (Array.isArray(deliv?.ungroupedTabs)) ungroupedTabs = deliv.ungroupedTabs;
+    }
+    let res = { status: 0, stdout: "", stderr: "" };
+    const hasPwCli = Boolean(findInPath(cfg.paths.pwCliBin));
+    if (requireCli || (hasPwCli && sessionIsOpen(cfg, session, cwd))) {
+      if (requireCli) requirePlaywrightCli(cfg);
+      res = runPwCli(cfg, [`-s=${session}`, "detach"], { cwd, inherit });
+    }
+    return { status: res.status, mode, shouldClose: false, deferred: false, deliverable: true, ungroupedTabs };
+  }
 
   if (protectedTab && explicitClose && strictProtectedClose) {
     die(
@@ -1421,10 +1472,7 @@ async function cmdProfiles(argv) {
   if (opts.help) return;
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
   const profiles = readChromeProfiles(cfg);
-  const liveBridges = await listLiveBridges(cfg.paths.stateDir, {
-    userDataDir: cfg.userDataDir,
-    dataDir: cfg.paths.dataDir,
-  });
+  const liveBridges = await listLiveBridges(cfg.paths.stateDir, bridgeFilterOpts(cfg));
   const openNames = new Set(
     (listOpenSessions(cfg).browsers || []).filter((b) => b.status === "open").map((b) => b.name)
   );
@@ -1529,7 +1577,7 @@ async function cmdEndpoint(argv) {
     commandHint: "pw-chrome endpoint Work --json",
   });
   const intent = buildSessionIntent(cfg, profile, opts);
-  const { session, mode, cdpUrl, target } = await ensureSession(cfg, profile, intent, {
+  const { session, mode, cdpUrl, target, resumed } = await ensureSession(cfg, profile, intent, {
     queryLiveMode: opts.json,
     needCdpUrl: opts.json,
   });
@@ -1554,6 +1602,7 @@ async function cmdEndpoint(argv) {
     };
     if (cdpUrl) out.cdp_url = cdpUrl;
     if (target) out.target = target;
+    if (resumed) out.resumed = true;
     console.log(JSON.stringify(out, null, 2));
   } else {
     console.log(match.endpoint);
@@ -1653,8 +1702,25 @@ async function cmdTabClose(argv) {
 async function cmdTabNew(argv) {
   const opts = parseFlags(
     argv,
-    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, "url", "foreground", "background", "session", "color", "noTabGroup", "json"],
-    { usage: "usage: pw-chrome tab-new [url] [--profile P] [--foreground] [--session NAME] [--json]" }
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      "url",
+      "foreground",
+      "background",
+      "session",
+      "color",
+      "label",
+      "ttl",
+      "keepOpen",
+      "closeOnStop",
+      "noTabGroup",
+      "json",
+    ],
+    {
+      usage:
+        "usage: pw-chrome tab-new [url] [--profile P] [--foreground] [--session NAME] [--keep-open | --close-on-stop] [--label TEXT] [--ttl DUR] [--json]",
+    }
   );
   if (opts.help) return;
   const targetUrl = opts.url || opts.positionals[0] || "about:blank";
@@ -1664,13 +1730,27 @@ async function cmdTabNew(argv) {
     commandHint: "pw-chrome tab-new https://example.com --profile Work",
   });
   const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch });
-  const res = await bridgeRpc(bridge, "POST", "/new", {
+  const session = opts.session || "";
+  const background = opts.background ?? cfg.background;
+  const closeOnDisconnect = session ? opts.keepOpen === false : false;
+  const mode = session ? (closeOnDisconnect ? "temp-group" : "keep-open") : "";
+  const ttlMs = session ? resolveSessionTtlMs(cfg, opts, mode) : null;
+  const body = {
     url: targetUrl,
-    active: (opts.background ?? cfg.background) === false,
-    session: opts.session || "",
+    active: background === false,
+    session,
     color: opts.color || lookupSessionColor(profile, cfg),
     tabGroup: !opts.noTabGroup,
-  });
+  };
+  if (session) {
+    body.mode = mode;
+    body.closeOnDisconnect = closeOnDisconnect;
+    body.background = background;
+    body.ttlMs = ttlMs;
+    body.meta = buildCallerMeta({ label: opts.label, mode, ttlMs });
+    if (opts.hasExplicitLabel) body.label = opts.label;
+  }
+  const res = await bridgeRpc(bridge, "POST", "/new", body);
   if (opts.json) {
     console.log(JSON.stringify(res, null, 2));
   } else {
@@ -1780,16 +1860,7 @@ function classifyManagedPlaywrightSession(sessionName, { allowedLiveNames, prote
   return { managed: false, protected: false };
 }
 
-async function cmdDetach(argv) {
-  if (argv.length === 0) die("usage: pw-chrome detach <profile|@default> [--session NAME] [--close-tabs | --keep-open]");
-  const opts = parseFlags(
-    argv,
-    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, "session", "sharedSession", "closeTabs", "keepOpen", "closeOnStop"],
-    { usage: "usage: pw-chrome detach <profile|@default> [--session NAME] [--close-tabs | --keep-open]" }
-  );
-  if (opts.help) return;
-  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
-
+async function resolveSessionTarget(cfg, opts, { commandHint, requireLive = false } = {}) {
   let profile = null;
   let session = opts.session;
   const target = opts.profileFlag || opts.positionals[0];
@@ -1802,7 +1873,7 @@ async function cmdDetach(argv) {
     if (!profile) {
       profile = await resolveTargetProfile("", cfg, {
         allowProtected: opts.allowProtected,
-        commandHint: "pw-chrome detach Work --session NAME",
+        commandHint,
       });
     }
     session = defaultSessionName(profile, { sharedSession: opts.sharedSession });
@@ -1817,16 +1888,204 @@ async function cmdDetach(argv) {
       opts.allowProtected
     );
   }
-  const liveBridge =
+  const bridge =
     found?.bridge ||
-    (profile
-      ? await findBridgeForProfile(cfg.paths.stateDir, profile, {
-          userDataDir: cfg.userDataDir,
-          dataDir: cfg.paths.dataDir,
-        })
-      : null);
+    (profile ? await findBridgeForProfile(cfg.paths.stateDir, profile, bridgeFilterOpts(cfg)) : null);
 
+  if (requireLive) {
+    if (!bridge) {
+      if (profile) {
+        die(`no online bridge found for profile '${profile.name}' (${profile.dir})`);
+      }
+      die(`no online bridge found for session '${session}'`);
+    }
+    if (!found) {
+      die(`live session '${session}' not found (run 'pw-chrome sessions' to list active sessions)`);
+    }
+  }
+  return { profile, session, bridge, found };
+}
+
+async function cmdHandoff(argv) {
+  if (argv.length === 0) die("usage: pw-chrome handoff <profile|@default> [--session NAME] [--label TEXT] [--ttl DUR] [--json]");
+  const opts = parseFlags(
+    argv,
+    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, "session", "sharedSession", "label", "ttl", "json"],
+    { usage: "usage: pw-chrome handoff <profile|@default> [--session NAME] [--label TEXT] [--ttl DUR] [--json]" }
+  );
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const { profile, session, bridge, found } = await resolveSessionTarget(cfg, opts, {
+    commandHint: "pw-chrome handoff Work --session NAME",
+    requireLive: true,
+  });
+
+  const payload = {
+    session,
+    closeOnDisconnect: false,
+    background: false,
+    focus: true,
+  };
+  if (opts.hasExplicitLabel) payload.label = opts.label;
+  if (opts.idleTimeoutMs !== null) payload.ttlMs = opts.idleTimeoutMs;
+
+  const res = await bridgeRpc(bridge, "POST", "/session-policy", payload);
+  const liveRec = res?.session || (await fetchLiveSessionRecord(bridge, session)) || found.session;
+  const mode = normalizeSessionMode(
+    liveRec?.mode,
+    isProtectedTabMode(found.session?.mode) ? "existing-tab" : "keep-open"
+  );
+
+  if (opts.json) {
+    const focused = res?.focused !== undefined ? Boolean(res.focused) : res?.focusedTabId != null;
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          session,
+          mode,
+          profile_dir: bridge.profileDir || profile?.dir || "",
+          profile_name: bridge.profileName || profile?.name || "",
+          focused,
+          focused_tab_id: res?.focusedTabId ?? null,
+          label: liveRec?.label || "",
+          ttl_ms: liveRec?.ttlMs ?? null,
+          expires_at: liveRec?.expiresAt ?? null,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(
+    `handed off session '${session}' -> ${mode} & foreground${liveRec?.label ? ` (${liveRec.label})` : ""}`
+  );
+}
+
+async function cmdKeep(argv) {
+  if (argv.length === 0) die("usage: pw-chrome keep <profile|@default> [--session NAME] [--ttl DUR] [--json]");
+  const opts = parseFlags(
+    argv,
+    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, "session", "sharedSession", "ttl", "json"],
+    { usage: "usage: pw-chrome keep <profile|@default> [--session NAME] [--ttl DUR] [--json]" }
+  );
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const { profile, session, bridge, found } = await resolveSessionTarget(cfg, opts, {
+    commandHint: "pw-chrome keep Work --session NAME",
+    requireLive: true,
+  });
+
+  const payload = { session };
+  if (opts.idleTimeoutMs !== null) payload.ttlMs = opts.idleTimeoutMs;
+  const res = await bridgeRpc(bridge, "POST", "/session-keep", payload);
+  const liveRec = res?.session || found.session;
+  const mode = normalizeSessionMode(liveRec?.mode, "keep-open");
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          session,
+          mode,
+          profile_dir: bridge.profileDir || profile?.dir || "",
+          profile_name: bridge.profileName || profile?.name || "",
+          ttl_ms: liveRec?.ttlMs ?? null,
+          expires_at: liveRec?.expiresAt ?? null,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(
+    `keeping session '${session}' open (mode=${mode}${liveRec?.ttlMs ? `, ttl=${formatDurationShort(liveRec.ttlMs)}` : ""})`
+  );
+}
+
+async function cmdExtend(argv) {
+  if (argv.length === 0) die("usage: pw-chrome extend <profile|@default> [--session NAME] [--by DUR] [--json]");
+  const opts = parseFlags(
+    argv,
+    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, "session", "sharedSession", "by", "json"],
+    { usage: "usage: pw-chrome extend <profile|@default> [--session NAME] [--by DUR] [--json]" }
+  );
+  if (opts.help) return;
+  const deltaMs = opts.extendByMs !== null ? opts.extendByMs : DEFAULT_EXTEND_BY_MS;
+  if (deltaMs <= 0) die("--by duration must be greater than 0");
+
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const { profile, session, bridge, found } = await resolveSessionTarget(cfg, opts, {
+    commandHint: "pw-chrome extend Work --session NAME --by 15m",
+    requireLive: true,
+  });
+
+  const res = await bridgeRpc(bridge, "POST", "/session-extend", { session, deltaMs });
+  const liveRec = res?.session || found.session;
+  const mode = normalizeSessionMode(liveRec?.mode, found.session?.mode || "temp-group");
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          session,
+          mode,
+          delta_ms: deltaMs,
+          profile_dir: bridge.profileDir || profile?.dir || "",
+          profile_name: bridge.profileName || profile?.name || "",
+          expires_at: liveRec?.expiresAt ?? null,
+          user_extended_until: liveRec?.userExtendedUntil ?? null,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  const rem =
+    Number.isFinite(liveRec?.expiresAt) && liveRec.expiresAt > Date.now()
+      ? ` (expires in ${formatDurationShort(liveRec.expiresAt - Date.now())})`
+      : "";
+  console.log(`extended session '${session}' by ${formatDurationShort(deltaMs)}${rem}`);
+}
+
+async function cmdDetach(argv) {
+  if (argv.length === 0) {
+    die("usage: pw-chrome detach <profile|@default> [--session NAME] [--close-tabs | --keep-open | --deliverable]");
+  }
+  const opts = parseFlags(
+    argv,
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      "session",
+      "sharedSession",
+      "closeTabs",
+      "keepOpen",
+      "closeOnStop",
+      "deliverable",
+    ],
+    {
+      usage:
+        "usage: pw-chrome detach <profile|@default> [--session NAME] [--close-tabs | --keep-open | --deliverable]",
+    }
+  );
+  if (opts.help) return;
   const explicitClose = opts.closeTabs || opts.keepOpen === false;
+  if (opts.deliverable && explicitClose) {
+    die("cannot combine --deliverable with --close-tabs / --close-on-stop");
+  }
+
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const { session, bridge: liveBridge, found } = await resolveSessionTarget(cfg, opts, {
+    commandHint: "pw-chrome detach Work --session NAME",
+    requireLive: false,
+  });
+
   const explicitKeep = opts.keepOpen === true;
   const cwd = resolveSessionCwd(cfg, session, found?.session || null);
   const res = await teardownSession(cfg, {
@@ -1835,6 +2094,7 @@ async function cmdDetach(argv) {
     liveRec: found?.session || null,
     explicitClose,
     explicitKeep,
+    deliverable: opts.deliverable,
     cwd,
     inherit: true,
     requireCli: true,
@@ -2012,11 +2272,19 @@ async function cmdStopHookLegacyNoop(argv) {
 // Commands: Setup, Bridge, Configure, Doctor, Launcher Install/Uninstall
 // ---------------------------------------------------------------------------
 
-function launcherContent(scriptPath) {
+export function launcherPathFor(binDir, platform = process.platform) {
+  return path.join(binDir, platform === "win32" ? "pw-chrome.cmd" : "pw-chrome");
+}
+
+export function launcherContent(scriptPath, platform = process.platform) {
+  if (platform === "win32") {
+    const safeScript = String(scriptPath).replace(/"/g, '\\"').replace(/%/g, "%%");
+    return `@echo off\r\n${WIN_LAUNCHER_MARKER}\r\nnode "${safeScript}" %*\r\n`;
+  }
   return `#!/bin/sh\n${LAUNCHER_MARKER}\nexec node ${shellQuote(scriptPath)} "$@"\n`;
 }
 
-function launcherState(targetPath, scriptPath) {
+export function launcherState(targetPath, scriptPath, platform = process.platform) {
   let lstat;
   try {
     lstat = fs.lstatSync(targetPath);
@@ -2035,46 +2303,73 @@ function launcherState(targetPath, scriptPath) {
   if (!lstat.isFile()) return "foreign";
   try {
     const head = fs.readFileSync(targetPath, "utf8").slice(0, 256);
-    if (head.startsWith(`#!/bin/sh\n${LAUNCHER_MARKER}\n`)) return "owned";
+    if (platform === "win32") {
+      if (
+        head.startsWith(`@echo off\r\n${WIN_LAUNCHER_MARKER}\r\n`) ||
+        head.startsWith(`@echo off\n${WIN_LAUNCHER_MARKER}\n`)
+      ) {
+        return "owned";
+      }
+    } else if (head.startsWith(`#!/bin/sh\n${LAUNCHER_MARKER}\n`)) {
+      return "owned";
+    }
   } catch {}
   return "foreign";
+}
+
+export function installLauncher({ binDir, cliPath = SCRIPT_PATH, platform = process.platform } = {}) {
+  const target = launcherPathFor(binDir, platform);
+  const state = launcherState(target, cliPath, platform);
+  if (state === "foreign") die(`refusing to overwrite foreign file at ${target}`);
+
+  const desired = launcherContent(cliPath, platform);
+  if (state === "owned") {
+    try {
+      const sameContent = fs.readFileSync(target, "utf8") === desired;
+      const executableOk = platform === "win32" || (fs.statSync(target).mode & 0o111) !== 0;
+      if (sameContent && executableOk) {
+        return { status: "unchanged", target, cliPath, platform };
+      }
+    } catch {}
+  }
+  if (state === "legacy-symlink") fs.unlinkSync(target);
+  writeFileAtomic(target, desired, platform === "win32" ? 0o644 : 0o755);
+  return { status: "installed", target, cliPath, platform };
+}
+
+export function uninstallLauncher({ binDir, cliPath = SCRIPT_PATH, platform = process.platform } = {}) {
+  const target = launcherPathFor(binDir, platform);
+  const state = launcherState(target, cliPath, platform);
+  if (state === "missing") {
+    return { status: "absent", target, platform };
+  }
+  if (state === "foreign") die(`refusing to remove foreign file at ${target}`);
+  fs.unlinkSync(target);
+  return { status: "removed", target, platform };
 }
 
 async function cmdInstall(argv) {
   const opts = parseFlags(argv, ["binDir"], { usage: "usage: pw-chrome install [--bin-dir DIR]" });
   if (opts.help) return;
   const binDir = opts.binDir || runtimePaths().binDir;
-  const target = path.join(binDir, "pw-chrome");
-  const state = launcherState(target, SCRIPT_PATH);
-  if (state === "foreign") die(`refusing to overwrite foreign file at ${target}`);
-
-  const desired = launcherContent(SCRIPT_PATH);
-  if (state === "owned") {
-    try {
-      if (fs.readFileSync(target, "utf8") === desired && (fs.statSync(target).mode & 0o111) !== 0) {
-        console.log(`unchanged: ${target}`);
-        return;
-      }
-    } catch {}
+  const res = installLauncher({ binDir, cliPath: SCRIPT_PATH, platform: process.platform });
+  if (res.status === "unchanged") {
+    console.log(`unchanged: ${res.target}`);
+  } else {
+    console.log(`installed: ${res.target} -> ${SCRIPT_PATH}`);
   }
-  if (state === "legacy-symlink") fs.unlinkSync(target);
-  writeFileAtomic(target, desired, 0o755);
-  console.log(`installed: ${target} -> ${SCRIPT_PATH}`);
 }
 
 async function cmdUninstall(argv) {
   const opts = parseFlags(argv, ["binDir"], { usage: "usage: pw-chrome uninstall [--bin-dir DIR]" });
   if (opts.help) return;
   const binDir = opts.binDir || runtimePaths().binDir;
-  const target = path.join(binDir, "pw-chrome");
-  const state = launcherState(target, SCRIPT_PATH);
-  if (state === "missing") {
-    console.log(`absent: ${target}`);
-    return;
+  const res = uninstallLauncher({ binDir, cliPath: SCRIPT_PATH, platform: process.platform });
+  if (res.status === "absent") {
+    console.log(`absent: ${res.target}`);
+  } else {
+    console.log(`removed: ${res.target}`);
   }
-  if (state === "foreign") die(`refusing to remove foreign file at ${target}`);
-  fs.unlinkSync(target);
-  console.log(`removed: ${target}`);
 }
 
 async function cmdConfigure(argv) {
@@ -2231,13 +2526,13 @@ async function cmdBridge(argv) {
   const bridgeUsage = `Usage: pw-chrome bridge <install|status|path|bind|uninstall> [options]
 
 Subcommands:
-  install   [--browser CH] [--user-data-dir DIR] [--extra-extension-id ID] [--json]
-            Register Chrome Native Messaging host and copy bundled MV3 extension locally.
+  install   [--browser CH | --all-browsers] [--user-data-dir DIR] [--extra-extension-id ID] [--json]
+            Register Native Messaging host(s) and copy bundled MV3 extension locally.
   status    [--browser CH] [--json]
-            Show bridge install status and all currently online Chrome profile bridges.
+            Show bridge install status and all currently online profile bridges.
   path      Print the unpacked extension directory path for chrome://extensions Load unpacked.
   bind      <profile> [--bridge-id ID] [--browser CH] [--user-data-dir DIR]
-            Explicitly bind an online bridge instance to a Chrome profile.
+            Explicitly bind an online bridge instance to a browser profile.
   uninstall [--browser CH]
             Remove Native Messaging host manifest, launcher, and copied extension dir.`;
 
@@ -2247,7 +2542,7 @@ Subcommands:
   }
 
   const allowedByAction = {
-    install: [...OPT_GROUPS.browser, "extraExtId", "json"],
+    install: [...OPT_GROUPS.browser, "allBrowsers", "extraExtId", "json"],
     status: [...OPT_GROUPS.browser, "json"],
     path: [...OPT_GROUPS.browser],
     bind: [...OPT_GROUPS.browser, "bridgeId", "json"],
@@ -2260,6 +2555,9 @@ Subcommands:
 
   const opts = parseFlags(rest, allowed, { usage: bridgeUsage });
   if (opts.help) return;
+  if (action === "install" && opts.allBrowsers && opts.browser) {
+    die("cannot combine --all-browsers with --browser");
+  }
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
 
   if (action === "path") {
@@ -2268,6 +2566,67 @@ Subcommands:
   }
 
   if (action === "install") {
+    if (opts.allBrowsers) {
+      let result;
+      if (typeof nativeHost.installAllBridges === "function") {
+        result = nativeHost.installAllBridges({
+          stateDir: cfg.paths.stateDir,
+          dataDir: cfg.paths.dataDir,
+          extraExtensionIds: opts.extraIds,
+        });
+      } else {
+        const installed = [];
+        const skipped = [];
+        for (const ch of SUPPORTED_BROWSERS) {
+          if (!browserExecutableFor(ch)) {
+            skipped.push(ch);
+            continue;
+          }
+          installed.push(
+            installBridge({
+              browser: ch,
+              userDataDir: defaultUserDataDirForBrowser(ch),
+              stateDir: cfg.paths.stateDir,
+              dataDir: cfg.paths.dataDir,
+              extraExtensionIds: opts.extraIds,
+            })
+          );
+        }
+        result = { installed, skipped };
+      }
+      if (opts.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      const installed = Array.isArray(result?.installed) ? result.installed : [];
+      const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
+      if (installed.length === 0) {
+        console.log("no supported Chromium browsers detected to install pw-chrome Native Messaging host");
+        return;
+      }
+      console.log(`installed pw-chrome Native Messaging host for ${installed.length} browser(s):`);
+      for (const meta of installed) {
+        console.log(`  - ${meta.browser}: manifest=${meta.manifestPath} | launcher=${meta.launcherPath}`);
+      }
+      if (skipped.length > 0) {
+        console.log(
+          `skipped (not detected): ${skipped.map((s) => (typeof s === "string" ? s : s.browser)).join(", ")}`
+        );
+      }
+      const first = installed[0];
+      console.log("");
+      console.log("Next step — install PW Browser Bridge (once per browser profile):");
+      if (BRIDGE_CWS_EXT_ID) {
+        console.log(`  - Chrome Web Store (recommended): ${BRIDGE_CWS_STORE_URL}`);
+      }
+      console.log(`  - GitHub / Releases (unpacked):   ${BRIDGE_RELEASES_URL} (${BRIDGE_GITHUB_URL})`);
+      if (first?.extensionDir) {
+        console.log(`  - Local unpacked directory:       ${first.extensionDir}`);
+      }
+      console.log("  - Verify connection with:         pw-chrome bridge status");
+      return;
+    }
+
     const meta = installBridge({
       browser: cfg.browser,
       userDataDir: cfg.userDataDir,
@@ -2312,10 +2671,7 @@ Subcommands:
 
   if (action === "status") {
     const st = bridgeInstallStatus({ browser: cfg.browser, dataDir: cfg.paths.dataDir });
-    const online = await listLiveBridges(cfg.paths.stateDir, {
-      userDataDir: cfg.userDataDir,
-      dataDir: cfg.paths.dataDir,
-    });
+    const online = await listLiveBridges(cfg.paths.stateDir, bridgeFilterOpts(cfg));
     const payload = { ...st, online };
     if (opts.json) {
       console.log(JSON.stringify(payload, null, 2));
@@ -2330,8 +2686,9 @@ Subcommands:
     console.log(`  online:        ${online.length} profile bridge(s)`);
     for (const b of online) {
       const label = b.profileDir ? `${b.profileName} (${b.profileDir})` : "(unbound)";
+      const verTag = b.extVersion ? ` | v${b.extVersion}` : "";
       console.log(
-        `    - ${label} | pid=${b.pid} | id=${String(b.instanceId || "").slice(0, 8)} | attached=${b.attachedTabs || 0}${b.paused ? " [PAUSED]" : ""}`
+        `    - ${label} | pid=${b.pid} | id=${String(b.instanceId || "").slice(0, 8)}${verTag} | attached=${b.attachedTabs || 0}${b.paused ? " [PAUSED]" : ""}`
       );
     }
     return;
@@ -2342,10 +2699,7 @@ Subcommands:
     if (!targetQuery) die("usage: pw-chrome bridge bind <profile> [--bridge-id ID]");
     const profiles = readChromeProfiles(cfg);
     const profile = resolveProfile(targetQuery, cfg, profiles);
-    const online = await listLiveBridges(cfg.paths.stateDir, {
-      userDataDir: cfg.userDataDir,
-      dataDir: cfg.paths.dataDir,
-    });
+    const online = await listLiveBridges(cfg.paths.stateDir, bridgeFilterOpts(cfg));
     if (online.length === 0) die("no online pw-chrome bridge instances found");
     let chosen = null;
     if (opts.bridgeId) {
@@ -2371,6 +2725,24 @@ Subcommands:
   }
 }
 
+function readManifestVersion(manifestPath) {
+  if (!manifestPath) return "";
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    return typeof parsed?.version === "string" ? parsed.version.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function resolveExpectedExtVersion(bridgeSt) {
+  const deployedPath = bridgeSt?.extensionDir ? path.join(bridgeSt.extensionDir, "manifest.json") : "";
+  const deployedVer = readManifestVersion(deployedPath);
+  if (deployedVer) return deployedVer;
+  const repoPath = path.resolve(path.dirname(SCRIPT_PATH), "..", "..", "..", "extension", "manifest.json");
+  return readManifestVersion(repoPath);
+}
+
 async function cmdDoctor(argv) {
   const opts = parseFlags(argv, [...OPT_GROUPS.browser, "binDir", "json"], {
     usage: "usage: pw-chrome doctor [--json] [--browser CH] [--user-data-dir DIR] [--bin-dir DIR]",
@@ -2380,29 +2752,54 @@ async function cmdDoctor(argv) {
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
   const binDir = opts.binDir || cfg.paths.binDir;
   const pwCliPath = findInPath(cfg.paths.pwCliBin);
-  const launcherPath = path.join(binDir, "pw-chrome");
-  const lState = launcherState(launcherPath, SCRIPT_PATH);
+  const launcherPath = launcherPathFor(binDir, process.platform);
+  const lState = launcherState(launcherPath, SCRIPT_PATH, process.platform);
   const bridgeSt = bridgeInstallStatus({ browser: cfg.browser, dataDir: cfg.paths.dataDir });
-  const liveBridges = await listLiveBridges(cfg.paths.stateDir, {
-    userDataDir: cfg.userDataDir,
-    dataDir: cfg.paths.dataDir,
+  const liveBridges = await listLiveBridges(cfg.paths.stateDir, bridgeFilterOpts(cfg));
+  const expectedExtVersion = resolveExpectedExtVersion(bridgeSt);
+
+  const onlineEntries = liveBridges.map((b) => {
+    const extVersion = String(b.extVersion || "").trim();
+    const versionSkew = Boolean(expectedExtVersion && extVersion && extVersion !== expectedExtVersion);
+    return {
+      pid: b.pid,
+      instance_id: b.instanceId,
+      profile_dir: b.profileDir,
+      profile_name: b.profileName,
+      browser: b.browser || cfg.browser,
+      attached_tabs: b.attachedTabs || 0,
+      paused: Boolean(b.paused),
+      ext_version: extVersion,
+      expected_ext_version: expectedExtVersion,
+      version_skew: versionSkew,
+      downloads_permission: Boolean(b.downloadsPermission),
+    };
   });
+  const onlineByDir = new Map(
+    onlineEntries.filter((b) => b.profile_dir).map((b) => [b.profile_dir.toLowerCase(), b])
+  );
 
   const chromeProc = detectChromeRunningState(cfg.userDataDir, liveBridges);
   let profiles = [];
   let profileError = "";
   try {
     const raw = readChromeProfiles(cfg);
-    profiles = buildProfileSummaries(cfg, raw, liveBridges).map((p) => ({
-      dir: p.dir,
-      name: p.name,
-      bridge_installed: p.bridge_installed,
-      bridge_online: p.bridge_online,
-      bridge_disabled: p.bridge_disabled,
-      bridge_paused: p.bridge_paused,
-      protected: p.protected,
-      is_default: p.is_default,
-    }));
+    profiles = buildProfileSummaries(cfg, raw, liveBridges).map((p) => {
+      const b = onlineByDir.get(p.dir.toLowerCase()) || null;
+      return {
+        dir: p.dir,
+        name: p.name,
+        bridge_installed: p.bridge_installed,
+        bridge_online: p.bridge_online,
+        bridge_disabled: p.bridge_disabled,
+        bridge_paused: p.bridge_paused,
+        ext_version: b ? b.ext_version : "",
+        downloads_permission: b ? b.downloads_permission : false,
+        version_skew: b ? b.version_skew : false,
+        protected: p.protected,
+        is_default: p.is_default,
+      };
+    });
   } catch (err) {
     profileError = err.message;
   }
@@ -2434,6 +2831,16 @@ async function cmdDoctor(argv) {
       );
     }
   }
+  for (const b of onlineEntries) {
+    if (b.version_skew) {
+      const label = b.profile_dir
+        ? `profile '${b.profile_name || b.profile_dir}' (${b.profile_dir})`
+        : `bridge ${String(b.instance_id || "").slice(0, 8)}`;
+      diagnostics.push(
+        `version_skew: ${label} is running PW Browser Bridge v${b.ext_version} (expected v${b.expected_ext_version}); click Reload on chrome://extensions/`
+      );
+    }
+  }
 
   const report = {
     readiness: ready ? "READY" : "NOT_READY",
@@ -2460,17 +2867,11 @@ async function cmdDoctor(argv) {
       host_name: BRIDGE_HOST_NAME,
       cws_extension_id: BRIDGE_CWS_EXT_ID,
       dev_extension_id: BRIDGE_EXT_ID,
+      expected_ext_version: expectedExtVersion,
       extension_dir: bridgeSt.extensionDir,
       manifest_path: bridgeSt.manifestPath,
       online_count: liveBridges.length,
-      online: liveBridges.map((b) => ({
-        pid: b.pid,
-        instance_id: b.instanceId,
-        profile_dir: b.profileDir,
-        profile_name: b.profileName,
-        attached_tabs: b.attachedTabs || 0,
-        paused: Boolean(b.paused),
-      })),
+      online: onlineEntries,
     },
     profiles,
     diagnostics,
@@ -2493,7 +2894,7 @@ async function cmdDoctor(argv) {
     `ttl_defaults: temp-group=${formatDurationShort(report.ttl_defaults_ms.temp_group)}, keep-open/existing-tab=${formatDurationShort(report.ttl_defaults_ms.keep_open)} (managed by extension)`
   );
   console.log(
-    `native-bridge: ${bridgeSt.installed ? "installed" : "not installed"} (online=${liveBridges.length}, cws=${BRIDGE_CWS_EXT_ID || "-"}, dev=${BRIDGE_EXT_ID})`
+    `native-bridge: ${bridgeSt.installed ? "installed" : "not installed"} (online=${liveBridges.length}, expected_ext=${expectedExtVersion || "-"}, cws=${BRIDGE_CWS_EXT_ID || "-"}, dev=${BRIDGE_EXT_ID})`
   );
   if (profileError) {
     console.log(`profiles: error (${profileError})`);
@@ -2508,6 +2909,12 @@ async function cmdDoctor(argv) {
       const tags = [];
       if (p.protected) tags.push("PROTECTED");
       if (p.is_default) tags.push("DEFAULT");
+      if (p.bridge_online && p.ext_version) {
+        tags.push(`v${p.ext_version}${p.version_skew ? " [SKEW]" : ""}`);
+      }
+      if (p.bridge_online) {
+        tags.push(`downloads=${p.downloads_permission ? "precise" : "fallback"}`);
+      }
       const bLabel = p.bridge_paused
         ? "paused"
         : p.bridge_online
@@ -2533,47 +2940,53 @@ async function cmdDoctor(argv) {
 // ---------------------------------------------------------------------------
 
 function printUsage() {
-  console.log(`pw-chrome (v3, pure Node.js) — Real Chrome/Edge automation via PW Browser Bridge
+  console.log(`pw-chrome (v3, pure Node.js) — Real Chromium browser automation via PW Browser Bridge
 
 Commands:
   doctor      [--json] [--browser CH] [--user-data-dir DIR]
   profiles    [--json] [--browser CH] [--user-data-dir DIR]
   sessions    [profile] [--json]
-  bridge      <install|status|path|bind|uninstall> [options]
+  bridge      <install|status|path|bind|uninstall> [--all-browsers] [options]
   configure   [--default-profile P] [--protect P] [--unprotect P] [--temp-ttl DUR] [--keep-ttl DUR] [--write]
   install     [--bin-dir DIR]
   uninstall   [--bin-dir DIR]
   tabs        [profile] [--match STR] [--url STR] [--title STR] [--group STR] [--limit N] [--keep-query] [--json]
   tab-focus   <tabId|idx> [--profile P] [--match STR] [--json]
   tab-close   <tabId|idx>... [--profile P] [--json]
-  tab-new     [url] [--profile P] [--foreground] [--session NAME] [--json]
-  attach      <profile|@default> [--tab ID|IDX | --tab-match STR | --session NAME] [options]
+  tab-new     [url] [--profile P] [--foreground] [--session NAME] [--keep-open | --close-on-stop] [--json]
+  attach      <profile|@default> [--tab ID|IDX | --tab-match STR | --session NAME] [--resume] [options]
   run         <profile|@default> [options] [--] <playwright-cli cmd...>
   endpoint    <profile|@default> [options] [--json]
-  detach      <profile|@default> [--session NAME] [--close-tabs | --keep-open]
+  handoff     <profile|@default> [--session NAME] [--label TEXT] [--ttl DUR] [--json]
+  keep        <profile|@default> [--session NAME] [--ttl DUR] [--json]
+  extend      <profile|@default> [--session NAME] [--by DUR] [--json]
+  detach      <profile|@default> [--session NAME] [--close-tabs | --keep-open | --deliverable]
   cleanup     [--conversation ID] [--all] [--close-tabs | --keep-tabs] [--allow-protected]
 
 Common Options:
-  --profile/-p NAME     Target Chrome profile (display name, dir name, or @default)
+  --profile/-p NAME     Target browser profile (display name, dir name, or @default)
   --session/-s NAME     Tab Group / Playwright session name (auto-scoped per agent conversation)
   --shared-session      Reuse profile-level session name across conversations
   --color COLOR         Tab Group color (blue|green|orange|purple|cyan|pink|yellow|red|grey)
   --label TEXT          Short task description displayed in the PW Browser Bridge popup
   --tab ID|IDX          Attach silently to a single existing tab (never auto-closed)
   --tab-match STR       Attach silently to the first existing tab matching title/URL substring
+  --resume              Re-adopt a unique grey orphaned Tab Group matching --session
   --foreground          Bring tab to foreground (implies --keep-open)
   --background          Silent background attach (default)
   --handoff             Bring tab to foreground and keep open (--foreground --keep-open)
   --keep-open           Keep temporary session tabs open on detach/expiry (turns group grey)
   --close-on-stop       Close temporary session tabs on detach/expiry (alias: --no-keep-open)
+  --deliverable         (detach) Ungroup tabs and leave them open with zero grey orphan group
+  --by DUR              (extend) Duration to extend live session TTL (default: 15m)
   --allow-protected     Allow protected profile access (alias: --allow-personal)
   --allow-browser-state-mutation
                         Allow destructive profile-wide CDP commands (clearCookies/clearCache/resetPermissions)
-  --no-launch           Fail instead of auto-launching Chrome when an installed profile is closed
+  --no-launch           Fail instead of auto-launching browser when an installed profile is closed
   --no-tab-group        Create temporary session tabs without a Tab Group
   --ttl DUR             Idle expiry duration (e.g. 15m, 30m, 1h, 0; default: 15m temp, 30m keep/existing)
   --idle-timeout DUR    Alias for --ttl (ms or duration string)
-  --browser CH          chrome | chrome-beta | chrome-dev | chrome-canary | msedge*
+  --browser CH          chrome* | msedge* | brave | arc | chromium | vivaldi | opera
   --user-data-dir DIR   Custom browser user data directory`);
 }
 
@@ -2610,6 +3023,12 @@ export async function main(argv = process.argv.slice(2)) {
       return cmdRun(rest);
     case "endpoint":
       return cmdEndpoint(rest);
+    case "handoff":
+      return cmdHandoff(rest);
+    case "keep":
+      return cmdKeep(rest);
+    case "extend":
+      return cmdExtend(rest);
     case "detach":
       return cmdDetach(rest);
     case "cleanup":
@@ -2627,7 +3046,7 @@ export async function main(argv = process.argv.slice(2)) {
       return;
     default:
       die(
-        `unknown subcommand: ${sub} (try: doctor, profiles, sessions, bridge, configure, install, tabs, tab-focus, tab-close, tab-new, attach, run, endpoint, detach, cleanup)`
+        `unknown subcommand: ${sub} (try: doctor, profiles, sessions, bridge, configure, install, tabs, tab-focus, tab-close, tab-new, attach, run, endpoint, handoff, keep, extend, detach, cleanup)`
       );
   }
 }
