@@ -7,9 +7,12 @@ lint:
 	@node --check skills/pw-chrome/scripts/lib/session.mjs
 	@node --check skills/pw-chrome/scripts/lib/browsers.mjs
 	@node --check skills/pw-chrome/scripts/lib/cdp-policy.mjs
+	@node --check skills/pw-chrome/scripts/lib/telemetry.mjs
 	@node --check skills/pw-chrome/scripts/lib/download-stager.mjs
 	@node --check skills/pw-chrome/scripts/lib/cdp-proxy.mjs
 	@node --check skills/pw-chrome/scripts/lib/bridge-server.mjs
+	@node --check skills/pw-chrome/scripts/lib/cdp-tools.mjs
+	@node --check skills/pw-chrome/scripts/lib/mcp-server.mjs
 	@node --check skills/pw-chrome/scripts/native-host.mjs
 	@node --check skills/pw-chrome/scripts/pw-chrome.mjs
 	@node --check extension/background.js

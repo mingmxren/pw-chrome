@@ -25,6 +25,7 @@ const cliScript = path.join(repoRoot, "skills/pw-chrome/scripts/pw-chrome.mjs");
 const ipcMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/ipc.mjs")).href);
 const sessionMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/session.mjs")).href);
 const hostMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/native-host.mjs")).href);
+const cdpToolsMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/cdp-tools.mjs")).href);
 const extBgMod = await import(pathToFileURL(path.join(repoRoot, "extension/background.js")).href);
 const cwsMod = await import(pathToFileURL(path.join(repoRoot, "scripts/pack-cws.mjs")).href);
 
@@ -290,7 +291,7 @@ async function startRealPipeStack({
     runtime: {
       id: hostMod.BRIDGE_EXT_ID,
       lastError: null,
-      getManifest: () => ({ version: "0.4.0" }),
+      getManifest: () => ({ version: "0.5.0" }),
       connectNative: () => {
         if (disposed) throw new Error("Specified native messaging host not found.");
         connectNativeCount += 1;
@@ -2355,6 +2356,272 @@ await test("[P2] WindowFocusGuard preserves cross-session manual tab switch and 
       0,
       "user-initiated new normal window must NOT have focus stolen back to window 1"
     );
+  } finally {
+    await stack.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// 15. [Phase 3] existing-tab --follow-popups End-to-End Over Real Pipe + SW Restart + Immutable User-Tab Protection
+// ===========================================================================
+await test("[Phase 3] existing-tab --follow-popups attaches child popups without grouping, restores background focus, survives SW restart, and never closes protectedTabIds", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-rp-followpopups-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  const world = createMockChromeWorld({
+    initialWindows: [{ id: 1, type: "normal", focused: true }],
+    initialTabs: [
+      { id: 101, windowId: 1, active: false, title: "User Work Tab", url: "https://app.work.test/", groupId: 99 },
+      { id: 102, windowId: 1, active: true, title: "User Reading Tab", url: "https://news.test/" },
+    ],
+  });
+  world.groups.set(99, { id: 99, windowId: 1, title: "Personal Group", color: "green" });
+
+  let stack = await startRealPipeStack({ world, stateDir, userDataDir });
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    const bridge = live[0];
+
+    // Part A: default followPopups=false on existing-tab ignores child popups completely
+    const pOff = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      tab: 101,
+      session: "ex-popup-sess",
+      background: true,
+    });
+    assert.equal(pOff.mode, "existing-tab");
+    assert.equal(pOff.followPopups, false);
+    const ws = await ipcMod.wsConnect(pOff.wsUrl);
+    const wsEvents = [];
+    ws.on("message", (raw) => {
+      const m = JSON.parse(String(raw));
+      if (!m.id) wsEvents.push(m);
+    });
+    await wsRpc(ws, { id: 1, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+
+    wsEvents.length = 0;
+    stack.fireTabCreated({
+      id: 710,
+      windowId: 1,
+      openerTabId: 101,
+      index: 2,
+      active: false,
+      title: "Ignored Popup",
+      url: "https://app.work.test/ignored",
+      groupId: -1,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(wsEvents.some((e) => e.method === "Target.attachedToTarget" && e.params?.sessionId === "pw-tab-710"), false);
+    assert.equal(world.attachedTabs.has(710), false);
+
+    // Part B: dynamically enable followPopups=true via POST /session-policy -> child popup auto-attaches WITHOUT grouping & restores focus!
+    await hostMod.bridgeRpc(bridge, "POST", "/session-policy", {
+      session: "ex-popup-sess",
+      followPopups: true,
+    });
+
+    stack.fireTabActivated(1, 102);
+    world.focusCalls.length = 0;
+    wsEvents.length = 0;
+    stack.fireTabActivated(1, 711);
+    stack.fireTabCreated({
+      id: 711,
+      windowId: 1,
+      openerTabId: 101,
+      index: 3,
+      active: true,
+      title: "OAuth Popup Tab",
+      url: "https://sso.work.test/login",
+      groupId: -1,
+    });
+    await waitUntil(
+      () => wsEvents.some((e) => e.method === "Target.attachedToTarget" && e.params?.sessionId === "pw-tab-711"),
+      { timeoutMs: 2500, label: "existing-tab followPopups attach 711" }
+    );
+    assert.equal(world.tabs.get(711).groupId, -1, "existing-tab popup must NEVER be placed into a Chrome Tab Group");
+    assert.equal(world.tabs.get(101).groupId, 99, "original user tab's personal group must stay untouched");
+    assert.equal(world.focusCalls.at(-1), 102, "background existing-tab popup must restore user's active tab 102");
+
+    // Standalone popup window spawned by existing-tab (followPopups: true, background: true) restores window 1!
+    // Emit onActivated(1, 102) matching real Chrome's callback after tabs.update(102, { active: true }).
+    stack.fireTabActivated(1, 102);
+    stack.fireWindowFocusChanged(1);
+    world.windowFocusCalls.length = 0;
+    stack.fireWindowCreated({ id: 4, type: "popup", focused: true });
+    stack.fireWindowFocusChanged(4);
+    stack.fireTabCreated({
+      id: 712,
+      windowId: 4,
+      openerTabId: 101,
+      index: 0,
+      active: true,
+      title: "Standalone OAuth Popup",
+      url: "https://sso.work.test/window",
+      groupId: -1,
+    });
+    await waitUntil(
+      () => wsEvents.some((e) => e.method === "Target.attachedToTarget" && e.params?.sessionId === "pw-tab-712"),
+      { timeoutMs: 2500, label: "existing-tab followPopups attach standalone 712" }
+    );
+    assert.ok(world.windowFocusCalls.includes(1), "standalone popup window from background existing-tab must restore window 1");
+
+    // Verify wire record before MV3 SW restart
+    const sessBefore = (await hostMod.bridgeRpc(bridge, "GET", "/sessions")).sessions.find((s) => s.session === "ex-popup-sess");
+    assert.equal(sessBefore.followPopups, true);
+    assert.deepEqual(sessBefore.protectedTabIds, [101]);
+    assert.deepEqual([...sessBefore.spawnedPopupTabIds].sort(), [711, 712]);
+
+    // Verify persist() wrote protectedTabIds, spawnedPopupTabIds & followPopups, and hydrate() round-trips them cleanly
+    await stack.runtime.store.persist();
+    const persistedSnapshot = JSON.parse(JSON.stringify(world.sessionStore[extBgMod.SESSION_KEY_STATE]));
+    const persistedItem = (persistedSnapshot?.sessions || [])
+      .map((entry) => (Array.isArray(entry) ? entry[1] : entry))
+      .find((s) => s?.session === "ex-popup-sess");
+    assert.ok(persistedItem, "existing-tab session must be persisted in storage.session");
+    assert.equal(persistedItem.followPopups, true);
+    assert.deepEqual(persistedItem.protectedTabIds, [101]);
+    assert.deepEqual([...persistedItem.spawnedPopupTabIds].sort(), [711, 712]);
+
+    // Refuse closeTabs: true on live existing-tab session; closeTabs: false detaches all debuggers (user tab + popups) without closing or ungrouping!
+    await assert.rejects(
+      hostMod.bridgeRpc(bridge, "POST", "/session-close", { session: "ex-popup-sess", closeTabs: true }),
+      /refusing closeTabs/i
+    );
+    await hostMod.bridgeRpc(bridge, "POST", "/session-close", { session: "ex-popup-sess", closeTabs: false });
+    assert.ok(world.tabs.has(101), "protected user tab 101 must NEVER be closed");
+    assert.ok(world.tabs.has(711) && world.tabs.has(712), "existing-tab popups must remain open on detach");
+    assert.equal(world.tabs.get(101).groupId, 99, "user's personal tab group must stay untouched");
+    assert.equal(world.attachedTabs.has(101), false);
+    assert.equal(world.attachedTabs.has(711), false);
+    assert.equal(world.attachedTabs.has(712), false);
+
+    // Simulate MV3 SW restart: hydrate() preserves protectedTabIds/spawnedPopupTabIds/followPopups, while restore() drops zombie existing-tab sessions cleanly
+    ws.close(1000, "before restart");
+    await stack.dispose();
+    world.sessionStore[extBgMod.SESSION_KEY_STATE] = persistedSnapshot;
+    stack = await startRealPipeStack({ world, stateDir, userDataDir });
+    const hydrated = stack.runtime.store.hydrate(persistedItem);
+    assert.equal(hydrated.followPopups, true);
+    assert.deepEqual([...hydrated.protectedTabIds], [101]);
+    assert.deepEqual([...hydrated.spawnedPopupTabIds].sort(), [711, 712]);
+    assert.equal(stack.runtime.store.isProtectedTab(101), true);
+    assert.equal(stack.runtime.store.isProtectedTab(711), false);
+  } finally {
+    await stack.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// 16. [Phase 3 P0] Direct-CDP Ephemeral Client Lifecycle Safety (WITH and WITHOUT Active Playwright WS)
+// ===========================================================================
+await test("[Phase 3 P0] Ephemeral direct-CDP clients never close temp-group, orphan keep-open, or delete existing-tab sessions (with or without Playwright WS)", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-rp-ephemeral-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  const world = createMockChromeWorld({
+    initialTabs: [{ id: 101, title: "User Tab", url: "https://user.example.test/" }],
+  });
+
+  const stack = await startRealPipeStack({
+    world,
+    stateDir,
+    userDataDir,
+    onCdpCommand: (_target, method, params) => {
+      if (method === "Accessibility.getFullAXTree") {
+        return {
+          nodes: [
+            { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["2"] },
+            { nodeId: "2", role: { value: "button" }, name: { value: "Click Me" }, childIds: [] },
+          ],
+        };
+      }
+      if (method === "Runtime.evaluate" && String(params?.expression || "").includes("location.href")) {
+        return { result: { type: "object", value: { url: "https://app.example.test/", title: "App", origin: "https://app.example.test" } } };
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    const bridge = live[0];
+
+    // Case 1: Active Playwright WS #1 owns temp-group session "pw-owned" -> ephemeral snapshot WS #2 connects & closes -> WS #1 & tab stay alive!
+    const pOwned = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      create: true,
+      url: "https://app.example.test/",
+      session: "pw-owned",
+      closeOnDisconnect: true,
+      color: "blue",
+    });
+    const wsOwner = await ipcMod.wsConnect(pOwned.wsUrl);
+    await wsRpc(wsOwner, { id: 1, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+
+    const pEph1 = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      tabId: pOwned.tabId,
+      session: "pw-owned",
+      ephemeral: true,
+    });
+    const snap1 = await cdpToolsMod.captureAriaSnapshot(pEph1.wsUrl, { interactive: true });
+    assert.match(snap1.text, /- button "Click Me"/);
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.ok(world.tabs.has(pOwned.tabId), "ephemeral snapshot must NOT close active temp-group tab");
+    assert.ok(world.attachedTabs.has(pOwned.tabId), "Playwright debugger must stay attached after ephemeral snapshot closes");
+    const stillWorks = await wsRpc(wsOwner, { id: 2, sessionId: `pw-tab-${pOwned.tabId}`, method: "Runtime.evaluate", params: { expression: "alive" } });
+    assert.equal(stillWorks.result.value, `eval:${pOwned.tabId}:alive`);
+
+    // Case 2A: Standalone temp-group session (NO Playwright WS open, e.g. MCP pw_chrome_open -> pw_chrome_snapshot)
+    const pStandTemp = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      create: true,
+      url: "https://app.example.test/",
+      session: "standalone-temp",
+      closeOnDisconnect: true,
+      color: "purple",
+      ephemeral: true,
+    });
+    const snap2 = await cdpToolsMod.captureAriaSnapshot(pStandTemp.wsUrl, { interactive: true });
+    assert.match(snap2.text, /- button "Click Me"/);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(world.tabs.has(pStandTemp.tabId), "ephemeral snapshot on standalone temp-group must NOT close its tab");
+    const liveAfterTemp = (await hostMod.bridgeRpc(bridge, "GET", "/sessions")).sessions;
+    assert.ok(liveAfterTemp.some((s) => s.session === "standalone-temp" && s.mode === "temp-group"), "standalone temp-group must stay live");
+
+    // Case 2B: Standalone keep-open session (created via POST /new -> ephemeral snapshot) must NOT orphan to grey!
+    const pStandKeep = await hostMod.bridgeRpc(bridge, "POST", "/new", {
+      url: "https://app.example.test/",
+      session: "standalone-keep",
+      color: "cyan",
+    });
+    const pEphKeep = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      tabId: pStandKeep.tabId,
+      session: "standalone-keep",
+      ephemeral: true,
+    });
+    await cdpToolsMod.captureAriaSnapshot(pEphKeep.wsUrl);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(world.groups.get(pStandKeep.groupId).color, "cyan", "ephemeral snapshot on standalone keep-open must NOT orphan group to grey");
+    const liveAfterKeep = (await hostMod.bridgeRpc(bridge, "GET", "/sessions")).sessions;
+    assert.ok(liveAfterKeep.some((s) => s.session === "standalone-keep" && s.mode === "keep-open"), "standalone keep-open session must stay live");
+
+    // Case 2C: Standalone existing-tab session with followPopups=true -> ephemeral snapshot must NOT wipe session metadata!
+    const pStandEx = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      tab: 101,
+      session: "standalone-ex",
+      followPopups: true,
+      ephemeral: true,
+    });
+    await cdpToolsMod.captureAriaSnapshot(pStandEx.wsUrl);
+    await new Promise((r) => setTimeout(r, 80));
+    const exRec = (await hostMod.bridgeRpc(bridge, "GET", "/sessions")).sessions.find((s) => s.session === "standalone-ex");
+    assert.ok(exRec, "standalone existing-tab session must stay in SessionStore after ephemeral snapshot");
+    assert.equal(exRec.followPopups, true);
+    assert.deepEqual(exRec.protectedTabIds, [101]);
+
+    // Case 3: When the OWNING (non-ephemeral) Playwright WS disconnects from "pw-owned", temp-group teardown STILL runs normally!
+    wsOwner.close(1000, "owner done");
+    await waitUntil(() => !world.tabs.has(pOwned.tabId), { timeoutMs: 2500, label: "owning WS disconnect closes temp-group" });
   } finally {
     await stack.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
