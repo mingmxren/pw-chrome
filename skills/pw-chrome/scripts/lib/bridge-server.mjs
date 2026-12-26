@@ -42,8 +42,15 @@ import {
   isProtectedTabMode,
   normalizeSessionMode,
 } from "./session.mjs";
-import { parseBrowserVersionInfo } from "./cdp-policy.mjs";
+import {
+  checkDomainPolicy,
+  checkExpectedTarget,
+  normalizeDomainPolicy,
+  parseBrowserVersionInfo,
+  redactUrlSecrets,
+} from "./cdp-policy.mjs";
 import { BridgeSingleTabProxy, TabAttachmentRegistry } from "./cdp-proxy.mjs";
+import { TelemetryBuffer } from "./telemetry.mjs";
 
 export const BRIDGE_HOST_NAME = "io.mingmxren.pw_chrome";
 export const BRIDGE_EXT_ID = "fenjhgogkgnknjekldebkpnfigceebkf";
@@ -545,6 +552,7 @@ export class BridgeServer extends EventEmitter {
     this._claimedDownloadPaths = new Map();
 
     this._proxyClients = new Set();
+    this._telemetry = new TelemetryBuffer();
     this.attachments = new TabAttachmentRegistry({
       requestExtension: (method, params, timeoutMs) => this.requestExtension(method, params, timeoutMs),
     });
@@ -583,6 +591,11 @@ export class BridgeServer extends EventEmitter {
     const tabIds = Object.freeze(
       [...new Set([primaryTabId, ...rawTabIds.map(Number)].filter((n) => Number.isFinite(n)))]
     );
+    const rawDomainPolicy = normalizeDomainPolicy(spec.domainPolicy);
+    const domainPolicy = Object.freeze({
+      allowedDomains: Object.freeze([...rawDomainPolicy.allowedDomains]),
+      deniedDomains: Object.freeze([...rawDomainPolicy.deniedDomains]),
+    });
     const grant = Object.freeze({
       token,
       tabId: primaryTabId,
@@ -595,10 +608,51 @@ export class BridgeServer extends EventEmitter {
       tabGroup: spec.tabGroup !== false,
       downloadPath: String(spec.downloadPath || ""),
       allowBrowserStateMutation: Boolean(spec.allowBrowserStateMutation),
+      followPopups: Boolean(spec.followPopups),
+      ephemeral: Boolean(spec.ephemeral),
+      domainPolicy,
       createdAt: now,
     });
     this._grants.set(token, grant);
     return grant;
+  }
+
+  _assertDomainAllowed(url, domainPolicy) {
+    const verdict = checkDomainPolicy(url, domainPolicy);
+    if (!verdict.allowed) {
+      const rawUrl = String(url ?? "");
+      const safeUrl = redactUrlSecrets(rawUrl);
+      const rawReason = verdict.reason || `domain blocked by pw-chrome policy: ${safeUrl}`;
+      const safeReason = rawUrl && safeUrl !== rawUrl ? rawReason.replaceAll(rawUrl, safeUrl) : rawReason;
+      const err = new Error(safeReason);
+      err.statusCode = 403;
+      err.extra = {
+        code: "DOMAIN_BLOCKED",
+        matchedRule: verdict.matchedRule ?? null,
+      };
+      throw err;
+    }
+  }
+
+  _assertExpectedTarget(url, { expectOrigin = "", expectUrl = "" } = {}) {
+    const check = checkExpectedTarget(url, { expectOrigin, expectUrl });
+    if (!check.ok) {
+      const rawActual = String(check.actualUrl ?? "");
+      const safeActualUrl = redactUrlSecrets(rawActual);
+      const rawReason = check.reason || "target mismatch";
+      const safeReason =
+        rawActual && safeActualUrl !== rawActual ? rawReason.replaceAll(rawActual, safeActualUrl) : rawReason;
+      const err = new Error(safeReason);
+      err.statusCode = 409;
+      err.extra = {
+        code: "TARGET_MISMATCH",
+        actualUrl: safeActualUrl,
+        actualOrigin: check.actualOrigin ?? "",
+        expectedOrigin: check.expectedOrigin ?? (expectOrigin || ""),
+        expectedUrl: check.expectedUrl ?? (expectUrl || ""),
+      };
+      throw err;
+    }
   }
 
   _lookupGrant(candidate) {
@@ -690,7 +744,7 @@ export class BridgeServer extends EventEmitter {
     if (!sessionName) return 0;
     let count = 0;
     for (const p of this._proxyClients) {
-      if (!p.disposed && p.sessionName === sessionName) count++;
+      if (!p.disposed && !p.ephemeral && p.sessionName === sessionName) count++;
     }
     return count;
   }
@@ -826,8 +880,10 @@ export class BridgeServer extends EventEmitter {
 
     if (msg.type === "cdp.event") {
       const tabId = Number(msg.tabId);
+      const cdpSessionId = msg.cdpSessionId || "";
+      this._telemetry.recordCdpEvent(tabId, msg.method, msg.params, { cdpSessionId });
       for (const p of this.attachments.clientsForTab(tabId)) {
-        p.handleExtensionCdpEvent(tabId, msg.cdpSessionId || "", msg.method, msg.params);
+        p.handleExtensionCdpEvent(tabId, cdpSessionId, msg.method, msg.params);
       }
       return;
     }
@@ -846,12 +902,15 @@ export class BridgeServer extends EventEmitter {
       if (msg.hint) {
         this.log(`cdp.detached tabId=${tabId} reason=${reason} hint=${String(msg.hint)}`);
       }
+      this._telemetry.deleteTab(tabId);
       this.attachments.handleExternalDetach(tabId, reason);
       return;
     }
 
     if (msg.type === "tab.removed") {
-      this.attachments.handleExternalDetach(Number(msg.tabId), "target_closed");
+      const tabId = Number(msg.tabId);
+      this._telemetry.deleteTab(tabId);
+      this.attachments.handleExternalDetach(tabId, "target_closed");
       return;
     }
 
@@ -863,6 +922,7 @@ export class BridgeServer extends EventEmitter {
       if (typeof msg.closeOnDisconnect === "boolean") patch.closeOnDisconnect = msg.closeOnDisconnect;
       if (typeof msg.closeOnExpire === "boolean") patch.closeOnExpire = msg.closeOnExpire;
       if (typeof msg.background === "boolean") patch.background = msg.background;
+      if (typeof msg.followPopups === "boolean") patch.followPopups = msg.followPopups;
       if (typeof msg.label === "string") patch.label = msg.label;
       if (msg.expiresAt !== undefined) patch.expiresAt = msg.expiresAt;
       const extUntil = parseOptionalFiniteNumber(msg.userExtendedUntil);
@@ -888,17 +948,23 @@ export class BridgeServer extends EventEmitter {
     if (msg.type === "session.tabCreated") {
       const sname = String(msg.session || "");
       const tabId = Number(msg.tabId);
+      const isPopup = Boolean(msg.isPopup);
       if (!sname || !Number.isFinite(tabId)) return;
       const meta = this._sessionMeta.get(sname);
-      if (meta && !isProtectedTabMode(meta.mode)) {
+      if (meta && (!isProtectedTabMode(meta.mode) || meta.followPopups || isPopup)) {
         const ids = new Set(Array.isArray(meta.tabIds) ? meta.tabIds : []);
         ids.add(tabId);
         meta.tabIds = [...ids];
+        if (isPopup) {
+          const popups = new Set(Array.isArray(meta.spawnedPopupTabIds) ? meta.spawnedPopupTabIds : []);
+          popups.add(tabId);
+          meta.spawnedPopupTabIds = [...popups];
+        }
         meta.lastActivityAt = Date.now();
       }
       for (const p of [...this._proxyClients]) {
-        if (p.sessionName === sname && !isProtectedTabMode(p.mode)) {
-          void p.handleSessionChildTabCreated(tabId);
+        if (p.sessionName === sname && (!isProtectedTabMode(p.mode) || p.followPopups)) {
+          void p.handleSessionTabCreated(tabId, { isPopup });
         }
       }
       return;
@@ -1058,6 +1124,9 @@ export class BridgeServer extends EventEmitter {
       tabGroup: opts.tabGroup !== false,
       downloadPath: opts.downloadPath || "",
       allowBrowserStateMutation: Boolean(opts.allowBrowserStateMutation),
+      followPopups: Boolean(opts.followPopups),
+      ephemeral: Boolean(opts.ephemeral),
+      domainPolicy: opts.domainPolicy,
     });
     return this.proxyWsUrlForGrant(grant.token);
   }
@@ -1167,6 +1236,8 @@ export class BridgeServer extends EventEmitter {
         : grant.closeOnDisconnect;
     const background =
       typeof knownMeta?.background === "boolean" ? knownMeta.background : grant.background;
+    const followPopups =
+      typeof knownMeta?.followPopups === "boolean" ? knownMeta.followPopups : grant.followPopups;
 
     const proxy = new BridgeSingleTabProxy(this, ws, grant.tabId, {
       allowedTabIds: grant.tabIds,
@@ -1179,6 +1250,9 @@ export class BridgeServer extends EventEmitter {
       tabGroup: grant.tabGroup,
       downloadPath: grant.downloadPath,
       allowBrowserStateMutation: grant.allowBrowserStateMutation,
+      followPopups,
+      ephemeral: Boolean(grant.ephemeral),
+      domainPolicy: grant.domainPolicy,
     });
     this._proxyClients.add(proxy);
 
@@ -1233,6 +1307,11 @@ export class BridgeServer extends EventEmitter {
   async _handleProxyUrlRequest(jsonBody) {
     const callerMeta = jsonBody.meta && typeof jsonBody.meta === "object" ? jsonBody.meta : {};
     const allowBrowserStateMutation = Boolean(jsonBody.allowBrowserStateMutation);
+    const ephemeral = Boolean(jsonBody.ephemeral);
+    const domainPolicy = normalizeDomainPolicy(jsonBody.domainPolicy);
+    const expectOrigin = String(jsonBody.expectOrigin || "").trim();
+    const expectUrl = String(jsonBody.expectUrl || "").trim();
+    const hasFollowPopups = typeof jsonBody.followPopups === "boolean";
     const hasExplicitTabId =
       jsonBody.tabId !== undefined && jsonBody.tabId !== null && String(jsonBody.tabId).trim() !== "";
     const hasTabSelector =
@@ -1265,6 +1344,7 @@ export class BridgeServer extends EventEmitter {
       };
       if (jsonBody.ttlMs !== undefined) resumePayload.ttlMs = jsonBody.ttlMs;
       if (typeof jsonBody.label === "string") resumePayload.label = jsonBody.label;
+      if (hasFollowPopups) resumePayload.followPopups = jsonBody.followPopups;
       const resumeRes = await this.requestExtension("session.resume", resumePayload);
       if (resumeRes?.resumed === true && Number.isFinite(Number(resumeRes.tabId))) {
         if (resumeRes.session) this._applySessionProjection(resumeRes.session);
@@ -1281,9 +1361,15 @@ export class BridgeServer extends EventEmitter {
             : Boolean(jsonBody.closeOnDisconnect);
         background =
           typeof syncedMeta?.background === "boolean" ? syncedMeta.background : background;
+        const followPopups = hasFollowPopups
+          ? jsonBody.followPopups
+          : typeof syncedMeta?.followPopups === "boolean"
+            ? syncedMeta.followPopups
+            : !isProtectedTabMode(mode);
         color = String(syncedMeta?.color || jsonBody.color || "");
         tabGroup = syncedMeta?.tabGroup !== false;
 
+        let resumedRawUrl = "";
         let resumedTarget = {
           index: -1,
           tabId: resumedTabId,
@@ -1297,10 +1383,20 @@ export class BridgeServer extends EventEmitter {
           const allTabs = await this.listNormalizedTabs({ keepQuery: false });
           const matched = allTabs.find((t) => t.tabId === resumedTabId);
           if (matched) {
+            resumedRawUrl = matched.rawUrl || matched.url || "";
             const { rawUrl: _r, ...clean } = matched;
             resumedTarget = clean;
           }
         } catch {}
+
+        try {
+          this._assertDomainAllowed(resumedRawUrl, domainPolicy);
+          this._assertExpectedTarget(resumedRawUrl, { expectOrigin, expectUrl });
+        } catch (policyErr) {
+          this._sessionMeta.delete(session);
+          await this.requestExtension("session.orphanGroup", { session }).catch(() => {});
+          throw policyErr;
+        }
 
         const downloadPath = typeof jsonBody.downloadPath === "string" ? jsonBody.downloadPath : "";
         const grant = this._issueGrant({
@@ -1314,6 +1410,9 @@ export class BridgeServer extends EventEmitter {
           tabGroup,
           downloadPath,
           allowBrowserStateMutation,
+          followPopups,
+          ephemeral,
+          domainPolicy,
         });
         const cdpUrl = this.proxyWsUrlForGrant(grant.token);
         const httpBase = this.proxyHttpBaseForGrant(grant.token);
@@ -1327,6 +1426,8 @@ export class BridgeServer extends EventEmitter {
           groupId: resumeRes.groupId ?? null,
           mode,
           closeOnDisconnect,
+          followPopups,
+          ephemeral,
           ttlMs: syncedMeta?.ttlMs ?? null,
           expiresAt: syncedMeta?.expiresAt ?? null,
           target: resumedTarget,
@@ -1354,7 +1455,17 @@ export class BridgeServer extends EventEmitter {
     }
 
     if (jsonBody.create && !hasExplicitTabId) {
-      const requestedUrl = String(jsonBody.url || "about:blank");
+      const requestedUrl = String(jsonBody.createUrl || jsonBody.url || "about:blank");
+      this._assertDomainAllowed(requestedUrl, domainPolicy);
+      const trimmedRequested = requestedUrl.trim().toLowerCase();
+      const isBlankCreate =
+        !trimmedRequested ||
+        trimmedRequested === "about:blank" ||
+        trimmedRequested.startsWith("about:blank#") ||
+        trimmedRequested.startsWith("about:blank?");
+      if ((expectOrigin || expectUrl) && !isBlankCreate) {
+        this._assertExpectedTarget(requestedUrl, { expectOrigin, expectUrl });
+      }
       if (!isDebuggableUrl(requestedUrl)) {
         throw new Error(`cannot attach debugger to restricted browser page: ${requestedUrl}`);
       }
@@ -1436,6 +1547,8 @@ export class BridgeServer extends EventEmitter {
       }
 
       const targetRawUrl = resolved.rawUrl || resolved.url || "";
+      this._assertDomainAllowed(targetRawUrl, domainPolicy);
+      this._assertExpectedTarget(targetRawUrl, { expectOrigin, expectUrl });
       if (!isDebuggableUrl(targetRawUrl)) {
         throw new Error(`cannot attach debugger to restricted browser page: ${resolved.url || targetRawUrl}`);
       }
@@ -1468,6 +1581,13 @@ export class BridgeServer extends EventEmitter {
       }
     }
 
+    const prevForFollow = session ? this._sessionMeta.get(session) || null : null;
+    let followPopups = hasFollowPopups
+      ? jsonBody.followPopups
+      : typeof prevForFollow?.followPopups === "boolean"
+        ? prevForFollow.followPopups
+        : !isProtectedTabMode(mode);
+
     if (session) {
       const prev = this._sessionMeta.get(session) || null;
       const tabIds = new Set(Array.isArray(prev?.tabIds) ? prev.tabIds : []);
@@ -1482,6 +1602,7 @@ export class BridgeServer extends EventEmitter {
           closeOnDisconnect = Boolean(prev.closeOnDisconnect);
         }
       }
+      const followPopupsChanged = hasFollowPopups && Boolean(prev?.followPopups) !== jsonBody.followPopups;
       const hasCallerMeta = Object.keys(callerMeta).length > 0;
       const hasNewProvenance =
         hasCallerMeta &&
@@ -1493,7 +1614,12 @@ export class BridgeServer extends EventEmitter {
           return incoming !== kept;
         });
 
-      if (!created && alreadyTracked && (!hasCallerMeta || (preserveExisting && !hasNewProvenance))) {
+      if (
+        !created &&
+        alreadyTracked &&
+        !followPopupsChanged &&
+        (!hasCallerMeta || (preserveExisting && !hasNewProvenance))
+      ) {
         syncedMeta = prev;
       } else {
         tabIds.add(target.tabId);
@@ -1507,6 +1633,7 @@ export class BridgeServer extends EventEmitter {
           tabGroup,
           background,
           closeOnDisconnect,
+          followPopups,
           tabId: target.tabId,
           tabIds: [...tabIds],
         });
@@ -1514,6 +1641,9 @@ export class BridgeServer extends EventEmitter {
       if (syncedMeta?.mode) {
         mode = normalizeSessionMode(syncedMeta.mode, mode);
         closeOnDisconnect = isProtectedTabMode(mode) ? false : Boolean(syncedMeta.closeOnDisconnect);
+      }
+      if (typeof syncedMeta?.followPopups === "boolean") {
+        followPopups = syncedMeta.followPopups;
       }
     }
 
@@ -1528,6 +1658,9 @@ export class BridgeServer extends EventEmitter {
       tabGroup,
       downloadPath,
       allowBrowserStateMutation,
+      followPopups,
+      ephemeral,
+      domainPolicy,
     });
     const cdpUrl = this.proxyWsUrlForGrant(grant.token);
     const httpBase = this.proxyHttpBaseForGrant(grant.token);
@@ -1540,6 +1673,8 @@ export class BridgeServer extends EventEmitter {
       tabId: target.tabId,
       mode,
       closeOnDisconnect,
+      followPopups,
+      ephemeral,
       ttlMs: syncedMeta?.ttlMs ?? null,
       expiresAt: syncedMeta?.expiresAt ?? null,
       target,
@@ -1548,6 +1683,70 @@ export class BridgeServer extends EventEmitter {
       cdpUrl,
       httpBase,
     };
+  }
+
+  async _resolveTelemetryTabId(jsonBody) {
+    const hasExplicitTabId =
+      jsonBody?.tabId !== undefined && jsonBody?.tabId !== null && String(jsonBody.tabId).trim() !== "";
+    if (hasExplicitTabId) {
+      const tid = Number(jsonBody.tabId);
+      if (!Number.isFinite(tid)) {
+        throw new Error(`invalid tabId '${jsonBody.tabId}'`);
+      }
+      return tid;
+    }
+
+    const session = String(jsonBody?.session || "").trim();
+    if (!session) {
+      throw new Error("tabId or session is required");
+    }
+
+    const collectCandidates = (meta) => {
+      const ids = [];
+      const seen = new Set();
+      const pushId = (val) => {
+        const n = Number(val);
+        if (Number.isFinite(n) && !seen.has(n)) {
+          seen.add(n);
+          ids.push(n);
+        }
+      };
+      if (Array.isArray(meta?.tabIds)) {
+        for (const tid of meta.tabIds) pushId(tid);
+      }
+      if (meta?.tabId !== undefined) pushId(meta.tabId);
+      for (const p of this._proxyClients) {
+        if (!p.disposed && p.sessionName === session) {
+          for (const tid of p.allowedTabIds) pushId(tid);
+        }
+      }
+      return ids;
+    };
+
+    let meta = this._sessionMeta.get(session) || null;
+    let candidates = collectCandidates(meta);
+    if (candidates.length === 0) {
+      try {
+        const out = await this.requestExtension("session.list", {});
+        if (Array.isArray(out?.sessions)) {
+          for (const s of out.sessions) this._applySessionProjection(s);
+          meta = this._sessionMeta.get(session) || meta;
+          candidates = collectCandidates(meta);
+        }
+      } catch {}
+    }
+    if (candidates.length > 0) return candidates[0];
+
+    try {
+      const allTabs = await this.listNormalizedTabs({ keepQuery: false });
+      const owned = allTabs.filter((t) => t.ownedBySession === session);
+      const chosen = owned.find((t) => t.active) || owned[0] || null;
+      if (chosen) return chosen.tabId;
+    } catch {}
+
+    const err = new Error(`no open tab found for session '${session}'`);
+    err.statusCode = 404;
+    throw err;
   }
 
   async _focusSessionTab(session) {
@@ -1711,6 +1910,8 @@ export class BridgeServer extends EventEmitter {
 
       if (req.method === "POST" && parsed.pathname === "/new") {
         const requestedUrl = String(jsonBody.url || "about:blank");
+        const domainPolicy = normalizeDomainPolicy(jsonBody.domainPolicy);
+        this._assertDomainAllowed(requestedUrl, domainPolicy);
         const session = String(jsonBody.session || "");
         const mode = session
           ? normalizeSessionMode(jsonBody.mode, jsonBody.closeOnDisconnect === true ? "temp-group" : "keep-open")
@@ -1765,6 +1966,8 @@ export class BridgeServer extends EventEmitter {
           color: jsonBody.color || "",
           tabGroup: jsonBody.tabGroup !== false,
           allowBrowserStateMutation: Boolean(jsonBody.allowBrowserStateMutation),
+          ephemeral: Boolean(jsonBody.ephemeral),
+          domainPolicy,
         });
         const cdpUrl = this.proxyWsUrlForGrant(grant.token);
         reply(200, {
@@ -1808,6 +2011,7 @@ export class BridgeServer extends EventEmitter {
         };
         if (typeof jsonBody.label === "string") extParams.label = jsonBody.label;
         if (typeof jsonBody.background === "boolean") extParams.background = jsonBody.background;
+        if (typeof jsonBody.followPopups === "boolean") extParams.followPopups = jsonBody.followPopups;
 
         const extRes = await this.requestExtension("session.setPolicy", extParams);
         const patch = {
@@ -1822,6 +2026,7 @@ export class BridgeServer extends EventEmitter {
         }
         if (typeof jsonBody.label === "string") patch.label = jsonBody.label;
         if (typeof jsonBody.background === "boolean") patch.background = jsonBody.background;
+        if (typeof jsonBody.followPopups === "boolean") patch.followPopups = jsonBody.followPopups;
         if (jsonBody.forceClose) patch.userExtendedUntil = 0;
         this._applySessionProjection(patch);
 
@@ -1955,6 +2160,57 @@ export class BridgeServer extends EventEmitter {
         return;
       }
 
+      if (req.method === "POST" && parsed.pathname === "/telemetry/console") {
+        const tabId = await this._resolveTelemetryTabId(jsonBody);
+        const attached = this.attachments.isAttached(tabId);
+        if (jsonBody.enableCapture === true && attached) {
+          await Promise.all([
+            this.requestExtension("cdp.send", {
+              tabId,
+              cdpSessionId: "",
+              method: "Runtime.enable",
+              params: {},
+            }).catch(() => {}),
+            this.requestExtension("cdp.send", {
+              tabId,
+              cdpSessionId: "",
+              method: "Log.enable",
+              params: {},
+            }).catch(() => {}),
+          ]);
+        }
+        const out = this._telemetry.queryConsole(tabId, {
+          onlyErrors: Boolean(jsonBody.onlyErrors),
+          pattern: jsonBody.pattern || "",
+          clear: Boolean(jsonBody.clear),
+          limit: jsonBody.limit,
+        });
+        reply(200, { ok: true, tabId, attached, ...out });
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/telemetry/network") {
+        const tabId = await this._resolveTelemetryTabId(jsonBody);
+        const attached = this.attachments.isAttached(tabId);
+        if (jsonBody.enableCapture === true && attached) {
+          await this.requestExtension("cdp.send", {
+            tabId,
+            cdpSessionId: "",
+            method: "Network.enable",
+            params: {},
+          }).catch(() => {});
+        }
+        const out = this._telemetry.queryNetwork(tabId, {
+          urlPattern: jsonBody.urlPattern || "",
+          statusMin: jsonBody.statusMin,
+          failedOnly: Boolean(jsonBody.failedOnly),
+          clear: Boolean(jsonBody.clear),
+          limit: jsonBody.limit,
+        });
+        reply(200, { ok: true, tabId, attached, ...out });
+        return;
+      }
+
       if (req.method === "POST" && parsed.pathname === "/bind") {
         const profileDir = String(jsonBody.profileDir || "").trim();
         const profileName = String(jsonBody.profileName || profileDir).trim();
@@ -2076,6 +2332,7 @@ export class BridgeServer extends EventEmitter {
       }
     }
     this._grants.clear();
+    this._telemetry.clearAll();
     this.emit("closed");
   }
 }

@@ -8,7 +8,10 @@ import { isProtectedTabMode, normalizeSessionMode } from "./session.mjs";
 import {
   CdpSessionPipeline,
   checkCdpMethodPolicy,
+  checkDomainPolicy,
   enrichSessionCdpError,
+  normalizeDomainPolicy,
+  redactUrlSecrets,
 } from "./cdp-policy.mjs";
 import { DownloadStager, resolveProfileDownloadDir } from "./download-stager.mjs";
 
@@ -40,6 +43,11 @@ export class TabAttachmentRegistry {
   clientsForTab(tabId) {
     const rec = this._tabs.get(Number(tabId));
     return rec ? [...rec.clients] : [];
+  }
+
+  isAttached(tabId) {
+    const rec = this._tabs.get(Number(tabId));
+    return Boolean(rec && rec.state === "attached");
   }
 
   async acquire(tabId, client, { session = "", waitForCommit = false } = {}) {
@@ -188,6 +196,9 @@ export class BridgeSingleTabProxy {
       tabGroup = true,
       downloadPath = "",
       allowBrowserStateMutation = false,
+      followPopups = false,
+      domainPolicy = null,
+      ephemeral = false,
     } = {}
   ) {
     this.server = server;
@@ -203,6 +214,9 @@ export class BridgeSingleTabProxy {
     this.color = color;
     this.tabGroup = tabGroup;
     this.allowBrowserStateMutation = Boolean(allowBrowserStateMutation);
+    this.followPopups = Boolean(followPopups);
+    this.domainPolicy = normalizeDomainPolicy(domainPolicy);
+    this.ephemeral = Boolean(ephemeral);
     this.closedByExtension = false;
 
     const seedTabs =
@@ -222,6 +236,8 @@ export class BridgeSingleTabProxy {
     this.childSessionToTab = new Map();
     this._attachingTabs = new Map();
     this._activeDialogs = new Map(); // tabId -> { type, message, url, openedAt }
+    this._tabCurrentUrl = new Map(); // tabId -> latest top-level URL
+    this._tabDomainBlocked = new Map(); // tabId -> { url, reason, matchedRule }
     this._pipeline = new CdpSessionPipeline();
     this._downloads = new DownloadStager({
       getDownloadDir: () => resolveProfileDownloadDir(this.server.userDataDir, this.server.binding?.profileDir),
@@ -268,8 +284,70 @@ export class BridgeSingleTabProxy {
     if (typeof meta.background === "boolean") {
       this.background = meta.background;
     }
+    if (typeof meta.followPopups === "boolean") {
+      this.followPopups = meta.followPopups;
+    }
     const ext = parseOptionalFiniteNumber(meta.userExtendedUntil);
     if (ext !== null) this.userExtendedUntil = ext;
+  }
+
+  _makeDomainBlockedError(message) {
+    const err = new Error(message);
+    err.cdpError = { code: -32601, message };
+    return err;
+  }
+
+  _updateTabUrlState(tabId, url) {
+    const id = Number(tabId);
+    if (!Number.isFinite(id) || !url) return;
+    const nextUrl = String(url);
+    const safeUrl = redactUrlSecrets(nextUrl);
+    this._tabCurrentUrl.set(id, safeUrl);
+    const verdict = checkDomainPolicy(nextUrl, this.domainPolicy);
+    if (!verdict.allowed) {
+      this._tabDomainBlocked.set(id, {
+        url: safeUrl,
+        reason: verdict.reason || `domain blocked: ${safeUrl}`,
+        matchedRule: verdict.matchedRule ?? null,
+      });
+    } else {
+      this._tabDomainBlocked.delete(id);
+    }
+  }
+
+  _assertCommandAllowedOnTab(tabId, method, params) {
+    const blocked = this._tabDomainBlocked.get(Number(tabId));
+    if (method === "Page.navigate") {
+      const targetUrl = String(params?.url ?? "").trim();
+      if (blocked) {
+        // On a blocked tab, only permit navigating away to an explicit http(s) or about:blank URL;
+        // refuse javascript: / fragment / non-navigating URLs that would execute in the blocked origin.
+        const isSafeEscapeScheme =
+          /^https?:\/\//i.test(targetUrl) ||
+          targetUrl.toLowerCase() === "about:blank" ||
+          targetUrl.toLowerCase().startsWith("about:blank#");
+        if (!isSafeEscapeScheme) {
+          throw this._makeDomainBlockedError(
+            `Navigation blocked by pw-chrome domain policy: tab ${tabId} is on blocked domain (${blocked.reason})`
+          );
+        }
+      }
+      const verdict = checkDomainPolicy(targetUrl, this.domainPolicy);
+      if (!verdict.allowed) {
+        throw this._makeDomainBlockedError(
+          `Navigation blocked by pw-chrome domain policy: ${verdict.reason}`
+        );
+      }
+      return;
+    }
+    if (method === "Target.detachFromTarget" || method === "Target.closeTarget") {
+      return;
+    }
+    if (blocked) {
+      throw this._makeDomainBlockedError(
+        `CDP method ${method} blocked by pw-chrome domain policy: tab ${tabId} is on blocked domain (${blocked.reason})`
+      );
+    }
   }
 
   _send(obj) {
@@ -293,6 +371,8 @@ export class BridgeSingleTabProxy {
   _forgetTab(tabId) {
     const id = Number(tabId);
     this._activeDialogs.delete(id);
+    this._tabCurrentUrl.delete(id);
+    this._tabDomainBlocked.delete(id);
     const root = this.tabToRootSession.get(id);
     const virtualSet = this.tabVirtualSessions.get(id);
     const virtualIds = virtualSet ? [...virtualSet] : root ? [root.sessionId] : [];
@@ -344,6 +424,13 @@ export class BridgeSingleTabProxy {
 
     const activeVirtualIds = this.tabVirtualSessions.get(tabId);
     const fanoutIds = activeVirtualIds && activeVirtualIds.size > 0 ? [...activeVirtualIds] : [root.sessionId];
+
+    // Track top-level tab URL updates for runtime domain-policy enforcement after redirects.
+    if (!cdpSessionId && method === "Page.frameNavigated" && !params?.frame?.parentId && params?.frame?.url) {
+      this._updateTabUrlState(tabId, params.frame.url);
+    } else if (!cdpSessionId && method === "Page.navigatedWithinDocument" && params?.url) {
+      this._updateTabUrlState(tabId, params.url);
+    }
 
     // Track active non-beforeunload JS dialogs per tab for actionable CDP error enrichment.
     if (method === "Page.javascriptDialogOpening") {
@@ -415,9 +502,11 @@ export class BridgeSingleTabProxy {
     }
   }
 
-  async handleSessionChildTabCreated(tabId) {
+  async handleSessionTabCreated(tabId, { isPopup = false } = {}) {
     const id = Number(tabId);
-    if (this.disposed || isProtectedTabMode(this.mode)) return;
+    if (this.disposed) return;
+    if (isProtectedTabMode(this.mode) && !this.followPopups) return;
+    void isPopup;
     if (!Number.isFinite(id) || this.allowedTabIds.has(id) || this.tabToRootSession.has(id)) return;
     this.allowedTabIds.add(id);
     if (!this.autoAttached) return;
@@ -437,6 +526,10 @@ export class BridgeSingleTabProxy {
         return;
       }
     }
+  }
+
+  async handleSessionChildTabCreated(tabId, opts = {}) {
+    return this.handleSessionTabCreated(tabId, opts);
   }
 
   async _attachAllowedTab(tabId, { waitForCommit = false } = {}) {
@@ -464,6 +557,7 @@ export class BridgeSingleTabProxy {
       this.virtualSessions.set(sessionId, { tabId: id, isPrimary: true });
       this._registerTabVirtualSession(id, sessionId);
       if (targetInfo.targetId) this.targetIdToTab.set(targetInfo.targetId, id);
+      if (targetInfo.url) this._updateTabUrlState(id, targetInfo.url);
 
       this._send({
         method: "Target.attachedToTarget",
@@ -679,6 +773,12 @@ export class BridgeSingleTabProxy {
         }
         case "Target.createTarget": {
           const requestedUrl = String(params?.url || "about:blank");
+          const navPolicy = checkDomainPolicy(requestedUrl, this.domainPolicy);
+          if (!navPolicy.allowed) {
+            throw this._makeDomainBlockedError(
+              `Navigation blocked by pw-chrome domain policy: ${navPolicy.reason}`
+            );
+          }
           if (!isDebuggableUrl(requestedUrl)) {
             throw new Error(`cannot create restricted browser page: ${requestedUrl}`);
           }
@@ -747,6 +847,7 @@ export class BridgeSingleTabProxy {
             err.cdpError = { code: -32000, message: err.message };
             throw err;
           }
+          this._assertCommandAllowedOnTab(firstTabId, method, params);
           const res = await this.server.requestExtension("cdp.send", {
             tabId: firstTabId,
             cdpSessionId: "",
@@ -779,8 +880,10 @@ export class BridgeSingleTabProxy {
   }
 
   async _forwardSessionCdpCommand(tabId, cdpSessionId, sessionId, method, params, replyOk) {
+    this._assertCommandAllowedOnTab(tabId, method, params);
     await this._pipeline.run(sessionId, method, async () => {
       if (this.disposed) return;
+      this._assertCommandAllowedOnTab(tabId, method, params);
       try {
         const res = await this.server.requestExtension("cdp.send", {
           tabId,
@@ -805,11 +908,15 @@ export class BridgeSingleTabProxy {
     this.targetIdToTab.clear();
     this.childSessionToTab.clear();
     this._activeDialogs.clear();
+    this._tabCurrentUrl.clear();
+    this._tabDomainBlocked.clear();
     this._pipeline.clearAll();
     this._downloads.clear();
 
-    // Only run session-level teardown if this was the last active proxy for this sessionName.
+    // Only run session-level teardown if this was the last active OWNING proxy for this sessionName.
+    // Ephemeral non-owning proxies (e.g. direct-CDP snapshot/text/screenshot/batch) MUST NEVER tear down sessions.
     const isLastProxyForSession =
+      !this.ephemeral &&
       !this.closedByExtension &&
       Boolean(this.sessionName) &&
       this.server.activeProxiesForSession(this.sessionName) === 0;

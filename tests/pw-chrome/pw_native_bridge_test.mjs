@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -12,6 +13,8 @@ const repoRoot = path.resolve(here, "../..");
 const brokerMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/ipc.mjs")).href);
 const browsersMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/browsers.mjs")).href);
 const hostMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/native-host.mjs")).href);
+const cdpToolsMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/cdp-tools.mjs")).href);
+const mcpMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/mcp-server.mjs")).href);
 const extBgMod = await import(pathToFileURL(path.join(repoRoot, "extension/background.js")).href);
 const cwsMod = await import(pathToFileURL(path.join(repoRoot, "scripts/pack-cws.mjs")).href);
 const cliScript = path.join(repoRoot, "skills/pw-chrome/scripts/pw-chrome.mjs");
@@ -382,7 +385,7 @@ await test("extension lives at repo root (not inside skill), has v0.2.0 alarms +
   const manifestPath = path.join(repoRoot, "extension/manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "0.4.0");
+  assert.equal(manifest.version, "0.5.0");
   assert.ok(!manifest.host_permissions, "should not request host_permissions / <all_urls>");
   assert.ok(manifest.permissions.includes("debugger"));
   assert.ok(manifest.permissions.includes("nativeMessaging"));
@@ -1133,7 +1136,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     runtime: {
       id: hostMod.BRIDGE_EXT_ID,
       lastError: null,
-      getManifest: () => ({ version: "0.4.0" }),
+      getManifest: () => ({ version: "0.5.0" }),
       connectNative: () => ({
         postMessage: (m) => hostOutbox.push(m),
         disconnect: () => {},
@@ -1891,7 +1894,7 @@ await test("Virtual sessionId multiplexing routes commands, fans out tab events 
 
   await server.handleExtensionMessage({
     type: "hello",
-    extVersion: "0.4.0",
+    extVersion: "0.5.0",
     instanceId: "vsess-bridge-1",
     binding: { profileDir: "Profile 1", profileName: "Work" },
     paused: false,
@@ -2184,14 +2187,14 @@ await test("Multi-browser channels, Chrome vs Edge Profile 1 isolation, win32 na
   try {
     await chromeSrv.handleExtensionMessage({
       type: "hello",
-      extVersion: "0.4.0",
+      extVersion: "0.5.0",
       instanceId: "iso-chrome-1",
       binding: { profileDir: "Profile 1", profileName: "Work" },
       paused: false,
     });
     await edgeSrv.handleExtensionMessage({
       type: "hello",
-      extVersion: "0.4.0",
+      extVersion: "0.5.0",
       instanceId: "iso-edge-1",
       binding: { profileDir: "Profile 1", profileName: "Work" },
       paused: false,
@@ -2304,6 +2307,640 @@ await test("pack-cws.mjs recursively validates extension/lib/*.js, rejects non-8
       assert.ok(zipBuf.includes(Buffer.from(entry, "utf8")), `CWS zip must contain ${entry}`);
     }
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// 9. Phase 3 Domain Policy, Target Guards, Secret Redaction, TelemetryBuffer, HTTP 403/409, WS Redirect Lockout & /telemetry/*
+await test("Phase 3 domain policy, expected-target guards, secret redaction, TelemetryBuffer, HTTP 403/409, WS redirect lockout, and /telemetry/* work", async () => {
+  // 1. checkDomainPolicy unit checks (empty, about:blank, deny > allow, wildcards, blob unwrap, trailing dot, secret redaction)
+  assert.equal(hostMod.checkDomainPolicy("https://anything.test/", {}).allowed, true);
+  assert.equal(hostMod.checkDomainPolicy("about:blank", { allowedDomains: ["good.test"] }).allowed, true);
+  assert.equal(hostMod.checkDomainPolicy("about:blank", { deniedDomains: ["about:blank"] }).allowed, false);
+
+  const pol = { allowedDomains: ["*.bank.com", "good.test"], deniedDomains: ["admin.bank.com"] };
+  assert.equal(hostMod.checkDomainPolicy("https://bank.com/", pol).allowed, true);
+  assert.equal(hostMod.checkDomainPolicy("https://sub.bank.com./path", pol).allowed, true);
+  assert.equal(hostMod.checkDomainPolicy("https://notbank.com/", pol).allowed, false);
+  assert.equal(hostMod.checkDomainPolicy("https://admin.bank.com/pay", pol).allowed, false, "deniedDomains must override allowedDomains");
+  assert.equal(hostMod.checkDomainPolicy("blob:https://admin.bank.com/uuid-1", pol).allowed, false, "blob: URLs must unwrap inner origin");
+  assert.equal(hostMod.checkDomainPolicy("wss://good.test/ws", pol).allowed, true);
+
+  // Secret tokens in blocked URLs must NEVER leak unredacted in reason!
+  const secretBlock = hostMod.checkDomainPolicy(
+    "https://user:superpass@admin.bank.com/cb?access_token=TOK_SECRET_999&safe=1#id_token=JWT_888",
+    pol
+  );
+  assert.equal(secretBlock.allowed, false);
+  assert.doesNotMatch(secretBlock.reason, /superpass|TOK_SECRET_999|JWT_888/, "checkDomainPolicy reason must redact URL secrets");
+
+  // 2. checkExpectedTarget unit checks + secret redaction
+  assert.equal(hostMod.checkExpectedTarget("https://APP.Example.Test/a/b", { expectOrigin: "https://app.example.test" }).ok, true);
+  assert.equal(hostMod.checkExpectedTarget("https://app.example.test/v1/items/42", { expectUrl: "https://app.example.test/v1/*" }).ok, true);
+  const tgtMismatch = hostMod.checkExpectedTarget(
+    "https://evil.test/cb?access_token=LEAK_ME_123#refresh_token=REF_456",
+    { expectOrigin: "https://app.example.test" }
+  );
+  assert.equal(tgtMismatch.ok, false);
+  assert.doesNotMatch(tgtMismatch.reason, /LEAK_ME_123|REF_456/, "checkExpectedTarget reason must redact URL secrets");
+  assert.doesNotMatch(String(tgtMismatch.actualUrl || ""), /LEAK_ME_123|REF_456/, "checkExpectedTarget actualUrl must redact URL secrets");
+
+  // 3. redactUrlSecrets & redactHeaders
+  const redUrl = hostMod.redactUrlSecrets("https://alice:pw123@api.test/v1?api_key=K1&token=T2&page=3#access_token=H3&tab=info");
+  assert.doesNotMatch(redUrl, /pw123|K1|T2|H3/);
+  assert.match(redUrl, /page=3/);
+  assert.match(redUrl, /tab=info/);
+  const redHdrs = hostMod.redactHeaders({
+    Authorization: "Bearer secret-jwt",
+    Cookie: "sid=abc",
+    "Set-Cookie": "sid=xyz",
+    "X-API-Key": "key123",
+    "Content-Type": "application/json",
+  });
+  assert.equal(redHdrs.Authorization, "REDACTED");
+  assert.equal(redHdrs.Cookie, "REDACTED");
+  assert.equal(redHdrs["Set-Cookie"], "REDACTED");
+  assert.equal(redHdrs["X-API-Key"], "REDACTED");
+  assert.equal(redHdrs["Content-Type"], "application/json");
+
+  // 4. TelemetryBuffer: recording, redaction, cross-origin auto-clear (ignoring subframes/OOPIFs), regex safety before clear
+  const tb = new hostMod.TelemetryBuffer({ maxEntriesPerTab: 5 });
+  tb.recordCdpEvent(10, "Page.frameNavigated", { frame: { id: "F1", url: "https://origin-a.test/home" } });
+  tb.recordCdpEvent(10, "Runtime.consoleAPICalled", {
+    type: "log",
+    args: [{ value: "hello" }],
+    stackTrace: { callFrames: [{ url: "https://origin-a.test/app.js?token=SECRET_CON", lineNumber: 7 }] },
+  });
+  tb.recordCdpEvent(10, "Runtime.exceptionThrown", {
+    exceptionDetails: { text: "Boom", url: "https://origin-a.test/err.js?api_key=K9", lineNumber: 12 },
+  });
+  tb.recordCdpEvent(10, "Network.requestWillBeSent", {
+    requestId: "r1",
+    type: "XHR",
+    request: {
+      method: "POST",
+      url: "https://origin-a.test/api?access_token=NET_SECRET&ok=1",
+      headers: { Authorization: "Bearer secret", "X-Custom": "keep" },
+    },
+  });
+  tb.recordCdpEvent(10, "Network.responseReceived", {
+    requestId: "r1",
+    response: { status: 500, statusText: "Server Error", mimeType: "application/json", headers: { "Set-Cookie": "s=1" } },
+  });
+  // Subframe & OOPIF navigations to other origins MUST NOT clear top-level buffer!
+  tb.recordCdpEvent(10, "Page.frameNavigated", { frame: { id: "F2", parentId: "F1", url: "https://other.test/iframe" } });
+  tb.recordCdpEvent(10, "Page.frameNavigated", { frame: { id: "F3", url: "https://oopif.test/" } }, { cdpSessionId: "oopif-1" });
+
+  // Invalid regex MUST throw BEFORE clearing!
+  assert.throws(() => tb.queryConsole(10, { pattern: "[unclosed", clear: true }), /invalid pattern regex/i);
+  assert.throws(() => tb.queryNetwork(10, { urlPattern: "[unclosed", clear: true }), /invalid urlPattern regex/i);
+
+  const qCon = tb.queryConsole(10, { onlyErrors: true });
+  assert.equal(qCon.entries.length, 1);
+  assert.equal(qCon.entries[0].text, "Boom");
+  assert.doesNotMatch(qCon.entries[0].url, /K9/);
+
+  const qNet = tb.queryNetwork(10, { statusMin: 500, failedOnly: true });
+  assert.equal(qNet.entries.length, 1);
+  assert.doesNotMatch(qNet.entries[0].url, /NET_SECRET/);
+  assert.match(qNet.entries[0].url, /ok=1/);
+  assert.equal(qNet.entries[0].requestHeaders.Authorization, "REDACTED");
+  assert.equal(qNet.entries[0].requestHeaders["X-Custom"], "keep");
+  assert.equal(qNet.entries[0].responseHeaders["Set-Cookie"], "REDACTED");
+
+  // Cross-origin top-level navigation auto-clears console & network buffers!
+  tb.recordCdpEvent(10, "Page.frameNavigated", { frame: { id: "F1", url: "https://origin-b.test/login" } });
+  assert.equal(tb.queryConsole(10).entries.length, 0, "cross-origin top-level nav must auto-clear console");
+  assert.equal(tb.queryNetwork(10).entries.length, 0, "cross-origin top-level nav must auto-clear network");
+
+  // 5. Live BridgeServer: HTTP 403 DOMAIN_BLOCKED, HTTP 409 TARGET_MISMATCH (incl. create:true pre-check!), WS redirect lockout + recovery, /telemetry/*
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-bridge-p3-policy-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  let harness = null;
+  const server = new hostMod.BridgeServer({
+    sendExtensionMessage: (m) => void harness.handleFromHost(m),
+    stateDir,
+    browser: "chrome",
+    userDataDir,
+  });
+  harness = createFakeExtensionHarness(server, [
+    {
+      tabId: 601,
+      windowId: 1,
+      windowIndex: 0,
+      active: true,
+      title: "Allowed App",
+      url: "https://allowed.test/dashboard?access_token=TOPSECRET1",
+      discarded: false,
+      groupId: null,
+      groupTitle: "",
+      groupColor: "",
+    },
+    {
+      tabId: 602,
+      windowId: 1,
+      windowIndex: 1,
+      active: false,
+      title: "Blocked Bank",
+      url: "https://pay.bank.com/transfer?token=BANKTOK9",
+      discarded: false,
+      groupId: null,
+      groupTitle: "",
+      groupColor: "",
+    },
+  ]);
+
+  await server.handleExtensionMessage({
+    type: "hello",
+    extVersion: "0.5.0",
+    instanceId: "p3-pol-1",
+    binding: { profileDir: "Profile 1", profileName: "Work" },
+    paused: false,
+  });
+
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    const bridge = live[0];
+
+    // POST /new blocked by domainPolicy -> 403
+    await assert.rejects(
+      hostMod.bridgeRpc(bridge, "POST", "/new", {
+        url: "https://pay.bank.com/a",
+        domainPolicy: { deniedDomains: ["*.bank.com"] },
+      }),
+      /denied domain rule/i
+    );
+
+    // POST /proxy-url on existing blocked tab -> 403 (with token redacted)
+    let err403 = null;
+    try {
+      await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+        tab: 602,
+        domainPolicy: { deniedDomains: ["*.bank.com"] },
+      });
+    } catch (e) {
+      err403 = e;
+    }
+    assert.ok(err403, "blocked tab must reject");
+    assert.doesNotMatch(err403.message, /BANKTOK9/);
+
+    // POST /proxy-url target mismatch -> 409 (with token redacted)
+    let err409 = null;
+    try {
+      await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+        tab: 601,
+        expectOrigin: "https://other.test",
+      });
+    } catch (e) {
+      err409 = e;
+    }
+    assert.ok(err409, "origin mismatch must reject");
+    assert.match(err409.message, /mismatch/i);
+    assert.doesNotMatch(err409.message, /TOPSECRET1/);
+
+    // POST /proxy-url with create: true + explicit mismatched url MUST fail BEFORE creating any tab!
+    const tabCountBefore = harness.tabs.size;
+    await assert.rejects(
+      hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+        create: true,
+        url: "https://wrong.test/page",
+        expectOrigin: "https://allowed.test",
+        session: "never-created",
+      }),
+      /mismatch/i
+    );
+    assert.equal(harness.tabs.size, tabCountBefore, "create:true with mismatched expectOrigin must NOT create a tab");
+
+    // WS proxy redirect lockout + javascript: escape refusal + allowed navigation recovery + /telemetry/*
+    const pAllowed = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      tab: 601,
+      session: "pol-sess",
+      domainPolicy: { allowedDomains: ["allowed.test"], deniedDomains: ["*.bank.com"] },
+    });
+    const ws = await brokerMod.wsConnect(pAllowed.wsUrl);
+    await wsRpc(ws, { id: 1, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+
+    // Normal command succeeds on allowed.test
+    const okEval = await wsRpc(ws, { id: 2, sessionId: "pw-tab-601", method: "Runtime.evaluate", params: { expression: "ok" } });
+    assert.equal(okEval.result.value, "tab=601;sid=root;expr=ok");
+
+    // Emit console & network events through BridgeServer -> query /telemetry/*
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 601,
+      cdpSessionId: "",
+      method: "Runtime.consoleAPICalled",
+      params: { type: "error", args: [{ value: "App error" }], stackTrace: { callFrames: [{ url: "https://allowed.test/a.js?token=CONSEC", lineNumber: 4 }] } },
+    });
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 601,
+      cdpSessionId: "",
+      method: "Network.requestWillBeSent",
+      params: { requestId: "req-601", type: "Fetch", request: { method: "GET", url: "https://allowed.test/api?api_key=NETKEY", headers: { Authorization: "Bearer XYZ" } } },
+    });
+    const conRes = await hostMod.bridgeRpc(bridge, "POST", "/telemetry/console", { session: "pol-sess", onlyErrors: true });
+    assert.equal(conRes.entries.length, 1);
+    assert.doesNotMatch(conRes.entries[0].url, /CONSEC/);
+    const netRes = await hostMod.bridgeRpc(bridge, "POST", "/telemetry/network", { tabId: 601 });
+    assert.equal(netRes.entries.length, 1);
+    assert.doesNotMatch(netRes.entries[0].url, /NETKEY/);
+    assert.equal(netRes.entries[0].requestHeaders.Authorization, "REDACTED");
+
+    // Simulate runtime top-level redirect to denied bank domain with secret query -> locks down CDP & refuses javascript: escape!
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 601,
+      cdpSessionId: "",
+      method: "Page.frameNavigated",
+      params: { frame: { id: "F1", url: "https://pay.bank.com/auth?access_token=REDIR_SECRET_777" } },
+    });
+    let lockedErr = null;
+    try {
+      await wsRpc(ws, { id: 3, sessionId: "pw-tab-601", method: "Runtime.evaluate", params: { expression: "document.cookie" } });
+    } catch (e) {
+      lockedErr = e;
+    }
+    assert.ok(lockedErr, "commands on redirected blocked tab must fail");
+    assert.match(lockedErr.message, /domain policy/i);
+    assert.doesNotMatch(lockedErr.message, /REDIR_SECRET_777/, "redirect lockout error must redact URL secrets");
+
+    await assert.rejects(
+      wsRpc(ws, { id: 4, sessionId: "pw-tab-601", method: "Page.navigate", params: { url: "javascript:alert(1)" } }),
+      /domain policy/i
+    );
+
+    // Navigating away to an allowed https URL succeeds and recovers!
+    await wsRpc(ws, { id: 5, sessionId: "pw-tab-601", method: "Page.navigate", params: { url: "https://allowed.test/back" } });
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 601,
+      cdpSessionId: "",
+      method: "Page.frameNavigated",
+      params: { frame: { id: "F1", url: "https://allowed.test/back" } },
+    });
+    const recEval = await wsRpc(ws, { id: 6, sessionId: "pw-tab-601", method: "Runtime.evaluate", params: { expression: "recovered" } });
+    assert.equal(recEval.result.value, "tab=601;sid=root;expr=recovered");
+
+    ws.close(1000, "done");
+    await new Promise((r) => setTimeout(r, 60));
+  } finally {
+    await server.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// 10. Phase 3 cdp-tools.mjs (ARIA snapshot/diff, text, screenshot, batch) & mcp-server.mjs (10-tool JSON-RPC 2.0 stdio)
+await test("Phase 3 cdp-tools.mjs (ARIA tree/diff >2000-line fallback, snapshot cache 0o600, text, screenshot, batch) and mcp-server.mjs work cleanly", async () => {
+  // 1. formatAriaTree (full vs interactive, ignored/generic promotion, depth, line-boundary truncation)
+  const sampleAx = [
+    { nodeId: "1", role: { value: "RootWebArea" }, name: { value: "App" }, childIds: ["2", "3"] },
+    { nodeId: "2", ignored: true, role: { value: "generic" }, childIds: ["4", "5"] },
+    { nodeId: "4", role: { value: "heading" }, name: { value: "Dashboard" }, properties: [{ name: "level", value: { value: 1 } }], childIds: ["4t"] },
+    { nodeId: "4t", role: { value: "StaticText" }, name: { value: "Dashboard" }, childIds: [] },
+    { nodeId: "5", role: { value: "textbox" }, name: { value: "Email" }, value: { value: "a@b.com" }, properties: [{ name: "focused", value: { value: true } }], childIds: [] },
+    { nodeId: "3", role: { value: "navigation" }, name: { value: "Nav" }, childIds: ["6", "7"] },
+    { nodeId: "6", role: { value: "StaticText" }, name: { value: "Non-interactive info" }, childIds: [] },
+    { nodeId: "7", role: { value: "button" }, name: { value: "Submit" }, childIds: [] },
+  ];
+  const fullTree = cdpToolsMod.formatAriaTree(sampleAx, { interactive: false, depth: 15 });
+  assert.match(fullTree, /- heading "Dashboard" \[level=1\]/);
+  assert.match(fullTree, /- textbox "Email" value="a@b\.com" \[focused\]/);
+  assert.match(fullTree, /- text "Non-interactive info"/);
+  assert.equal(fullTree.split("Dashboard").length - 1, 1, "redundant StaticText matching parent heading name must be deduplicated");
+
+  const interTree = cdpToolsMod.formatAriaTree(sampleAx, { interactive: true, depth: 15 });
+  assert.match(interTree, /- textbox "Email"/);
+  assert.match(interTree, /- button "Submit"/);
+  assert.doesNotMatch(interTree, /Non-interactive info/, "interactive mode must omit non-interactive static text");
+
+  const truncTree = cdpToolsMod.formatAriaTree(sampleAx, { maxChars: 45 });
+  assert.match(truncTree, /\.\.\. \[truncated: showing \d+\/\d+ chars\]$/);
+
+  // 2. diffAriaSnapshots: identical, small diff, and >2000-line O(N) fallback
+  const dSame = cdpToolsMod.diffAriaSnapshots("a\nb\nc", "a\nb\nc");
+  assert.equal(dSame.changedLines, 0);
+  const dSmall = cdpToolsMod.diffAriaSnapshots("line1\nline2\nline3\nline4", "line1\nline2-edit\nline3\nline4");
+  assert.equal(dSmall.addedLines, 1);
+  assert.equal(dSmall.removedLines, 1);
+  assert.match(dSmall.diffText, /- line2/);
+  assert.match(dSmall.diffText, /\+ line2-edit/);
+
+  const bigPrev = Array.from({ length: 2400 }, (_, i) => `- item "Row ${i}"`).join("\n");
+  const bigNext = bigPrev.replace('Row 1200', 'Row 1200 Updated');
+  const tBig0 = Date.now();
+  const dBig = cdpToolsMod.diffAriaSnapshots(bigPrev, bigNext);
+  assert.ok(Date.now() - tBig0 < 1000, ">2000-line fallback diff must complete quickly");
+  assert.equal(dBig.changedLines, 2);
+  assert.match(dBig.diffText, /\+ - item "Row 1200 Updated"/);
+
+  // 3. BridgeServer integration for captureAriaSnapshot, extractPageText, captureSmartScreenshot, runCdpBatch
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-bridge-cdptools-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+
+  let pageUrl = "https://app.example.test/home";
+  let pageTitle = "Home Page";
+  let axNodes = sampleAx;
+  const capturedShotParams = [];
+  const cdpMethodsSeen = [];
+
+  const server = new hostMod.BridgeServer({
+    sendExtensionMessage: (msg) => {
+      if (msg.type !== "req") return;
+      const { id, method, params = {} } = msg;
+      const ok = (result) => void server.handleExtensionMessage({ type: "res", id, ok: true, result });
+      const err = (message) => void server.handleExtensionMessage({ type: "res", id, ok: false, error: { message } });
+      try {
+        if (method === "tabs.list") {
+          ok({ tabs: [{ tabId: 701, windowId: 1, index: 0, active: true, title: pageTitle, url: pageUrl, discarded: false, groupId: null, groupTitle: "", groupColor: "", attached: false, ownedBySession: "" }] });
+          return;
+        }
+        if (method === "cdp.attach") {
+          ok({ targetInfo: { targetId: "TGT_701", type: "page", title: pageTitle, url: pageUrl, attached: true, browserContextId: "default" } });
+          return;
+        }
+        if (method === "cdp.detach") {
+          ok({ ok: true });
+          return;
+        }
+        if (method === "cdp.send") {
+          const m = params.method;
+          cdpMethodsSeen.push(m);
+          if (m === "Accessibility.getFullAXTree") {
+            ok({ nodes: axNodes });
+            return;
+          }
+          if (m === "Page.getLayoutMetrics") {
+            ok({ cssVisualViewport: { clientWidth: 1440, clientHeight: 900, pageX: 0, pageY: 50 } });
+            return;
+          }
+          if (m === "Page.captureScreenshot") {
+            capturedShotParams.push(params.params);
+            ok({ data: Buffer.from("FAKE_IMAGE_BYTES").toString("base64") });
+            return;
+          }
+          if (m === "Page.navigate") {
+            const next = String(params.params?.url || "");
+            if (next.includes("redirect-to-bank")) {
+              pageUrl = "https://pay.bank.com/cb?access_token=BATCH_SEC_99";
+            } else {
+              pageUrl = next;
+            }
+            ok({ frameId: "F1", loaderId: "" });
+            return;
+          }
+          if (m === "Runtime.evaluate") {
+            const expr = String(params.params?.expression || "");
+            if (expr.includes("location.href")) {
+              ok({ result: { type: "object", value: { url: pageUrl, title: pageTitle, origin: new URL(pageUrl).origin } } });
+              return;
+            }
+            if (expr.includes("querySelectorAll('article, main")) {
+              ok({ result: { type: "string", value: "Primary Article Headline\n\n\n\nBody paragraph with clean text.   " } });
+              return;
+            }
+            if (expr.includes("getBoundingClientRect")) {
+              if (expr.includes("#missing")) {
+                ok({ result: { type: "object", value: { found: false } } });
+              } else {
+                ok({ result: { type: "object", value: { found: true, width: 80, height: 30, x: 100, y: 200 } } });
+              }
+              return;
+            }
+            if (expr.includes("document.querySelector") && expr.includes("focus")) {
+              ok({ result: { type: "object", value: { found: true, isInput: true, value: "" } } });
+              return;
+            }
+            if (expr.includes("scrollBy")) {
+              ok({ result: { type: "object", value: { found: true, scrollX: 0, scrollY: 300 } } });
+              return;
+            }
+            if (expr.includes("document.readyState")) {
+              ok({ result: { type: "string", value: "complete" } });
+              return;
+            }
+            ok({ result: { type: "string", value: `eval-ok:${expr}` } });
+            return;
+          }
+          ok({});
+          return;
+        }
+        ok({});
+      } catch (e) {
+        err(e.message);
+      }
+    },
+    stateDir,
+    browser: "chrome",
+    userDataDir,
+  });
+
+  await server.handleExtensionMessage({
+    type: "hello",
+    extVersion: "0.5.0",
+    instanceId: "cdptools-1",
+    binding: { profileDir: "Profile 1", profileName: "Work" },
+    paused: false,
+  });
+
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    const mint = () =>
+      hostMod.bridgeRpc(live[0], "POST", "/proxy-url", { tab: 701, ephemeral: true });
+
+    // captureAriaSnapshot: full -> unchanged diff -> small diff -> origin reset -> 0o600 cache -> TARGET_MISMATCH redaction
+    const s1 = await cdpToolsMod.captureAriaSnapshot((await mint()).wsUrl, {
+      diff: true,
+      cacheKey: "snap-k1",
+      stateDir,
+    });
+    assert.equal(s1.mode, "full");
+    const snapDir = path.join(stateDir, "snapshots");
+    const snapFiles = fs.readdirSync(snapDir);
+    assert.equal(snapFiles.length, 1);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(path.join(snapDir, snapFiles[0])).mode & 0o777, 0o600, "snapshot cache must be 0o600");
+    }
+
+    const s2 = await cdpToolsMod.captureAriaSnapshot((await mint()).wsUrl, {
+      diff: true,
+      cacheKey: "snap-k1",
+      stateDir,
+    });
+    assert.equal(s2.mode, "diff");
+    assert.equal(s2.changedLines, 0);
+    assert.match(s2.text, /\(no accessibility tree changes\)/);
+
+    axNodes = sampleAx.map((n) => (n.nodeId === "7" ? { ...n, name: { value: "Save Now" } } : n));
+    const s3 = await cdpToolsMod.captureAriaSnapshot((await mint()).wsUrl, {
+      diff: true,
+      cacheKey: "snap-k1",
+      stateDir,
+    });
+    assert.equal(s3.mode, "diff");
+    assert.ok(s3.changedLines > 0);
+    assert.match(s3.text, /\+   - button "Save Now"/);
+
+    // Origin change forces full reset + TARGET_MISMATCH redacts secret tokens!
+    pageUrl = "https://other.example.test/cb?access_token=SNAP_TOK_888";
+    let snapMismatchErr = null;
+    try {
+      await cdpToolsMod.captureAriaSnapshot((await mint()).wsUrl, {
+        expectOrigin: "https://app.example.test",
+      });
+    } catch (e) {
+      snapMismatchErr = e;
+    }
+    assert.equal(snapMismatchErr?.code, "TARGET_MISMATCH");
+    assert.doesNotMatch(snapMismatchErr.message, /SNAP_TOK_888/);
+    assert.doesNotMatch(String(snapMismatchErr.actualUrl || ""), /SNAP_TOK_888/);
+
+    const sOriginReset = await cdpToolsMod.captureAriaSnapshot((await mint()).wsUrl, {
+      diff: true,
+      cacheKey: "snap-k1",
+      stateDir,
+    });
+    assert.equal(sOriginReset.mode, "full", "origin change must reset diff cache to full");
+    pageUrl = "https://app.example.test/home";
+
+    // extractPageText
+    const txt = await cdpToolsMod.extractPageText((await mint()).wsUrl, { maxChars: 500 });
+    assert.equal(txt.ok, true);
+    assert.equal(txt.text, "Primary Article Headline\n\nBody paragraph with clean text.");
+
+    // captureSmartScreenshot: JPEG (quality + maxWidth + region) vs PNG (no quality!) vs outputPath
+    capturedShotParams.length = 0;
+    const shotJpeg = await cdpToolsMod.captureSmartScreenshot((await mint()).wsUrl, {
+      format: "jpeg",
+      quality: 72,
+      maxWidth: 400,
+      region: "10,20,800,400",
+    });
+    assert.equal(shotJpeg.format, "jpeg");
+    assert.equal(shotJpeg.scale, 0.5);
+    assert.equal(shotJpeg.coordinate_space, "css_viewport");
+    assert.ok(typeof shotJpeg.base64 === "string" && shotJpeg.base64.length > 0);
+    assert.equal(capturedShotParams[0].quality, 72);
+    assert.deepEqual(capturedShotParams[0].clip, { x: 10, y: 70, width: 800, height: 400, scale: 0.5 });
+
+    const outPng = path.join(tmpRoot, "shot.png");
+    const shotPng = await cdpToolsMod.captureSmartScreenshot((await mint()).wsUrl, {
+      format: "png",
+      outputPath: outPng,
+    });
+    assert.equal(shotPng.path, outPng);
+    assert.equal("base64" in shotPng, false);
+    assert.equal("quality" in capturedShotParams[1], false, "PNG captureScreenshot must omit quality");
+    assert.equal(fs.readFileSync(outPng, "utf8"), "FAKE_IMAGE_BYTES");
+
+    // runCdpBatch: sequential steps on single WS, stop-on-first-error, >50 step cap, post-redirect DOMAIN_BLOCKED
+    const telemetryCalls = [];
+    const batchOk = await cdpToolsMod.runCdpBatch((await mint()).wsUrl, {
+      steps: [
+        { op: "click", selector: "#btn" },
+        { op: "fill", selector: "#email", text: "hi@test" },
+        { op: "key", key: "Enter" },
+        { op: "scroll", dy: 300 },
+        { op: "wait", ms: 5 },
+        { op: "eval", expression: "2+2" },
+        { op: "snapshot", interactive: true },
+        { op: "text" },
+        { op: "screenshot", format: "jpeg", maxWidth: 720 },
+        { op: "console", onlyErrors: true },
+        { op: "network", failedOnly: true },
+      ],
+      telemetryFetcher: async (kind, p) => {
+        telemetryCalls.push({ kind, p });
+        return { entries: [], total: 0 };
+      },
+    });
+    assert.equal(batchOk.ok, true);
+    assert.equal(batchOk.completed, 11);
+    assert.deepEqual(telemetryCalls.map((c) => c.kind), ["console", "network"]);
+    assert.equal("op" in telemetryCalls[0].p, false, "batch must strip op before calling telemetryFetcher");
+
+    const batchStop = await cdpToolsMod.runCdpBatch((await mint()).wsUrl, {
+      steps: [
+        { op: "eval", expression: "step0" },
+        { op: "click", selector: "#missing" },
+        { op: "eval", expression: "step2-never-runs" },
+      ],
+    });
+    assert.equal(batchStop.ok, false);
+    assert.equal(batchStop.completed, 1);
+    assert.equal(batchStop.steps.length, 2);
+
+    const batchRedirBlocked = await cdpToolsMod.runCdpBatch((await mint()).wsUrl, {
+      domainPolicy: { deniedDomains: ["*.bank.com"] },
+      steps: [{ op: "navigate", url: "https://app.example.test/redirect-to-bank" }],
+    });
+    assert.equal(batchRedirBlocked.ok, false);
+    assert.equal(batchRedirBlocked.code, "DOMAIN_BLOCKED");
+    assert.doesNotMatch(batchRedirBlocked.error, /BATCH_SEC_99/, "batch DOMAIN_BLOCKED error must redact URL secrets");
+
+    await assert.rejects(
+      cdpToolsMod.runCdpBatch((await mint()).wsUrl, {
+        steps: Array.from({ length: 51 }, () => ({ op: "wait", ms: 1 })),
+      }),
+      /maximum of 50 steps/i
+    );
+
+    // 4. mcp-server.mjs: initialize, tools/list (10 tools, msedge desc), tools/call (text + image + isError), PassThrough stdio + EPIPE
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const outChunks = [];
+    output.setEncoding("utf8");
+    output.on("data", (d) => outChunks.push(d));
+
+    const runPromise = mcpMod.runStdioMcpServer({
+      version: "0.5.0",
+      input,
+      output,
+      toolsImpl: {
+        profiles: async () => ({ ok: true, profiles: [] }),
+        screenshot: async (a) =>
+          a.outputPath
+            ? { ok: true, format: "png", path: a.outputPath, bytes: 10 }
+            : { ok: true, format: "jpeg", base64: "QUJD", bytes: 3, viewport: { width: 800, height: 600 }, scale: 1, coordinate_space: "css_viewport" },
+        tabs: async () => {
+          throw new Error("protected profile denied");
+        },
+      },
+    });
+
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }) + "\n");
+    input.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pw_chrome_screenshot", arguments: {} } }) + "\n");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "pw_chrome_screenshot", arguments: { outputPath: "/tmp/a.png" } } }) + "\n");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pw_chrome_tabs", arguments: {} } }) + "\n");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 6, method: "unknown/method" }) + "\n");
+    input.write("{not-valid-json\n");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" }) + "\n");
+    input.end();
+    await runPromise;
+
+    const frames = outChunks.join("").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(frames.length, 8, "notification must emit zero reply (8 replies for 9 lines)");
+    assert.equal(frames[0].result.protocolVersion, "2025-03-26");
+    assert.equal(frames[1].result.tools.length, 10);
+    const profTool = frames[1].result.tools.find((t) => t.name === "pw_chrome_profiles");
+    assert.match(profTool.inputSchema.properties.browser.description, /msedge/);
+    assert.equal(frames[2].result.content[0].type, "image");
+    assert.equal(frames[2].result.content[0].mimeType, "image/jpeg");
+    assert.equal(frames[2].result.content[0].data, "QUJD");
+    assert.equal(frames[2].result.content[1].type, "text");
+    assert.equal(frames[3].result.content.length, 1);
+    assert.equal(frames[3].result.content[0].type, "text");
+    assert.equal(frames[4].result.isError, true);
+    assert.match(frames[4].result.content[0].text, /protected profile denied/);
+    assert.equal(frames[5].error.code, -32601);
+    assert.equal(frames[6].error.code, -32700);
+    assert.deepEqual(frames[7].result, {});
+  } finally {
+    await server.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
