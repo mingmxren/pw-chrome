@@ -89,6 +89,29 @@ export class SessionStore {
     s.expiresAt = s.userExtendedUntil > base ? s.userExtendedUntil : base;
   }
 
+  isProtectedTab(tabId) {
+    const id = Number(tabId);
+    if (!Number.isFinite(id)) return false;
+    for (const s of this.sessions.values()) {
+      if (s.protectedTabIds?.has(id)) return true;
+    }
+    return false;
+  }
+
+  addSpawnedPopupTab(session, tabId) {
+    const id = Number(tabId);
+    if (!Number.isFinite(id) || !session) return false;
+    const s = this.sessions.get(session);
+    if (!s) return false;
+    s.tabIds.add(id);
+    if (!s.protectedTabIds.has(id)) {
+      s.spawnedPopupTabIds.add(id);
+    }
+    s.lastActivityAt = this._now();
+    this._onMutated();
+    return true;
+  }
+
   upsert(params = {}) {
     const session = String(params.session || "").trim();
     if (!session) return null;
@@ -125,14 +148,54 @@ export class SessionStore {
           : defaultTtlForMode(mode);
 
     const tabIds = new Set(prev ? prev.tabIds : []);
+    const protectedTabIds = new Set(prev?.protectedTabIds || []);
+    const spawnedPopupTabIds = new Set(prev?.spawnedPopupTabIds || []);
+
+    if (Array.isArray(params.spawnedPopupTabIds)) {
+      for (const raw of params.spawnedPopupTabIds) {
+        const tid = parseOptionalFiniteNumber(raw);
+        if (tid !== null && !protectedTabIds.has(tid)) {
+          spawnedPopupTabIds.add(tid);
+          tabIds.add(tid);
+        }
+      }
+    }
+    if (Array.isArray(params.protectedTabIds)) {
+      for (const raw of params.protectedTabIds) {
+        const tid = parseOptionalFiniteNumber(raw);
+        if (tid !== null) {
+          protectedTabIds.add(tid);
+          spawnedPopupTabIds.delete(tid);
+          tabIds.add(tid);
+        }
+      }
+    }
+
     const oneTab = parseOptionalFiniteNumber(params.tabId);
-    if (oneTab !== null) tabIds.add(oneTab);
+    if (oneTab !== null) {
+      tabIds.add(oneTab);
+      if (isExisting && !params.isPopup && !spawnedPopupTabIds.has(oneTab)) {
+        protectedTabIds.add(oneTab);
+      }
+    }
     if (Array.isArray(params.tabIds)) {
       for (const raw of params.tabIds) {
         const tid = parseOptionalFiniteNumber(raw);
-        if (tid !== null) tabIds.add(tid);
+        if (tid !== null) {
+          tabIds.add(tid);
+          if (isExisting && !params.isPopup && !spawnedPopupTabIds.has(tid)) {
+            protectedTabIds.add(tid);
+          }
+        }
       }
     }
+
+    const followPopups =
+      typeof params.followPopups === "boolean"
+        ? params.followPopups
+        : prev && typeof prev.followPopups === "boolean"
+          ? prev.followPopups
+          : !isExisting;
 
     const colorRaw = String(params.color || prev?.color || (isExisting ? "" : "blue")).toLowerCase();
     const color = isExisting ? "" : GROUP_COLORS.has(colorRaw) ? colorRaw : "blue";
@@ -154,6 +217,7 @@ export class SessionStore {
       color,
       tabGroup: isExisting ? false : params.tabGroup !== undefined ? Boolean(params.tabGroup) : prev ? prev.tabGroup : true,
       background: params.background !== undefined ? Boolean(params.background) : prev ? prev.background : true,
+      followPopups,
       userKept: prev ? prev.userKept : false,
       agent,
       subagent: params.subagent !== undefined ? Boolean(params.subagent) : Boolean(prev?.subagent),
@@ -170,6 +234,8 @@ export class SessionStore {
       deferredClose: params.deferredClose !== undefined ? Boolean(params.deferredClose) : false,
       userExtendedUntil,
       tabIds,
+      protectedTabIds,
+      spawnedPopupTabIds,
       groupIdsByWindow: prev ? prev.groupIdsByWindow : new Map(),
     };
     this.recomputeExpiry(record, nowTs, { resetFromNow: incomingTtl !== null || !prev });
@@ -179,7 +245,7 @@ export class SessionStore {
     return this.toWireRecord(record);
   }
 
-  setPolicy(session, { closeOnDisconnect, ttlMs, forceClose = false, label, background } = {}) {
+  setPolicy(session, { closeOnDisconnect, ttlMs, forceClose = false, label, background, followPopups } = {}) {
     const s = this.sessions.get(session);
     if (!s) return null;
     const nowTs = this._now();
@@ -202,6 +268,9 @@ export class SessionStore {
     }
     if (typeof background === "boolean") {
       s.background = background;
+    }
+    if (typeof followPopups === "boolean") {
+      s.followPopups = followPopups;
     }
     this._onScheduleSync();
     this._onMutated();
@@ -345,7 +414,10 @@ export class SessionStore {
     const emptiedSessions = [];
 
     for (const [sname, s] of [...this.sessions.entries()]) {
-      const removedHere = s.tabIds.delete(id);
+      const removedTab = s.tabIds.delete(id);
+      const removedProtected = s.protectedTabIds ? s.protectedTabIds.delete(id) : false;
+      const removedPopup = s.spawnedPopupTabIds ? s.spawnedPopupTabIds.delete(id) : false;
+      const removedHere = removedTab || removedProtected || removedPopup;
       if (removedHere) {
         dirty = true;
       }
@@ -373,6 +445,7 @@ export class SessionStore {
       color: s.color,
       tabGroup: s.tabGroup,
       background: s.background,
+      followPopups: Boolean(s.followPopups),
       closeOnExpire: isTemp,
       closeOnDisconnect: isTemp,
       agent: s.agent,
@@ -390,6 +463,8 @@ export class SessionStore {
       deferredClose: s.deferredClose,
       userExtendedUntil: s.userExtendedUntil,
       tabIds: [...s.tabIds],
+      protectedTabIds: [...(s.protectedTabIds || [])],
+      spawnedPopupTabIds: [...(s.spawnedPopupTabIds || [])],
     };
   }
 
@@ -458,6 +533,34 @@ export class SessionStore {
       }
     }
 
+    const protectedTabIds = new Set();
+    if (Array.isArray(raw.protectedTabIds)) {
+      for (const item of raw.protectedTabIds) {
+        const tid = parseOptionalFiniteNumber(item);
+        if (tid !== null) {
+          protectedTabIds.add(tid);
+          tabIds.add(tid);
+        }
+      }
+    }
+
+    const spawnedPopupTabIds = new Set();
+    if (Array.isArray(raw.spawnedPopupTabIds)) {
+      for (const item of raw.spawnedPopupTabIds) {
+        const tid = parseOptionalFiniteNumber(item);
+        if (tid !== null && !protectedTabIds.has(tid)) {
+          spawnedPopupTabIds.add(tid);
+          tabIds.add(tid);
+        }
+      }
+    }
+
+    if (isExisting && protectedTabIds.size === 0) {
+      for (const tid of tabIds) {
+        if (!spawnedPopupTabIds.has(tid)) protectedTabIds.add(tid);
+      }
+    }
+
     const groupIdsByWindow = new Map();
     if (Array.isArray(raw.groupIdsByWindow)) {
       for (const pair of raw.groupIdsByWindow) {
@@ -472,6 +575,7 @@ export class SessionStore {
     }
 
     const userExtendedUntil = parseOptionalFiniteNumber(raw.userExtendedUntil) ?? 0;
+    const followPopups = typeof raw.followPopups === "boolean" ? raw.followPopups : !isExisting;
 
     const record = {
       session,
@@ -479,6 +583,7 @@ export class SessionStore {
       color,
       tabGroup: isExisting ? false : raw.tabGroup !== undefined ? Boolean(raw.tabGroup) : true,
       background: raw.background !== undefined ? Boolean(raw.background) : true,
+      followPopups,
       userKept: Boolean(raw.userKept),
       agent: String(raw.agent || "").trim() || "cli",
       subagent: Boolean(raw.subagent),
@@ -495,6 +600,8 @@ export class SessionStore {
       deferredClose: Boolean(raw.deferredClose),
       userExtendedUntil,
       tabIds,
+      protectedTabIds,
+      spawnedPopupTabIds,
       groupIdsByWindow,
     };
 
@@ -546,6 +653,18 @@ export class SessionStore {
       for (const tid of [...s.tabIds]) {
         if (!openIds.has(tid)) {
           s.tabIds.delete(tid);
+          dirty = true;
+        }
+      }
+      for (const tid of [...(s.protectedTabIds || [])]) {
+        if (!openIds.has(tid)) {
+          s.protectedTabIds.delete(tid);
+          dirty = true;
+        }
+      }
+      for (const tid of [...(s.spawnedPopupTabIds || [])]) {
+        if (!openIds.has(tid)) {
+          s.spawnedPopupTabIds.delete(tid);
           dirty = true;
         }
       }
@@ -620,6 +739,7 @@ export class SessionStore {
           mode,
           color: isOwned ? "blue" : "",
           tabGroup: isOwned,
+          followPopups: isOwned,
           closeOnExpire: isOwned,
           closeOnDisconnect: isOwned,
           agent: "cli",
@@ -636,6 +756,8 @@ export class SessionStore {
           expiresAt: null,
           deferredClose: false,
           userExtendedUntil: 0,
+          protectedTabIds: isOwned ? [] : [tid],
+          spawnedPopupTabIds: [],
           tabs: [],
         };
         fallbackGroups.set(sname, grp);

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PW Browser Bridge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Local Native Messaging DevTools bridge for the pw-chrome CLI (for Google Chrome™).",
   "minimum_chrome_version": "116",
   "homepage_url": "https://github.com/mingmxren/pw-chrome",

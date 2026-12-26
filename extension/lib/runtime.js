@@ -486,6 +486,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
       closeOnExpire: wire.closeOnExpire,
       expiresAt: wire.expiresAt,
       userExtendedUntil: wire.userExtendedUntil,
+      followPopups: wire.followPopups,
     });
   }
 
@@ -615,8 +616,11 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
         throw new Error(`refusing to close existing-tab session '${session}'`);
       }
 
-      // Close ONLY tabs owned by this session (never personal user tabs manually dragged into the group).
-      const toClose = store.collectOwnedTabs(session);
+      // Close ONLY tabs owned by this session (never personal user tabs manually dragged into the group
+      // and never any tab marked immutable in protectedTabIds).
+      const toClose = [...store.collectOwnedTabs(session)].filter(
+        (tid) => !s?.protectedTabIds?.has(tid) && !store.isProtectedTab(tid)
+      );
       const closed = [];
       let allClosed = true;
       for (const tabId of toClose) {
@@ -667,7 +671,12 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
     if (!sname) throw new Error("session required");
     return await store.enqueue(sname, async () => {
       const s = store.get(sname);
-      const tabIds = new Set([...store.collectOwnedTabs(sname), ...(s ? s.tabIds : [])]);
+      const tabIds = new Set([
+        ...store.collectOwnedTabs(sname),
+        ...(s ? s.tabIds : []),
+        ...(s?.protectedTabIds || []),
+        ...(s?.spawnedPopupTabIds || []),
+      ]);
       for (const [tid, att] of debuggerMgr.attached.entries()) {
         if (att.session === sname || `tab-${tid}` === sname) tabIds.add(tid);
       }
@@ -859,7 +868,11 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
     if (!session) return { ok: true };
     return await store.enqueue(session, async () => {
       const s = store.get(session);
-      const tabIds = new Set(s ? s.tabIds : []);
+      const tabIds = new Set([
+        ...(s ? s.tabIds : []),
+        ...(s?.protectedTabIds || []),
+        ...(s?.spawnedPopupTabIds || []),
+      ]);
       for (const [tid, att] of debuggerMgr.attached.entries()) {
         if (att.session === session || `tab-${tid}` === session) tabIds.add(tid);
       }
@@ -1207,6 +1220,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
           forceClose: Boolean(params.forceClose),
           label: typeof params.label === "string" ? params.label : undefined,
           background: typeof params.background === "boolean" ? params.background : undefined,
+          followPopups: typeof params.followPopups === "boolean" ? params.followPopups : undefined,
         });
         await store.persist();
         return { ok: true, updated: true, session: updated };
@@ -1620,6 +1634,29 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
       if (!owner && tab.groupId !== undefined && tab.groupId >= 0) {
         owner = store.sessionOfGroup(tab.groupId);
       }
+
+      // Opt-in popup following for `existing-tab` sessions:
+      // never group the popup tab and never add it to tabToOwnedSession or protectedTabIds.
+      if (!owner && tab.openerTabId !== undefined) {
+        const candidateName = store.findSessionForTab(tab.openerTabId);
+        const candidate = candidateName ? store.get(candidateName) : null;
+        if (candidate?.mode === "existing-tab" && candidate.followPopups === true) {
+          if (candidate.background !== false) {
+            focusGuard.onBackgroundPopupCreated(tab, candidate.session);
+          }
+          store.addSpawnedPopupTab(candidate.session, tab.id);
+          store.schedulePersist();
+          sendToHost({
+            type: "session.tabCreated",
+            session: candidate.session,
+            tabId: tab.id,
+            openerTabId: tab.openerTabId ?? null,
+            isPopup: true,
+          });
+          return;
+        }
+      }
+
       if (!owner) return;
       const s = store.get(owner);
       if (s?.mode === "existing-tab") return;

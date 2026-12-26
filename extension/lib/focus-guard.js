@@ -191,7 +191,7 @@ export class WindowFocusGuard {
     if (!this._popupWindowIds.has(wid)) {
       const stack = this._mruByWindow.get(wid) || [];
       const activeTabInWin = stack.length > 0 ? stack[stack.length - 1] : null;
-      const activeOwner = activeTabInWin !== null ? this.store.ownerOfTab(activeTabInWin) : "";
+      const activeOwner = activeTabInWin !== null ? this._sessionOfTab(activeTabInWin) : "";
       for (const [pwid, g] of [...this._pendingPopupWindows.entries()]) {
         if (g.owner && activeOwner === g.owner) {
           if (g.fallbackTimer) this._clearTimeout(g.fallbackTimer);
@@ -204,6 +204,13 @@ export class WindowFocusGuard {
     }
 
     this._focusedWindowId = wid;
+  }
+
+  _sessionOfTab(tabId) {
+    if (typeof this.store.findSessionForTab === "function") {
+      return this.store.findSessionForTab(tabId);
+    }
+    return this.store.ownerOfTab(tabId);
   }
 
   _pickLastNormalWindow(excludeWindowId) {
@@ -246,7 +253,7 @@ export class WindowFocusGuard {
 
     // Track manual user tab switches while a popup guard is pending (never revert a manual click),
     // including switches to a tab owned by a DIFFERENT session.
-    const tabOwner = this.store.ownerOfTab(tabId);
+    const tabOwner = this._sessionOfTab(tabId);
     for (const [popupId, g] of [...this._pending.entries()]) {
       if (g.windowId !== windowId) continue;
       if (g.owner && tabOwner === g.owner) {
@@ -283,7 +290,7 @@ export class WindowFocusGuard {
     }
 
     // If the user was actively viewing a tab owned by this session, never snap them away from its popup.
-    if (!alreadyActivatedPopup && topTabId !== null && this.store.ownerOfTab(topTabId) === owner) {
+    if (!alreadyActivatedPopup && topTabId !== null && this._sessionOfTab(topTabId) === owner) {
       return;
     }
 
@@ -293,7 +300,7 @@ export class WindowFocusGuard {
       const candidate = stack[i];
       if (candidate === tab.id) continue;
       if (this._pending.has(candidate)) continue;
-      if (this.store.ownerOfTab(candidate) === owner) {
+      if (this._sessionOfTab(candidate) === owner) {
         // User's immediate previous tab before the popup activated was the opener itself -> do not steal back.
         if (alreadyActivatedPopup && i === stack.length - 2) return;
         continue;
@@ -350,7 +357,7 @@ export class WindowFocusGuard {
     // do not snap OS window focus away from the popup they triggered.
     const prevStack = this._mruByWindow.get(restoreWindowId) || [];
     const prevActiveTab = prevStack.length > 0 ? prevStack[prevStack.length - 1] : null;
-    if (prevActiveTab !== null && this.store.ownerOfTab(prevActiveTab) === owner) {
+    if (prevActiveTab !== null && this._sessionOfTab(prevActiveTab) === owner) {
       return;
     }
 
