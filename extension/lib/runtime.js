@@ -21,8 +21,10 @@ import {
   STORAGE_KEY_INSTANCE,
   STORAGE_KEY_PAUSED,
   STORAGE_KEY_PROBE,
+  WINDOW_OPEN_CORRELATION_TTL_MS,
   defaultTtlForMode,
   isHostMissingError,
+  isNewTabOrRestrictedUrl,
   normalizeMode,
   parseCdpError,
   parseOptionalFiniteNumber,
@@ -195,6 +197,12 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
   const incomingChunks = new ChunkReassembler({ now });
   // tabId -> expiresAt (synchronously populated on chrome.tabs.onRemoved for spurious target_closed detection)
   const _removedTabIds = new Map();
+  // Extension-initiated tabs.create / windows.create guards so bridge-created tabs never consume Page.windowOpen.
+  const _internalCreatedTabIds = new Map();
+  const _inflightInternalCreates = [];
+  // Consumed-once queue of recent CDP Page.windowOpen events from `existing-tab` sessions with followPopups=true.
+  // Correlates background window.open() popups when Chrome omits/rewrites tab.openerTabId on ungrouped tabs.
+  const pendingWindowOpens = [];
   const popupPorts = new Set();
   let popupPushTimer = null;
 
@@ -224,6 +232,203 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
       return false;
     }
     return true;
+  }
+
+  function parseUrlForCorrelation(rawUrl) {
+    const raw = String(rawUrl || "").trim();
+    if (!raw || raw.toLowerCase() === "about:blank") {
+      return { raw, href: raw.toLowerCase() || "", origin: "", hostname: "", pathname: "", isBlank: true };
+    }
+    if (typeof URL === "function") {
+      try {
+        const parsed = new URL(raw);
+        const origin = parsed.origin && parsed.origin !== "null" ? parsed.origin.toLowerCase() : "";
+        return {
+          raw,
+          href: parsed.href,
+          origin,
+          hostname: parsed.hostname ? parsed.hostname.toLowerCase() : "",
+          pathname: parsed.pathname || "",
+          isBlank: false,
+        };
+      } catch {}
+    }
+    return {
+      raw,
+      href: raw,
+      origin: "",
+      hostname: "",
+      pathname: raw.startsWith("/") ? raw.split(/[?#]/)[0] : "",
+      isBlank: false,
+    };
+  }
+
+  function prunePendingWindowOpens(nowTs = now()) {
+    for (let i = pendingWindowOpens.length - 1; i >= 0; i--) {
+      const entry = pendingWindowOpens[i];
+      const s = store.get(entry.session);
+      if (
+        nowTs - entry.ts > WINDOW_OPEN_CORRELATION_TTL_MS ||
+        !s ||
+        s.mode !== "existing-tab" ||
+        s.followPopups !== true
+      ) {
+        pendingWindowOpens.splice(i, 1);
+      }
+    }
+  }
+
+  function clearPendingWindowOpensForSession(session) {
+    if (!session) return;
+    for (let i = pendingWindowOpens.length - 1; i >= 0; i--) {
+      if (pendingWindowOpens[i].session === session) {
+        pendingWindowOpens.splice(i, 1);
+      }
+    }
+  }
+
+  function recordPendingWindowOpen(openerTabId, params) {
+    if (disposed || paused) return;
+    const id = Number(openerTabId);
+    if (!Number.isFinite(id)) return;
+    const sname = store.findSessionForTab(id);
+    const s = sname ? store.get(sname) : null;
+    if (!s || s.mode !== "existing-tab" || s.followPopups !== true) return;
+    const nowTs = now();
+    prunePendingWindowOpens(nowTs);
+    if (pendingWindowOpens.length >= 32) {
+      pendingWindowOpens.shift();
+    }
+    pendingWindowOpens.push({
+      openerTabId: id,
+      session: s.session,
+      url: String(params?.url || ""),
+      ts: nowTs,
+    });
+  }
+
+  function recordInternalCreatedTab(tabId) {
+    const id = Number(tabId);
+    if (!Number.isFinite(id)) return;
+    const nowTs = now();
+    if (_internalCreatedTabIds.size > 64) {
+      for (const [tid, exp] of [..._internalCreatedTabIds.entries()]) {
+        if (nowTs > exp) _internalCreatedTabIds.delete(tid);
+      }
+    }
+    _internalCreatedTabIds.set(id, nowTs + REMOVED_TAB_TTL_MS);
+  }
+
+  function wasInternallyCreatedTab(tabId) {
+    const id = Number(tabId);
+    const exp = _internalCreatedTabIds.get(id);
+    if (!exp) return false;
+    if (now() > exp) {
+      _internalCreatedTabIds.delete(id);
+      return false;
+    }
+    return true;
+  }
+
+  function matchesInflightInternalCreate(tabInfo) {
+    for (const req of _inflightInternalCreates) {
+      const reqInfo = parseUrlForCorrelation(req.url);
+      if (tabInfo.isBlank && reqInfo.isBlank) return true;
+      if (!tabInfo.isBlank && !reqInfo.isBlank && (tabInfo.raw === reqInfo.raw || tabInfo.href === reqInfo.href)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function consumePendingWindowOpen(tab, { openerTabId = null } = {}) {
+    if (disposed || paused || pendingWindowOpens.length === 0) return null;
+    const nowTs = now();
+    prunePendingWindowOpens(nowTs);
+    if (pendingWindowOpens.length === 0) return null;
+
+    // Never match restricted or browser-internal new-tab URLs (e.g. user pressing Cmd+T).
+    if (isNewTabOrRestrictedUrl(tab?.pendingUrl) || isNewTabOrRestrictedUrl(tab?.url)) {
+      return null;
+    }
+
+    const tabRawUrl = String(tab?.pendingUrl || tab?.url || "").trim();
+    const tabInfo = parseUrlForCorrelation(tabRawUrl);
+    if (openerTabId === null) {
+      if (tab?.id !== undefined && wasInternallyCreatedTab(tab.id)) return null;
+      if (_inflightInternalCreates.length > 0 && matchesInflightInternalCreate(tabInfo)) return null;
+    }
+
+    const matchesOpener = (entry) => openerTabId === null || entry.openerTabId === Number(openerTabId);
+
+    // Pass 1: exact URL match (raw or normalized href), oldest first.
+    if (!tabInfo.isBlank) {
+      for (let i = 0; i < pendingWindowOpens.length; i++) {
+        const entry = pendingWindowOpens[i];
+        if (!matchesOpener(entry)) continue;
+        const entryInfo = parseUrlForCorrelation(entry.url);
+        if (!entryInfo.isBlank && (tabInfo.raw === entryInfo.raw || tabInfo.href === entryInfo.href)) {
+          return pendingWindowOpens.splice(i, 1)[0];
+        }
+      }
+    }
+
+    // Pass 2: oldest entry when either URL is empty/about:blank, or shares origin/hostname/relative path.
+    for (let i = 0; i < pendingWindowOpens.length; i++) {
+      const entry = pendingWindowOpens[i];
+      if (!matchesOpener(entry)) continue;
+      const entryInfo = parseUrlForCorrelation(entry.url);
+      const sameOrigin = Boolean(tabInfo.origin && entryInfo.origin && tabInfo.origin === entryInfo.origin);
+      const sameHostname = Boolean(
+        tabInfo.hostname && entryInfo.hostname && tabInfo.hostname === entryInfo.hostname
+      );
+      const relativePathMatch = Boolean(
+        (!tabInfo.origin || !entryInfo.origin) &&
+          tabInfo.pathname &&
+          entryInfo.pathname &&
+          tabInfo.pathname !== "/" &&
+          tabInfo.pathname === entryInfo.pathname
+      );
+      if (tabInfo.isBlank || entryInfo.isBlank || sameOrigin || sameHostname || relativePathMatch) {
+        return pendingWindowOpens.splice(i, 1)[0];
+      }
+    }
+
+    // Pass 3 (explicit openerTabId cleanup only): if Chrome already gave us the exact openerTabId,
+    // consume the oldest pending entry for that opener so it cannot linger for 2s on redirect.
+    if (openerTabId !== null) {
+      for (let i = 0; i < pendingWindowOpens.length; i++) {
+        if (pendingWindowOpens[i].openerTabId === Number(openerTabId)) {
+          return pendingWindowOpens.splice(i, 1)[0];
+        }
+      }
+    }
+
+    return null;
+  }
+
+  async function enablePageForAttachedSessionTabs(session) {
+    const s = store.get(session);
+    if (!s) return;
+    const tabIds = new Set([...s.tabIds, ...(s.protectedTabIds || []), ...(s.spawnedPopupTabIds || [])]);
+    const attachedIds = [...tabIds].filter((tid) => debuggerMgr.isAttached(tid));
+    if (attachedIds.length === 0) return;
+    await Promise.all(attachedIds.map((tid) => debuggerMgr.enablePageBestEffort(tid)));
+  }
+
+  function handleExistingTabPopup(candidate, tab, openerTabId) {
+    if (candidate.background !== false) {
+      focusGuard.onBackgroundPopupCreated(tab, candidate.session);
+    }
+    store.addSpawnedPopupTab(candidate.session, tab.id);
+    store.schedulePersist();
+    sendToHost({
+      type: "session.tabCreated",
+      session: candidate.session,
+      tabId: tab.id,
+      openerTabId: openerTabId ?? null,
+      isPopup: true,
+    });
   }
 
   function isConnected() {
@@ -496,6 +701,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
     if (debuggerMgr.hasAnyAttached(s.tabIds)) return;
 
     if (s.mode === "existing-tab") {
+      clearPendingWindowOpensForSession(session);
       store.deleteSession(session);
       await store.persist();
       sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
@@ -636,6 +842,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
       }
 
       if (allClosed || store.collectOwnedTabs(session).size === 0) {
+        clearPendingWindowOpensForSession(session);
         store.deleteSession(session);
       }
       await store.persist();
@@ -658,6 +865,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
           await debuggerMgr.detach(tid, reason, { notifyHost: true, syncSession: false });
         }
       }
+      clearPendingWindowOpensForSession(session);
       store.deleteSession(session);
       await store.persist();
       sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
@@ -720,6 +928,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
         }
       }
 
+      clearPendingWindowOpensForSession(sname);
       store.deleteSession(sname);
       await store.persist();
       schedulePopupPush();
@@ -890,6 +1099,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
         for (const gid of store.getAllGroupIds(session)) {
           await retryOnTabDrag(() => chromeApi.tabGroups.update(gid, { color: "grey" }), setTimeoutFn).catch(() => {});
         }
+        clearPendingWindowOpensForSession(session);
         store.deleteSession(session);
         await store.persist();
         sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
@@ -900,6 +1110,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
         scheduler.sync();
         schedulePopupPush();
       } else {
+        clearPendingWindowOpensForSession(session);
         store.deleteSession(session);
         await store.persist();
         sendToHost({ type: "session.closed", session, reason, closedTabs: [] });
@@ -931,6 +1142,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
   }
 
   async function detachAllDebuggers(reason = "detached_all", { preserveKeepOpen = false } = {}) {
+    pendingWindowOpens.length = 0;
     // Pre-mark deferredClose BEFORE notifying host of cdp.detached so any immediate
     // session.onClientDisconnected callback defers closing temp-group tabs instead of racing.
     let changed = false;
@@ -1202,7 +1414,13 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
 
       case "session.upsert": {
         const record = store.upsert(params);
+        if (record.mode !== "existing-tab" || !record.followPopups) {
+          clearPendingWindowOpensForSession(record.session);
+        }
         await store.persist();
+        if (record.mode === "existing-tab" && record.followPopups === true) {
+          await enablePageForAttachedSessionTabs(record.session);
+        }
         return { ok: true, session: record };
       }
 
@@ -1222,7 +1440,13 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
           background: typeof params.background === "boolean" ? params.background : undefined,
           followPopups: typeof params.followPopups === "boolean" ? params.followPopups : undefined,
         });
+        if (!updated || updated.mode !== "existing-tab" || !updated.followPopups) {
+          clearPendingWindowOpensForSession(session);
+        }
         await store.persist();
+        if (updated?.mode === "existing-tab" && updated.followPopups === true) {
+          await enablePageForAttachedSessionTabs(session);
+        }
         return { ok: true, updated: true, session: updated };
       }
 
@@ -1360,6 +1584,8 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
           }
 
           let tab;
+          const createMarker = { url: createOpts.url };
+          _inflightInternalCreates.push(createMarker);
           try {
             tab = await chromeApi.tabs.create(createOpts);
           } catch (err) {
@@ -1381,6 +1607,10 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
             } else {
               throw err;
             }
+          } finally {
+            if (tab?.id !== undefined) recordInternalCreatedTab(tab.id);
+            const idx = _inflightInternalCreates.indexOf(createMarker);
+            if (idx >= 0) _inflightInternalCreates.splice(idx, 1);
           }
 
           let groupId = null;
@@ -1575,6 +1805,9 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
   const onDebuggerEvent = (source, method, params) => {
     if (disposed || source.tabId === undefined) return;
     if (tabCloser.handleDebuggerEvent(source, method, params)) return;
+    if (method === "Page.windowOpen") {
+      recordPendingWindowOpen(source.tabId, params);
+    }
     sendToHost({
       type: "cdp.event",
       tabId: source.tabId,
@@ -1641,19 +1874,22 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
         const candidateName = store.findSessionForTab(tab.openerTabId);
         const candidate = candidateName ? store.get(candidateName) : null;
         if (candidate?.mode === "existing-tab" && candidate.followPopups === true) {
-          if (candidate.background !== false) {
-            focusGuard.onBackgroundPopupCreated(tab, candidate.session);
-          }
-          store.addSpawnedPopupTab(candidate.session, tab.id);
-          store.schedulePersist();
-          sendToHost({
-            type: "session.tabCreated",
-            session: candidate.session,
-            tabId: tab.id,
-            openerTabId: tab.openerTabId ?? null,
-            isPopup: true,
-          });
+          consumePendingWindowOpen(tab, { openerTabId: tab.openerTabId });
+          handleExistingTabPopup(candidate, tab, tab.openerTabId);
           return;
+        }
+      }
+
+      // Chrome 159+ fallback: background `existing-tab` `window.open()` creates an ungrouped tab
+      // without setting `tab.openerTabId` to the opener, while CDP `Page.windowOpen` fires on the opener.
+      if (!owner && (tab.groupId === undefined || tab.groupId === -1) && pendingWindowOpens.length > 0) {
+        const matched = consumePendingWindowOpen(tab);
+        if (matched) {
+          const candidate = store.get(matched.session);
+          if (candidate?.mode === "existing-tab" && candidate.followPopups === true) {
+            handleExistingTabPopup(candidate, tab, matched.openerTabId);
+            return;
+          }
         }
       }
 
@@ -1700,6 +1936,7 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
       focusGuard.onTabRemoved(tabId);
       const emptied = store.removeTab(tabId);
       for (const sname of emptied) {
+        clearPendingWindowOpensForSession(sname);
         sendToHost({ type: "session.closed", session: sname, reason: "tab_removed", closedTabs: [] });
       }
       sendToHost({ type: "tab.removed", tabId });
@@ -2025,6 +2262,9 @@ export function createExtensionRuntime(chromeApi = globalThis.chrome, env = {}) 
       popupPushTimer = null;
     }
     incomingChunks.clear();
+    pendingWindowOpens.length = 0;
+    _internalCreatedTabIds.clear();
+    _inflightInternalCreates.length = 0;
     popupPorts.clear();
 
     if (port) {

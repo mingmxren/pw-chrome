@@ -24,6 +24,7 @@ export const SPURIOUS_DETACH_RATE_LIMIT_MS = 3000;
 export const SPURIOUS_DETACH_HINT =
   "Tab debugger detached repeatedly — often caused by another Chrome extension injecting frames or custom-scheme iframes.";
 export const REMOVED_TAB_TTL_MS = 5000;
+export const WINDOW_OPEN_CORRELATION_TTL_MS = 2000;
 export const CHUNK_TTL_MS = 60_000;
 export const MAX_INCOMING_CHUNK_BYTES = 64 * 1024 * 1024;
 export const MAX_CHUNKS_PER_MESSAGE = 4096;
@@ -89,6 +90,22 @@ export function isDebuggableUrl(url) {
     }
   }
   return true;
+}
+
+export function isNewTabOrRestrictedUrl(url) {
+  const s = String(url || "").trim();
+  if (!s) return false;
+  const low = s.toLowerCase();
+  if (!isDebuggableUrl(low)) return true;
+  if (low.startsWith("about:")) {
+    return low !== "about:blank" && low !== "about:srcdoc";
+  }
+  return (
+    low.startsWith("brave:") ||
+    low.startsWith("vivaldi:") ||
+    low.startsWith("opera:") ||
+    low.startsWith("arc:")
+  );
 }
 
 export function normalizeMode(raw, fallback = "temp-group") {

@@ -278,11 +278,18 @@ export class DebuggerManager {
     }
   }
 
-  async _enableInspectorBestEffort(tabId) {
+  async _enableDomainsBestEffort(tabId, methods = ["Inspector.enable", "Page.enable"]) {
+    if (typeof this.chrome.debugger?.sendCommand !== "function") return;
     let timer = null;
     try {
       await Promise.race([
-        this.chrome.debugger.sendCommand({ tabId }, "Inspector.enable", {}).catch(() => {}),
+        Promise.all(
+          methods.map((method) =>
+            Promise.resolve()
+              .then(() => this.chrome.debugger.sendCommand({ tabId }, method, {}))
+              .catch(() => {})
+          )
+        ),
         new Promise((r) => {
           timer = this._setTimeout(r, 1500);
         }),
@@ -290,6 +297,12 @@ export class DebuggerManager {
     } finally {
       if (timer) this._clearTimeout(timer);
     }
+  }
+
+  async enablePageBestEffort(tabId) {
+    const id = Number(tabId);
+    if (!this.attached.has(id)) return;
+    await this._enableDomainsBestEffort(id, ["Page.enable"]);
   }
 
   async attach(tabId, { session = "", waitForCommit = false, attachTimeoutMs } = {}) {
@@ -431,8 +444,9 @@ export class DebuggerManager {
       throw cancelError();
     }
 
-    // Enable Inspector domain (best-effort) so Inspector.targetCrashed / targetReloadedAfterCrash flow to host.
-    await this._enableInspectorBestEffort(tabId);
+    // Enable Inspector + Page domains (best-effort) so Inspector.targetCrashed and
+    // Page.windowOpen (used for background existing-tab --follow-popups correlation) flow to host.
+    await this._enableDomainsBestEffort(tabId);
 
     if (isCancelled()) {
       if (didChromeAttach) {
@@ -630,7 +644,7 @@ export class DebuggerManager {
         return;
       }
 
-      await this._enableInspectorBestEffort(id);
+      await this._enableDomainsBestEffort(id);
 
       if (
         rec.cancelled ||

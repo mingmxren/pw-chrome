@@ -2628,4 +2628,174 @@ await test("[Phase 3 P0] Ephemeral direct-CDP clients never close temp-group, or
   }
 });
 
+// ===========================================================================
+// 17. [Phase 3 Chrome 159] Background existing-tab --follow-popups Page.windowOpen Correlation (Missing openerTabId + Zero Cmd+T Hijack)
+// ===========================================================================
+await test("[Phase 3 Chrome 159] Background existing-tab --follow-popups correlates Page.windowOpen without openerTabId, restores focus, is consumed-once, and never hijacks chrome://newtab", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-rp-winopen-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  const world = createMockChromeWorld({
+    initialWindows: [{ id: 1, type: "normal", focused: true }],
+    initialTabs: [
+      { id: 101, windowId: 1, active: false, title: "Background Existing Tab", url: "https://app.work.test/", groupId: 99 },
+      { id: 102, windowId: 1, active: true, title: "User Active Tab", url: "https://docs.user.test/" },
+    ],
+  });
+  world.groups.set(99, { id: 99, windowId: 1, title: "Personal Group", color: "green" });
+
+  const stack = await startRealPipeStack({ world, stateDir, userDataDir });
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    const bridge = live[0];
+
+    const p = await hostMod.bridgeRpc(bridge, "POST", "/proxy-url", {
+      tab: 101,
+      session: "bg-winopen-sess",
+      background: true,
+      followPopups: true,
+    });
+    const ws = await ipcMod.wsConnect(p.wsUrl);
+    const wsEvents = [];
+    ws.on("message", (raw) => {
+      const m = JSON.parse(String(raw));
+      if (!m.id) wsEvents.push(m);
+    });
+    await wsRpc(ws, { id: 1, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+
+    // Verify Page.enable was sent best-effort on attach so Page.windowOpen fires even for raw WS clients
+    assert.ok(
+      world.cdpHistory.some((c) => c.tabId === 101 && c.method === "Page.enable"),
+      "attach must issue best-effort Page.enable so Page.windowOpen fires without explicit Playwright Page.enable"
+    );
+
+    // 1. Background Chrome 159 scenario: tab 101 fires Page.windowOpen, then tabs.onCreated fires WITHOUT openerTabId
+    //    while user is actively viewing tab 102!
+    stack.fireTabActivated(1, 102);
+    world.focusCalls.length = 0;
+    wsEvents.length = 0;
+
+    stack.fireDebuggerEvent({ tabId: 101 }, "Page.windowOpen", {
+      url: "https://sso.work.test/oauth-popup",
+      windowName: "_blank",
+      windowFeatures: [],
+      userGesture: true,
+    });
+    stack.fireTabActivated(1, 721);
+    stack.fireTabCreated({
+      id: 721,
+      windowId: 1,
+      index: 2,
+      active: true,
+      title: "",
+      url: "",
+      pendingUrl: "https://sso.work.test/oauth-popup",
+      groupId: -1,
+    });
+    // Simulate Chrome committing the pending navigation shortly after tabs.onCreated
+    setTimeout(() => {
+      const t = world.tabs.get(721);
+      if (t) {
+        t.url = "https://sso.work.test/oauth-popup";
+        t.pendingUrl = "";
+        t.status = "complete";
+        stack.fireTabUpdated(721, { url: t.url, status: "complete" });
+      }
+    }, 30);
+
+    await waitUntil(
+      () => wsEvents.some((e) => e.method === "Target.attachedToTarget" && e.params?.sessionId === "pw-tab-721"),
+      { timeoutMs: 2500, label: "Page.windowOpen correlated attach 721" }
+    );
+    assert.equal(world.tabs.get(721).groupId, -1, "correlated popup must NEVER be grouped");
+    assert.equal(world.focusCalls.at(-1), 102, "correlated background popup must restore user's active tab 102");
+
+    // 2. Zero false positives & consumed-once: while another Page.windowOpen is pending, user Cmd+T (chrome://newtab/,
+    //    edge://newtab/, about:newtab) and unrelated host tabs MUST NOT be hijacked or consume the entry!
+    stack.fireTabActivated(1, 102);
+    wsEvents.length = 0;
+    stack.fireDebuggerEvent({ tabId: 101 }, "Page.windowOpen", {
+      url: "https://sso.work.test/step2",
+      windowName: "_blank",
+    });
+
+    for (const [tid, url] of [
+      [722, "chrome://newtab/"],
+      [723, "edge://newtab/"],
+      [724, "about:newtab"],
+      [725, "https://unrelated.other.test/home"],
+    ]) {
+      stack.fireTabCreated({
+        id: tid,
+        windowId: 1,
+        index: 3,
+        active: false,
+        title: "User Tab",
+        url: "",
+        pendingUrl: url,
+        groupId: -1,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 60));
+    for (const tid of [722, 723, 724, 725]) {
+      assert.equal(world.attachedTabs.has(tid), false, `user tab ${tid} must NEVER be hijacked by Page.windowOpen`);
+    }
+
+    // Real matching popup STILL consumes the untouched pending entry & attaches!
+    stack.fireTabCreated({
+      id: 726,
+      windowId: 1,
+      index: 7,
+      active: false,
+      title: "",
+      url: "",
+      pendingUrl: "https://sso.work.test/step2",
+      groupId: -1,
+    });
+    setTimeout(() => {
+      const t = world.tabs.get(726);
+      if (t) {
+        t.url = "https://sso.work.test/step2";
+        t.pendingUrl = "";
+        t.status = "complete";
+        stack.fireTabUpdated(726, { url: t.url, status: "complete" });
+      }
+    }, 30);
+    await waitUntil(
+      () => wsEvents.some((e) => e.method === "Target.attachedToTarget" && e.params?.sessionId === "pw-tab-726"),
+      { timeoutMs: 2500, label: "Page.windowOpen real popup 726 after ignored user tabs" }
+    );
+
+    // Consumed-once: a second tab with the same URL must NOT match the already-consumed entry!
+    stack.fireTabCreated({
+      id: 727,
+      windowId: 1,
+      index: 8,
+      active: false,
+      title: "",
+      url: "",
+      pendingUrl: "https://sso.work.test/step2",
+      groupId: -1,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(world.attachedTabs.has(727), false, "consumed Page.windowOpen must NOT match a second tab");
+
+    // Verify protectedTabIds vs spawnedPopupTabIds & clean detach leaving user tab 101 + personal group 99 intact
+    const sessRec = (await hostMod.bridgeRpc(bridge, "GET", "/sessions")).sessions.find((s) => s.session === "bg-winopen-sess");
+    assert.deepEqual(sessRec?.protectedTabIds, [101]);
+    assert.deepEqual([...(sessRec?.spawnedPopupTabIds || [])].sort(), [721, 726]);
+
+    ws.close(1000, "done");
+    await waitUntil(() => !world.attachedTabs.has(101) && !world.attachedTabs.has(721) && !world.attachedTabs.has(726), {
+      timeoutMs: 2500,
+      label: "detach all debuggers on disconnect",
+    });
+    assert.ok(world.tabs.has(101), "protected user tab 101 must remain open");
+    assert.equal(world.tabs.get(101).groupId, 99, "personal group 99 must remain intact");
+  } finally {
+    await stack.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nAll ${passed} Real-Pipe Integration tests passed!`);
