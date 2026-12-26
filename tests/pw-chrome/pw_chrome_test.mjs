@@ -7,7 +7,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { BRIDGE_CWS_EXT_ID, BRIDGE_EXT_ID, BridgeServer } from "../../skills/pw-chrome/scripts/native-host.mjs";
-import { attachLockKey, installLauncher, uninstallLauncher } from "../../skills/pw-chrome/scripts/pw-chrome.mjs";
+import {
+  attachLockKey,
+  installLauncher,
+  resolveEffectiveDomainPolicy,
+  uninstallLauncher,
+} from "../../skills/pw-chrome/scripts/pw-chrome.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PW_CHROME = path.resolve(__dirname, "../../skills/pw-chrome/scripts/pw-chrome.mjs");
@@ -144,12 +149,125 @@ function createFakeBridgeHarness(server, initialTabs) {
             }
             if (typeof params.label === "string") rec.label = params.label;
             if (typeof params.background === "boolean") rec.background = params.background;
+            if (typeof params.followPopups === "boolean") rec.followPopups = params.followPopups;
             if (Number.isFinite(Number(params.ttlMs))) {
               rec.ttlMs = Number(params.ttlMs);
               rec.expiresAt = rec.ttlMs > 0 ? Date.now() + rec.ttlMs : null;
             }
           }
           ok({ ok: true, updated: Boolean(rec), session: rec || null });
+          return;
+        }
+        case "cdp.attach": {
+          const tid = Number(params.tabId);
+          const t = tabs.get(tid);
+          if (!t) throw new Error(`no tab ${tid}`);
+          t.attached = true;
+          ok({
+            targetInfo: {
+              targetId: `TGT_${tid}`,
+              type: "page",
+              title: t.title || "",
+              url: t.url || "about:blank",
+              attached: true,
+              browserContextId: "default",
+            },
+          });
+          return;
+        }
+        case "cdp.detach": {
+          const tid = Number(params.tabId);
+          const t = tabs.get(tid);
+          if (t) t.attached = false;
+          ok({ ok: true });
+          return;
+        }
+        case "cdp.send": {
+          const tid = Number(params.tabId);
+          const t = tabs.get(tid);
+          const m = params.method;
+          const p = params.params || {};
+          if (m === "Accessibility.getFullAXTree") {
+            ok({
+              nodes: [
+                { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["2", "3"] },
+                { nodeId: "2", role: { value: "heading" }, name: { value: t?.title || "Page" }, properties: [{ name: "level", value: { value: 1 } }], childIds: [] },
+                { nodeId: "3", role: { value: "button" }, name: { value: "Run Action" }, childIds: [] },
+              ],
+            });
+            return;
+          }
+          if (m === "Page.getLayoutMetrics") {
+            ok({ cssVisualViewport: { clientWidth: 1280, clientHeight: 720, pageX: 0, pageY: 0 } });
+            return;
+          }
+          if (m === "Page.captureScreenshot") {
+            ok({ data: Buffer.from("FAKE_PNG_DATA").toString("base64") });
+            return;
+          }
+          if (m === "Page.navigate") {
+            if (t && p.url) t.url = String(p.url);
+            ok({ frameId: "F1", loaderId: "" });
+            return;
+          }
+          if (m === "Runtime.evaluate") {
+            const expr = String(p.expression || "");
+            const curUrl = t?.url || "about:blank";
+            let curOrigin = "";
+            try { curOrigin = new URL(curUrl).origin; } catch {}
+            if (expr.includes("location.href")) {
+              ok({ result: { type: "object", value: { url: curUrl, title: t?.title || "Page", origin: curOrigin } } });
+              return;
+            }
+            if (expr.includes("querySelectorAll('article, main")) {
+              ok({ result: { type: "string", value: `Visible text for ${t?.title || "Page"}` } });
+              return;
+            }
+            if (expr.includes("getBoundingClientRect")) {
+              if (expr.includes("#missing")) ok({ result: { type: "object", value: { found: false } } });
+              else ok({ result: { type: "object", value: { found: true, width: 60, height: 24, x: 50, y: 80 } } });
+              return;
+            }
+            ok({ result: { type: "string", value: `eval:${expr}` } });
+            return;
+          }
+          ok({});
+          return;
+        }
+        case "session.onClientDisconnected": {
+          const sname = String(params.session || "");
+          const rec = sessions.get(sname);
+          if (!rec) {
+            ok({ ok: true, action: "noop" });
+            return;
+          }
+          if (rec.mode === "existing-tab") {
+            sessions.delete(sname);
+            ok({ ok: true, action: "detached" });
+            return;
+          }
+          if (rec.closeOnDisconnect) {
+            const closed = [];
+            for (const [tid, owner] of [...ownedBySession.entries()]) {
+              if (owner === sname) {
+                ownedBySession.delete(tid);
+                tabs.delete(tid);
+                closed.push(tid);
+              }
+            }
+            sessions.delete(sname);
+            ok({ ok: true, action: "closed", closed });
+            return;
+          }
+          for (const [tid, owner] of [...ownedBySession.entries()]) {
+            if (owner === sname) {
+              ownedBySession.delete(tid);
+              const t = tabs.get(tid);
+              if (t) t.groupColor = "grey";
+            }
+          }
+          sessions.delete(sname);
+          ok({ ok: true, action: "orphaned" });
           return;
         }
         case "session.keep": {
@@ -1121,7 +1239,7 @@ process.exit(0);
     ]);
     await edgeServer.handleExtensionMessage({
       type: "hello",
-      extVersion: "0.4.0",
+      extVersion: "0.5.0",
       instanceId: "inst-edge-work-1",
       binding: { profileDir: "Profile 1", profileName: "Work" },
       downloadsPermission: true,
@@ -1171,7 +1289,7 @@ process.exit(0);
     assert.equal(k1, k2);
     assert.notEqual(k1, kEdge);
 
-    // doctor reports version_skew (workServer sent extVersion 0.1.0 vs expected 0.4.0) and downloads_permission!
+    // doctor reports version_skew (workServer sent extVersion 0.1.0 vs expected 0.5.0) and downloads_permission!
     r = await runCli(["doctor", "--json", "--bin-dir", customBin]);
     assert.equal(r.code, 0, r.stderr);
     const docSkew = JSON.parse(r.stdout);
@@ -1184,7 +1302,7 @@ process.exit(0);
       "doctor must emit actionable version_skew diagnostic"
     );
 
-    // Edge doctor (extVersion 0.4.0 matches manifest, downloadsPermission: true) reports zero version_skew & precise downloads!
+    // Edge doctor (extVersion 0.5.0 matches manifest, downloadsPermission: true) reports zero version_skew & precise downloads!
     r = await runCli(["doctor", "--json", "--browser=msedge", `--user-data-dir=${edgeUserDataDir}`, "--bin-dir", customBin]);
     assert.equal(r.code, 0, r.stderr);
     const docEdge = JSON.parse(r.stdout);
@@ -1194,6 +1312,237 @@ process.exit(0);
     assert.equal(docEdge.diagnostics.some((d) => d.startsWith("version_skew:")), false);
 
     ok("multi-browser isolation, --all-browsers, win32 .cmd launcher, attachLockKey, and doctor version_skew/downloads_permission work");
+  }
+
+  // 13. Phase 3 Domain Policy Config Precedence, configure --deny-domains/--allow-domains, Guardrails (403/409/warm fast-path bypass), and --follow-popups
+  {
+    // Unit check: resolveEffectiveDomainPolicy unions global + profile_policies + CLI deny, narrows/overrides allow
+    const pol1 = resolveEffectiveDomainPolicy(
+      {
+        deniedDomains: ["*.global-deny.test"],
+        allowedDomains: ["*.global-allow.test"],
+        profilePolicies: {
+          Work: { denied_domains: ["prof-deny.test"], allowed_domains: ["*.prof-allow.test"] },
+          Other: { denied_domains: ["ignored.test"] },
+        },
+      },
+      { dir: "Profile 1", name: "Work" },
+      { denyDomains: ["cli-deny.test"], allowDomains: ["exact.allow.test"] }
+    );
+    assert.deepEqual(pol1.deniedDomains, ["*.global-deny.test", "prof-deny.test", "cli-deny.test"]);
+    assert.deepEqual(pol1.allowedDomains, ["exact.allow.test"]);
+
+    // configure --deny-domains / --allow-domains (repeated + empty clear)
+    const polCfgPath = path.join(tmpDir, "pol-config.json");
+    r = await runCli([
+      "configure",
+      "--config",
+      polCfgPath,
+      "--deny-domains",
+      "*.bank.com,mail.internal",
+      "--deny-domain",
+      "pay.test",
+      "--allow-domains",
+      "*.example.test",
+      "--write",
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+    let polCfg = JSON.parse(fs.readFileSync(polCfgPath, "utf8"));
+    assert.deepEqual(polCfg.denied_domains, ["*.bank.com", "mail.internal", "pay.test"]);
+    assert.deepEqual(polCfg.allowed_domains, ["*.example.test"]);
+
+    r = await runCli(["configure", "--config", polCfgPath, "--deny-domains", "", "--write"]);
+    assert.equal(r.code, 0, r.stderr);
+    polCfg = JSON.parse(fs.readFileSync(polCfgPath, "utf8"));
+    assert.deepEqual(polCfg.denied_domains, []);
+
+    // Guardrail enforcement on tab-new: 403 DOMAIN_BLOCKED & TARGET_MISMATCH
+    r = await runCli(["tab-new", "https://sub.bank.com/pay", "--profile", "Work", "--deny-domain", "*.bank.com"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /denied domain rule/i);
+
+    r = await runCli(["tab-new", "https://wrong.test/a", "--profile", "Work", "--expect-origin", "https://good.test"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /TARGET_MISMATCH/i);
+
+    // Warm run --expect-origin MUST bypass optimistic fast-path and fail WITHOUT invoking playwright-cli or mutating live policy!
+    r = await runCli(["run", "Work", "--session=guard-warm", "goto", "https://github.com"]);
+    assert.equal(r.code, 0, r.stderr);
+    clearCliLogs();
+    r = await runCli(["run", "Work", "--session=guard-warm", "--expect-origin=https://different.test", "--label=NeverApply", "snapshot"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /mismatch/i);
+    assert.equal(readCliLogs().filter((l) => l.args.includes("snapshot")).length, 0, "mismatched warm run must NOT execute playwright-cli");
+    assert.notEqual(workHarness.sessions.get("guard-warm")?.label, "NeverApply", "failed warm guard must NOT mutate live session policy");
+    await runCli(["detach", "Work", "--session=guard-warm", "--close-tabs"]);
+
+    // attach --tab=701 --follow-popups & warm run --no-follow-popups
+    r = await runCli(["attach", "Work", "--tab=701", "--session=fp-tab-sess", "--follow-popups"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(workHarness.sessions.get("fp-tab-sess")?.followPopups, true);
+    r = await runCli(["run", "Work", "--tab=701", "--session=fp-tab-sess", "--no-follow-popups", "snapshot"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(workHarness.sessions.get("fp-tab-sess")?.followPopups, false);
+    await runCli(["detach", "Work", "--session=fp-tab-sess"]);
+
+    ok("Phase 3 domain policy config precedence, configure flags, guardrails, warm bypass, and --follow-popups work");
+  }
+
+  // 14. Phase 3 Direct-CDP CLI (snapshot, text, screenshot, console, network, batch) + Ephemeral Session Preservation
+  {
+    r = await runCli(["tab-new", "https://docs.example.test/guide", "--profile", "Work", "--session=cdp-cli", "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    const cdpTabId = JSON.parse(r.stdout).tabId;
+
+    // 1st snapshot -> full; 2nd snapshot -> diff (unchanged); session MUST remain live (ephemeral: true)!
+    r = await runCli(["snapshot", "Work", "--session=cdp-cli", "--interactive", "--diff", "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    const sn1 = JSON.parse(r.stdout);
+    assert.equal(sn1.mode, "full");
+    assert.match(sn1.text, /Run Action/);
+    assert.ok(workHarness.sessions.has("cdp-cli"), "ephemeral CLI snapshot must NOT delete/orphan standalone session");
+
+    r = await runCli(["snapshot", "Work", "--session=cdp-cli", "--interactive", "--diff", "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    const sn2 = JSON.parse(r.stdout);
+    assert.equal(sn2.mode, "diff");
+    assert.equal(sn2.changedLines, 0);
+
+    // text
+    r = await runCli(["text", "Work", "--session=cdp-cli", "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(JSON.parse(r.stdout).text, /Visible text/);
+
+    // screenshot to file vs inline base64 JSON
+    const shotFile = path.join(tmpDir, "cli-shot.jpg");
+    r = await runCli(["screenshot", "Work", "--session=cdp-cli", "--jpeg", "--max-width=640", "--region=0,0,400,300", "--output", shotFile, "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).path, shotFile);
+    assert.equal(fs.readFileSync(shotFile, "utf8"), "FAKE_PNG_DATA");
+
+    r = await runCli(["screenshot", "Work", "--session=cdp-cli", "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(JSON.parse(r.stdout).base64.length > 0);
+
+    // console & network telemetry with secret redaction
+    await workServer.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: cdpTabId,
+      cdpSessionId: "",
+      method: "Runtime.consoleAPICalled",
+      params: { type: "error", args: [{ value: "CLI Console Boom" }], stackTrace: { callFrames: [{ url: "https://docs.example.test/a.js?token=CLI_CON_SEC", lineNumber: 3 }] } },
+    });
+    await workServer.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: cdpTabId,
+      cdpSessionId: "",
+      method: "Network.requestWillBeSent",
+      params: { requestId: "nr-1", type: "Fetch", request: { method: "GET", url: "https://docs.example.test/api?api_key=CLI_NET_SEC", headers: { Authorization: "Bearer CLI_BEARER" } } },
+    });
+    await workServer.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: cdpTabId,
+      cdpSessionId: "",
+      method: "Network.responseReceived",
+      params: { requestId: "nr-1", response: { status: 502, statusText: "Bad Gateway", headers: {} } },
+    });
+
+    r = await runCli(["console", "Work", "--session=cdp-cli", "--only-errors", "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    const conOut = JSON.parse(r.stdout);
+    assert.equal(conOut.entries.length, 1);
+    assert.doesNotMatch(conOut.entries[0].url, /CLI_CON_SEC/);
+
+    r = await runCli(["network", "Work", "--session=cdp-cli", "--status-min=500", "--failed-only", "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    const netOut = JSON.parse(r.stdout);
+    assert.equal(netOut.entries.length, 1);
+    assert.doesNotMatch(netOut.entries[0].url, /CLI_NET_SEC/);
+    assert.equal(netOut.entries[0].requestHeaders.Authorization, "REDACTED");
+
+    // batch (--steps happy path + --file stop-on-first-error exit 1)
+    r = await runCli(["batch", "Work", "--session=cdp-cli", "--steps", JSON.stringify([{ op: "click", selector: "#ok" }, { op: "snapshot", interactive: true }]), "--json"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).completed, 2);
+
+    const failBatchFile = path.join(tmpDir, "fail-batch.json");
+    fs.writeFileSync(failBatchFile, JSON.stringify([{ op: "click", selector: "#missing" }, { op: "text" }]));
+    r = await runCli(["batch", "Work", "--session=cdp-cli", "--file", failBatchFile, "--json"]);
+    assert.equal(r.code, 1);
+    assert.equal(JSON.parse(r.stdout).ok, false);
+    assert.equal(JSON.parse(r.stdout).completed, 0);
+
+    await runCli(["detach", "Work", "--session=cdp-cli", "--close-tabs"]);
+    ok("Phase 3 direct-CDP CLI commands (snapshot, text, screenshot, console, network, batch) preserve sessions and redact secrets");
+  }
+
+  // 15. Phase 3 `pw-chrome mcp` Pure Stdio JSON-RPC 2.0 Subprocess End-to-End (All 10 Tools + Image Block + Error Resilience)
+  {
+    const mcpChild = spawn(process.execPath, [PW_CHROME, "mcp"], {
+      env: baseEnv,
+      cwd: tmpDir,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let mcpStdout = "";
+    let mcpStderr = "";
+    mcpChild.stdout.setEncoding("utf8");
+    mcpChild.stderr.setEncoding("utf8");
+    mcpChild.stdout.on("data", (d) => (mcpStdout += d));
+    mcpChild.stderr.on("data", (d) => (mcpStderr += d));
+
+    const sendFrame = (obj) => mcpChild.stdin.write(JSON.stringify(obj) + "\n");
+    sendFrame({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
+    sendFrame({ jsonrpc: "2.0", method: "notifications/initialized" });
+    sendFrame({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    sendFrame({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pw_chrome_profiles", arguments: {} } });
+    sendFrame({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "pw_chrome_tabs", arguments: { profile: "Work" } } });
+    // Call pw_chrome_open with handoff + label WITHOUT explicit session (verifies wantsSession fix!)
+    sendFrame({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pw_chrome_open", arguments: { profile: "Work", url: "https://mcp.example.test/page", handoff: true, label: "MCP Review" } } });
+    sendFrame({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "pw_chrome_open", arguments: { profile: "Work", session: "mcp-sess", url: "https://mcp.example.test/s1", mode: "temp-group" } } });
+    sendFrame({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "pw_chrome_snapshot", arguments: { profile: "Work", session: "mcp-sess", interactive: true, diff: true } } });
+    // Second snapshot on mcp-sess proves ephemeral WS close did NOT destroy temp-group session "mcp-sess"!
+    sendFrame({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "pw_chrome_text", arguments: { profile: "Work", session: "mcp-sess" } } });
+    sendFrame({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "pw_chrome_screenshot", arguments: { profile: "Work", session: "mcp-sess", format: "png" } } });
+    sendFrame({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "pw_chrome_batch", arguments: { profile: "Work", session: "mcp-sess", steps: [{ op: "eval", expression: "1+1" }] } } });
+    sendFrame({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "pw_chrome_console", arguments: { profile: "Work", session: "mcp-sess" } } });
+    sendFrame({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "pw_chrome_network", arguments: { profile: "Work", session: "mcp-sess" } } });
+    sendFrame({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "pw_chrome_session_control", arguments: { profile: "Work", action: "policy", session: "mcp-sess", label: "Updated" } } });
+    sendFrame({ jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "pw_chrome_session_control", arguments: { profile: "Work", action: "extend", session: "mcp-sess", by: "10m" } } });
+    sendFrame({ jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "pw_chrome_session_control", arguments: { profile: "Work", action: "close", session: "mcp-sess" } } });
+    // Protected profile call returns isError: true without crashing MCP server
+    sendFrame({ jsonrpc: "2.0", id: 16, method: "tools/call", params: { name: "pw_chrome_tabs", arguments: { profile: "Default" } } });
+    sendFrame({ jsonrpc: "2.0", id: 17, method: "ping" });
+    mcpChild.stdin.end();
+
+    const mcpExit = await new Promise((resolve) => mcpChild.on("close", (code) => resolve(code ?? 1)));
+    assert.equal(mcpExit, 0, `pw-chrome mcp exited ${mcpExit}: ${mcpStderr}`);
+
+    const lines = mcpStdout.trim().split("\n");
+    assert.equal(lines.length, 17, `expected 17 pure JSON-RPC replies, got ${lines.length}\nstdout=${mcpStdout}`);
+    const byId = new Map(lines.map((l) => {
+      const obj = JSON.parse(l);
+      return [obj.id, obj];
+    }));
+    assert.equal(byId.get(1).result.serverInfo.name, "pw-chrome");
+    assert.equal(byId.get(2).result.tools.length, 10);
+    const openHandoffRes = JSON.parse(byId.get(5).result.content[0].text);
+    assert.ok(openHandoffRes.session, "pw_chrome_open with handoff/label must create a tracked session");
+    assert.equal(byId.get(7).result.isError, undefined);
+    assert.equal(byId.get(8).result.isError, undefined, "temp-group session must survive ephemeral pw_chrome_snapshot");
+    assert.equal(byId.get(9).result.content[0].type, "image", "inline screenshot must return image block");
+    assert.equal(byId.get(9).result.content[0].mimeType, "image/png");
+    assert.equal(byId.get(9).result.content[1].type, "text");
+    assert.equal(JSON.parse(byId.get(10).result.content[0].text).ok, true);
+    assert.equal(byId.get(11).result.isError, undefined);
+    assert.equal(byId.get(12).result.isError, undefined);
+    assert.equal(byId.get(13).result.isError, undefined);
+    assert.equal(byId.get(14).result.isError, undefined);
+    assert.equal(byId.get(15).result.isError, undefined);
+    assert.equal(byId.get(16).result.isError, true, "protected profile must return MCP isError: true");
+    assert.match(byId.get(16).result.content[0].text, /protected profile/i);
+    assert.deepEqual(byId.get(17).result, {}, "MCP server must stay alive after tool error");
+
+    ok("Phase 3 `pw-chrome mcp` pure JSON-RPC 2.0 stdio server handles all 10 tools, image blocks, ephemeral sessions, and errors cleanly");
   }
 
   console.log(`\nPASS: pw_chrome_test.mjs (${passed} test groups passed)`);

@@ -34,6 +34,7 @@ import {
   shellQuote,
   writeFileAtomic,
 } from "./lib/browsers.mjs";
+import { checkExpectedTarget } from "./lib/cdp-policy.mjs";
 import { DEFAULT_KEEP_TTL_MS, DEFAULT_TEMP_TTL_MS, parseDurationMs } from "./lib/ipc.mjs";
 import {
   SUPPORTED_COLORS,
@@ -60,6 +61,7 @@ import {
   knownBridgeExtIds,
   listLiveBridges,
   readChromeProfileInfos,
+  resolveBridgeTarget,
   uninstallBridge,
 } from "./native-host.mjs";
 
@@ -106,6 +108,50 @@ function parseNonNegInt(raw, label = "integer") {
   const s = String(raw).trim();
   if (!/^\d+$/.test(s)) die(`invalid non-negative ${label} value: ${raw}`);
   return Number.parseInt(s, 10);
+}
+
+function parsePositiveInt(raw, label = "integer") {
+  const n = parseNonNegInt(raw, label);
+  if (n <= 0) die(`${label} must be greater than 0`);
+  return n;
+}
+
+function parseRangeInt(raw, min, max, label = "integer") {
+  const n = parseNonNegInt(raw, label);
+  if (n < min || n > max) die(`${label} must be between ${min} and ${max} (got: ${raw})`);
+  return n;
+}
+
+function parsePositiveFloat(raw, label = "number", max = Infinity) {
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n <= 0 || n > max) {
+    die(`invalid ${label} value: ${raw}${Number.isFinite(max) ? ` (expected 0 < n <= ${max})` : ""}`);
+  }
+  return n;
+}
+
+function parseScreenshotFormat(raw) {
+  const fmt = String(raw || "").trim().toLowerCase();
+  if (fmt === "jpg") return "jpeg";
+  if (fmt === "png" || fmt === "jpeg" || fmt === "webp") return fmt;
+  die(`invalid --format value: ${raw} (supported: png, jpeg, webp)`);
+}
+
+function normalizeDomainRuleList(raw) {
+  const parts = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(/[,\s]+/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of parts) {
+    const clean = String(item || "").trim().toLowerCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
 }
 
 function parseDurationOpt(raw, label) {
@@ -196,6 +242,17 @@ function loadConfig({ browserOverride = "", userDataDirOverride = "" } = {}, env
   const paths = runtimePaths(env);
   const baseObj = readJsonObject(paths.configFile) || {};
   const localObj = readJsonObject(paths.localConfigFile) || {};
+  const mergedProfilePolicies = {};
+  for (const src of [baseObj.profile_policies, localObj.profile_policies]) {
+    if (!isPlainObject(src)) continue;
+    for (const [k, v] of Object.entries(src)) {
+      if (!isPlainObject(v)) continue;
+      mergedProfilePolicies[k] = {
+        ...(mergedProfilePolicies[k] || {}),
+        ...v,
+      };
+    }
+  }
   const merged = {
     ...baseObj,
     ...localObj,
@@ -203,6 +260,7 @@ function loadConfig({ browserOverride = "", userDataDirOverride = "" } = {}, env
       ...(isPlainObject(baseObj.session_colors) ? baseObj.session_colors : {}),
       ...(isPlainObject(localObj.session_colors) ? localObj.session_colors : {}),
     },
+    profile_policies: mergedProfilePolicies,
   };
 
   const browser = String(browserOverride || env.PW_CHROME_BROWSER || merged.browser || "chrome")
@@ -267,6 +325,16 @@ function loadConfig({ browserOverride = "", userDataDirOverride = "" } = {}, env
         ? parseBool(merged.allow_browser_state_mutation, "allow_browser_state_mutation")
         : false;
 
+  const deniedDomains =
+    env.PW_CHROME_DENIED_DOMAINS !== undefined
+      ? normalizeDomainRuleList(env.PW_CHROME_DENIED_DOMAINS)
+      : normalizeDomainRuleList(merged.denied_domains);
+
+  const allowedDomains =
+    env.PW_CHROME_ALLOWED_DOMAINS !== undefined
+      ? normalizeDomainRuleList(env.PW_CHROME_ALLOWED_DOMAINS)
+      : normalizeDomainRuleList(merged.allowed_domains);
+
   return {
     paths,
     browser,
@@ -280,8 +348,52 @@ function loadConfig({ browserOverride = "", userDataDirOverride = "" } = {}, env
     keepTtlMs,
     launchTimeoutMs,
     allowBrowserStateMutation,
+    deniedDomains,
+    allowedDomains,
+    profilePolicies: merged.profile_policies || {},
     sessionColors: merged.session_colors || {},
   };
+}
+
+export function resolveEffectiveDomainPolicy(cfg, profile, opts = {}) {
+  const denied = [...normalizeDomainRuleList(cfg?.deniedDomains)];
+  let allowed = normalizeDomainRuleList(cfg?.allowedDomains);
+
+  const profilePolicies = isPlainObject(cfg?.profilePolicies) ? cfg.profilePolicies : {};
+  const matchKeys = new Set(
+    [profile?.dir, profile?.name]
+      .map((s) => String(s || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const profAllowed = [];
+  for (const [k, pol] of Object.entries(profilePolicies)) {
+    if (!isPlainObject(pol) || !matchKeys.has(String(k).trim().toLowerCase())) continue;
+    denied.push(...normalizeDomainRuleList(pol.denied_domains ?? pol.deniedDomains));
+    profAllowed.push(...normalizeDomainRuleList(pol.allowed_domains ?? pol.allowedDomains));
+  }
+  if (profAllowed.length > 0) {
+    allowed = normalizeDomainRuleList(profAllowed);
+  }
+
+  const cliDenied = normalizeDomainRuleList(opts?.denyDomains ?? opts?.deniedDomains);
+  const cliAllowed = normalizeDomainRuleList(opts?.allowDomains ?? opts?.allowedDomains);
+  denied.push(...cliDenied);
+  if (cliAllowed.length > 0) {
+    allowed = cliAllowed;
+  }
+
+  return {
+    allowedDomains: normalizeDomainRuleList(allowed),
+    deniedDomains: normalizeDomainRuleList(denied),
+  };
+}
+
+function hasDomainPolicy(policy) {
+  return Boolean(
+    policy &&
+      ((Array.isArray(policy.allowedDomains) && policy.allowedDomains.length > 0) ||
+        (Array.isArray(policy.deniedDomains) && policy.deniedDomains.length > 0))
+  );
 }
 
 function resolveSessionTtlMs(cfg, opts, mode) {
@@ -364,6 +476,40 @@ const FLAG_DEFS = {
     names: ["--allow-browser-state-mutation"],
     apply: (o) => (o.allowBrowserStateMutation = true),
   },
+  followPopups: { names: ["--follow-popups"], apply: (o) => (o.followPopups = true) },
+  noFollowPopups: { names: ["--no-follow-popups"], apply: (o) => (o.followPopups = false) },
+  denyDomain: {
+    names: ["--deny-domain"],
+    value: true,
+    apply: (o, v) => o.denyDomains.push(...normalizeDomainRuleList(v)),
+  },
+  allowDomain: {
+    names: ["--allow-domain"],
+    value: true,
+    apply: (o, v) => o.allowDomains.push(...normalizeDomainRuleList(v)),
+  },
+  expectOrigin: { names: ["--expect-origin"], value: true, apply: (o, v) => (o.expectOrigin = v.trim()) },
+  expectUrl: { names: ["--expect-url"], value: true, apply: (o, v) => (o.expectUrl = v.trim()) },
+  interactive: { names: ["--interactive"], apply: (o) => (o.interactive = true) },
+  diff: { names: ["--diff"], apply: (o) => (o.diff = true) },
+  full: { names: ["--full"], apply: (o) => (o.full = true) },
+  depth: { names: ["--depth"], value: true, apply: (o, v) => (o.depth = parsePositiveInt(v, "--depth")) },
+  maxChars: { names: ["--max-chars"], value: true, apply: (o, v) => (o.maxChars = parsePositiveInt(v, "--max-chars")) },
+  output: { names: ["--output", "-o"], value: true, apply: (o, v) => (o.output = expandTilde(v)) },
+  jpeg: { names: ["--jpeg"], apply: (o) => (o.format = "jpeg") },
+  format: { names: ["--format"], value: true, apply: (o, v) => (o.format = parseScreenshotFormat(v)) },
+  quality: { names: ["--quality"], value: true, apply: (o, v) => (o.quality = parseRangeInt(v, 1, 100, "--quality")) },
+  scale: { names: ["--scale"], value: true, apply: (o, v) => (o.scale = parsePositiveFloat(v, "--scale", 1)) },
+  maxWidth: { names: ["--max-width"], value: true, apply: (o, v) => (o.maxWidth = parsePositiveInt(v, "--max-width")) },
+  region: { names: ["--region"], value: true, apply: (o, v) => (o.region = v.trim()) },
+  onlyErrors: { names: ["--only-errors"], apply: (o) => (o.onlyErrors = true) },
+  pattern: { names: ["--pattern"], value: true, apply: (o, v) => (o.pattern = v) },
+  clear: { names: ["--clear"], apply: (o) => (o.clear = true) },
+  urlPattern: { names: ["--url-pattern"], value: true, apply: (o, v) => (o.urlPattern = v) },
+  statusMin: { names: ["--status-min"], value: true, apply: (o, v) => (o.statusMin = parseNonNegInt(v, "--status-min")) },
+  failedOnly: { names: ["--failed-only"], apply: (o) => (o.failedOnly = true) },
+  steps: { names: ["--steps"], value: true, apply: (o, v) => (o.steps = v) },
+  file: { names: ["--file", "-f"], value: true, apply: (o, v) => (o.file = expandTilde(v)) },
   resume: { names: ["--resume"], apply: (o) => (o.resume = true) },
   deliverable: { names: ["--deliverable"], apply: (o) => (o.deliverable = true) },
   by: { names: ["--by"], value: true, apply: (o, v, n) => (o.extendByMs = parseDurationOpt(v, n)) },
@@ -390,6 +536,7 @@ const FLAG_DEFS = {
 const OPT_GROUPS = {
   browser: ["browser", "userDataDir"],
   profile: ["profile", "allowProtected", "noLaunch"],
+  guard: ["denyDomain", "allowDomain", "expectOrigin", "expectUrl"],
   session: [
     "session",
     "sharedSession",
@@ -402,6 +549,8 @@ const OPT_GROUPS = {
     "closeOnStop",
     "noTabGroup",
     "allowBrowserStateMutation",
+    "followPopups",
+    "noFollowPopups",
     "resume",
     "ttl",
     "tab",
@@ -435,6 +584,30 @@ function parseFlags(argv, allowedKeys, { runMode = false, usage = "" } = {}) {
     keepOpen: null,
     noTabGroup: false,
     allowBrowserStateMutation: null,
+    followPopups: null,
+    denyDomains: [],
+    allowDomains: [],
+    expectOrigin: "",
+    expectUrl: "",
+    interactive: false,
+    diff: false,
+    full: false,
+    depth: 0,
+    maxChars: 0,
+    output: "",
+    format: "",
+    quality: 0,
+    scale: null,
+    maxWidth: null,
+    region: "",
+    onlyErrors: false,
+    pattern: "",
+    clear: false,
+    urlPattern: "",
+    statusMin: null,
+    failedOnly: false,
+    steps: "",
+    file: "",
     resume: false,
     deliverable: false,
     extendByMs: null,
@@ -1057,6 +1230,7 @@ function buildLivePolicyPatch(opts, { isExisting = false } = {}) {
   const explicitTtl = opts.idleTimeoutMs !== null && opts.idleTimeoutMs !== undefined;
   const explicitLabel = Boolean(opts.hasExplicitLabel);
   const explicitFocus = Boolean(opts.handoff || opts.background === false);
+  const explicitFollowPopups = opts.followPopups !== null && opts.followPopups !== undefined;
 
   if (explicitBackground) {
     patch.background = Boolean(opts.background);
@@ -1075,6 +1249,10 @@ function buildLivePolicyPatch(opts, { isExisting = false } = {}) {
       patch.closeOnDisconnect = false;
       changed = true;
     }
+  }
+  if (explicitFollowPopups) {
+    patch.followPopups = Boolean(opts.followPopups);
+    changed = true;
   }
   if (explicitTtl) {
     patch.ttlMs = opts.idleTimeoutMs;
@@ -1106,10 +1284,18 @@ function buildSessionIntent(cfg, profile, opts) {
   const livePolicyPatch = buildLivePolicyPatch(opts, { isExisting });
   const hasExplicitPolicyChange = livePolicyPatch !== null;
   const allowBrowserStateMutation = Boolean(opts.allowBrowserStateMutation ?? cfg.allowBrowserStateMutation);
+  const followPopups = opts.followPopups !== null && opts.followPopups !== undefined ? Boolean(opts.followPopups) : null;
+  const domainPolicy = resolveEffectiveDomainPolicy(cfg, profile, opts);
+  const hasExplicitDomainOverride = Boolean(
+    (Array.isArray(opts.denyDomains) && opts.denyDomains.length > 0) ||
+      (Array.isArray(opts.allowDomains) && opts.allowDomains.length > 0)
+  );
+  const expectOrigin = String(opts.expectOrigin || "").trim();
+  const expectUrl = String(opts.expectUrl || "").trim();
   const resume = Boolean(opts.resume);
 
   // Optimistic session name allows a 1-subprocess, 0-bridge-RPC warm path in `pw-chrome run`
-  // when no explicit policy/focus/TTL/label mutation was requested.
+  // when no explicit policy/focus/TTL/label mutation or target guard was requested.
   let optimisticSession = "";
   if (!isExisting) {
     optimisticSession = opts.session || defaultSessionName(profile, { sharedSession: opts.sharedSession });
@@ -1136,6 +1322,11 @@ function buildSessionIntent(cfg, profile, opts) {
     label: opts.label || "",
     allowLaunch: opts.allowLaunch !== false,
     allowBrowserStateMutation,
+    followPopups,
+    domainPolicy,
+    hasExplicitDomainOverride,
+    expectOrigin,
+    expectUrl,
     resume,
     livePolicyPatch,
     hasExplicitPolicyChange,
@@ -1203,7 +1394,7 @@ async function ensureSession(
   const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: intent.allowLaunch });
 
   if (intent.isExisting) {
-    const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+    const proxyPayload = {
       tab: intent.tab,
       match: intent.tabMatch,
       session: intent.explicitSession,
@@ -1214,7 +1405,12 @@ async function ensureSession(
       downloadPath: path.join(cfg.paths.outputDir, "traces"),
       allowBrowserStateMutation: Boolean(intent.allowBrowserStateMutation),
       meta: buildCallerMeta({ label: intent.label, mode: "existing-tab", ttlMs: intent.ttlMs }),
-    });
+    };
+    if (intent.followPopups !== null) proxyPayload.followPopups = intent.followPopups;
+    if (hasDomainPolicy(intent.domainPolicy)) proxyPayload.domainPolicy = intent.domainPolicy;
+    if (intent.expectOrigin) proxyPayload.expectOrigin = intent.expectOrigin;
+    if (intent.expectUrl) proxyPayload.expectUrl = intent.expectUrl;
+    const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", proxyPayload);
     const cdpUrl = proxyCdpUrl(proxy);
     const session =
       proxy.session ||
@@ -1272,7 +1468,7 @@ async function ensureSession(
   if (!sessionIsOpen(cfg, session)) {
     await withAttachLock(cfg.paths.stateDir, { browser: cfg.browser, profileDir: profile.dir, session }, async () => {
       if (!sessionIsOpen(cfg, session)) {
-        const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+        const proxyPayload = {
           create: true,
           resume: Boolean(intent.resume),
           url: "about:blank",
@@ -1284,7 +1480,12 @@ async function ensureSession(
           downloadPath: path.join(cfg.paths.outputDir, "traces"),
           allowBrowserStateMutation: Boolean(intent.allowBrowserStateMutation),
           meta: buildCallerMeta({ label: intent.label, mode: intent.mode, ttlMs: intent.ttlMs }),
-        });
+        };
+        if (intent.followPopups !== null) proxyPayload.followPopups = intent.followPopups;
+        if (hasDomainPolicy(intent.domainPolicy)) proxyPayload.domainPolicy = intent.domainPolicy;
+        if (intent.expectOrigin) proxyPayload.expectOrigin = intent.expectOrigin;
+        if (intent.expectUrl) proxyPayload.expectUrl = intent.expectUrl;
+        const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", proxyPayload);
         cdpUrl = proxyCdpUrl(proxy);
         target = proxy.target;
         resumed = Boolean(proxy.resumed);
@@ -1307,22 +1508,21 @@ async function ensureSession(
     });
   }
 
-  if (!attachedNow && intent.hasExplicitPolicyChange) {
-    await syncLiveSessionPolicy(bridge, session, intent.livePolicyPatch);
-  }
-
-  if (!attachedNow && (queryLiveMode || needCdpUrl)) {
+  const needsWarmTargetCheck = Boolean(
+    intent.expectOrigin || intent.expectUrl || intent.hasExplicitDomainOverride
+  );
+  if (!attachedNow && (queryLiveMode || needCdpUrl || needsWarmTargetCheck)) {
     const liveRec = await fetchLiveSessionRecord(bridge, session);
     if (liveRec?.mode) {
       mode = normalizeSessionMode(liveRec.mode, intent.mode);
     } else if (session.startsWith("bridge-tab-")) {
       mode = "existing-tab";
     }
-    if (needCdpUrl && !cdpUrl) {
+    if ((needCdpUrl || needsWarmTargetCheck) && !cdpUrl) {
       const tabId = await resolveLiveSessionTabId(bridge, session, liveRec);
       if (Number.isFinite(tabId)) {
         const isExistingLive = isProtectedTabMode(mode);
-        const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+        const warmPayload = {
           tabId,
           session,
           mode,
@@ -1340,12 +1540,23 @@ async function ensureSession(
               : intent.tabGroup,
           downloadPath: path.join(cfg.paths.outputDir, "traces"),
           allowBrowserStateMutation: Boolean(intent.allowBrowserStateMutation),
-        });
+        };
+        if (intent.followPopups !== null) warmPayload.followPopups = intent.followPopups;
+        if (hasDomainPolicy(intent.domainPolicy)) warmPayload.domainPolicy = intent.domainPolicy;
+        if (intent.expectOrigin) warmPayload.expectOrigin = intent.expectOrigin;
+        if (intent.expectUrl) warmPayload.expectUrl = intent.expectUrl;
+        const proxy = await bridgeRpc(bridge, "POST", "/proxy-url", warmPayload);
         cdpUrl = proxyCdpUrl(proxy);
         if (proxy?.target) target = proxy.target;
         if (proxy?.mode) mode = normalizeSessionMode(proxy.mode, mode);
+      } else if (needsWarmTargetCheck) {
+        die(`cannot verify target/domain guard for warm session '${session}': no open tab found`);
       }
     }
+  }
+
+  if (!attachedNow && intent.hasExplicitPolicyChange) {
+    await syncLiveSessionPolicy(bridge, session, intent.livePolicyPatch);
   }
   return {
     session,
@@ -1509,9 +1720,13 @@ async function cmdProfiles(argv) {
 
 async function cmdAttach(argv) {
   if (argv.length === 0) die("usage: pw-chrome attach <profile|@default> [options]");
-  const opts = parseFlags(argv, [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, ...OPT_GROUPS.session], {
-    usage: "usage: pw-chrome attach <profile|@default> [--tab ID|IDX | --tab-match STR | --session NAME] [options]",
-  });
+  const opts = parseFlags(
+    argv,
+    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, ...OPT_GROUPS.session, ...OPT_GROUPS.guard],
+    {
+      usage: "usage: pw-chrome attach <profile|@default> [--tab ID|IDX | --tab-match STR | --session NAME] [options]",
+    }
+  );
   if (opts.help) return;
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
   requirePlaywrightCli(cfg);
@@ -1527,10 +1742,14 @@ async function cmdAttach(argv) {
 
 async function cmdRun(argv) {
   if (argv.length === 0) die("usage: pw-chrome run <profile|@default> [options] [--] <playwright-cli cmd...>");
-  const opts = parseFlags(argv, [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, ...OPT_GROUPS.session], {
-    runMode: true,
-    usage: "usage: pw-chrome run <profile|@default> [options] [--] <playwright-cli cmd...>",
-  });
+  const opts = parseFlags(
+    argv,
+    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, ...OPT_GROUPS.session, ...OPT_GROUPS.guard],
+    {
+      runMode: true,
+      usage: "usage: pw-chrome run <profile|@default> [options] [--] <playwright-cli cmd...>",
+    }
+  );
   if (opts.help) return;
   if (opts.commandArgs.length === 0) {
     die("usage: pw-chrome run <profile|@default> [options] [--] <playwright-cli cmd...>");
@@ -1546,9 +1765,15 @@ async function cmdRun(argv) {
   const intent = buildSessionIntent(cfg, profile, opts);
 
   // Optimistic warm fast-path: 1 playwright-cli subprocess & 0 bridge RPCs when session is open
-  // and no explicit policy/focus/TTL/label mutation flags were supplied.
+  // and no explicit policy/focus/TTL/label mutation or target guard was supplied.
   // On non-zero exit, verify sessionIsOpen() cleanly (no fragile error-string regex & zero double execution!).
-  if (intent.optimisticSession && !intent.hasExplicitPolicyChange) {
+  if (
+    intent.optimisticSession &&
+    !intent.hasExplicitPolicyChange &&
+    !intent.expectOrigin &&
+    !intent.expectUrl &&
+    !intent.hasExplicitDomainOverride
+  ) {
     const first = runPwCli(cfg, [`-s=${intent.optimisticSession}`, ...opts.commandArgs]);
     if (first.status === 0 || sessionIsOpen(cfg, intent.optimisticSession)) {
       if (first.stdout) process.stdout.write(first.stdout);
@@ -1565,9 +1790,13 @@ async function cmdRun(argv) {
 
 async function cmdEndpoint(argv) {
   if (argv.length === 0) die("usage: pw-chrome endpoint <profile|@default> [options] [--json]");
-  const opts = parseFlags(argv, [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, ...OPT_GROUPS.session, "json"], {
-    usage: "usage: pw-chrome endpoint <profile|@default> [options] [--json]",
-  });
+  const opts = parseFlags(
+    argv,
+    [...OPT_GROUPS.browser, ...OPT_GROUPS.profile, ...OPT_GROUPS.session, ...OPT_GROUPS.guard, "json"],
+    {
+      usage: "usage: pw-chrome endpoint <profile|@default> [options] [--json]",
+    }
+  );
   if (opts.help) return;
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
   requirePlaywrightCli(cfg);
@@ -1705,6 +1934,7 @@ async function cmdTabNew(argv) {
     [
       ...OPT_GROUPS.browser,
       ...OPT_GROUPS.profile,
+      ...OPT_GROUPS.guard,
       "url",
       "foreground",
       "background",
@@ -1719,17 +1949,25 @@ async function cmdTabNew(argv) {
     ],
     {
       usage:
-        "usage: pw-chrome tab-new [url] [--profile P] [--foreground] [--session NAME] [--keep-open | --close-on-stop] [--label TEXT] [--ttl DUR] [--json]",
+        "usage: pw-chrome tab-new [url] [--profile P] [--foreground] [--session NAME] [--keep-open | --close-on-stop] [--deny-domain RULE] [--allow-domain RULE] [--expect-origin URL] [--expect-url PAT] [--label TEXT] [--ttl DUR] [--json]",
     }
   );
   if (opts.help) return;
   const targetUrl = opts.url || opts.positionals[0] || "about:blank";
+  if (opts.expectOrigin || opts.expectUrl) {
+    const check = checkExpectedTarget(targetUrl, {
+      expectOrigin: opts.expectOrigin,
+      expectUrl: opts.expectUrl,
+    });
+    if (!check.ok) die(`TARGET_MISMATCH: ${check.reason}`);
+  }
   const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
   const profile = await resolveTargetProfile(opts.profileFlag, cfg, {
     allowProtected: opts.allowProtected,
     commandHint: "pw-chrome tab-new https://example.com --profile Work",
   });
   const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch });
+  const domainPolicy = resolveEffectiveDomainPolicy(cfg, profile, opts);
   const session = opts.session || "";
   const background = opts.background ?? cfg.background;
   const closeOnDisconnect = session ? opts.keepOpen === false : false;
@@ -1742,6 +1980,7 @@ async function cmdTabNew(argv) {
     color: opts.color || lookupSessionColor(profile, cfg),
     tabGroup: !opts.noTabGroup,
   };
+  if (hasDomainPolicy(domainPolicy)) body.domainPolicy = domainPolicy;
   if (session) {
     body.mode = mode;
     body.closeOnDisconnect = closeOnDisconnect;
@@ -1756,6 +1995,1119 @@ async function cmdTabNew(argv) {
   } else {
     console.log(`opened tab=${res.tabId} ${res.url}`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Direct-CDP Perception, Telemetry, Batch & Thin Local MCP Server (Phase 3)
+// ---------------------------------------------------------------------------
+
+async function mintDirectCdpTarget(cfg, opts, { allowCreate = true, commandHint = "pw-chrome snapshot Work" } = {}) {
+  const profile = await resolveTargetProfile(opts.profileFlag || opts.positionals?.[0], cfg, {
+    allowProtected: Boolean(opts.allowProtected),
+    commandHint,
+  });
+  const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch !== false });
+  const intent = buildSessionIntent(cfg, profile, opts);
+  const domainPolicy = intent.domainPolicy;
+
+  const commonExtras = { ephemeral: true };
+  if (hasDomainPolicy(domainPolicy)) commonExtras.domainPolicy = domainPolicy;
+  if (intent.expectOrigin) commonExtras.expectOrigin = intent.expectOrigin;
+  if (intent.expectUrl) commonExtras.expectUrl = intent.expectUrl;
+  if (intent.followPopups !== null) commonExtras.followPopups = intent.followPopups;
+
+  let proxy;
+  if (intent.isExisting || opts.explicitMode === "existing-tab") {
+    let tabSelector = intent.tab;
+    let tabMatchSelector = intent.tabMatch;
+    if (!tabSelector && !tabMatchSelector) {
+      const tabsRes = await bridgeRpc(bridge, "GET", "/tabs");
+      const tabs = Array.isArray(tabsRes?.tabs) ? tabsRes.tabs : [];
+      const activeTab = tabs.find((t) => t.active) || tabs[0] || null;
+      if (!activeTab) {
+        die(`no open tabs found in profile '${profile.name}' (${profile.dir})`);
+      }
+      tabSelector = String(activeTab.tabId);
+    }
+    proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+      tab: tabSelector,
+      match: tabMatchSelector,
+      session: intent.explicitSession,
+      sessionBase: profileSessionBase(profile),
+      conversationScope: intent.sharedSession ? "" : conversationScopeId(),
+      background: intent.background,
+      preserveExistingPolicy: true,
+      downloadPath: path.join(cfg.paths.outputDir, "traces"),
+      allowBrowserStateMutation: Boolean(intent.allowBrowserStateMutation),
+      meta: buildCallerMeta({ label: intent.label, mode: "existing-tab", ttlMs: intent.ttlMs }),
+      ...commonExtras,
+    });
+  } else {
+    const requestedSession = intent.explicitSession || "";
+    const candidateSession = requestedSession || defaultSessionName(profile, { sharedSession: intent.sharedSession });
+    const liveRec = await fetchLiveSessionRecord(bridge, candidateSession);
+    const liveTabId = liveRec ? await resolveLiveSessionTabId(bridge, candidateSession, liveRec) : null;
+
+    if (liveRec && Number.isFinite(liveTabId)) {
+      const liveMode = normalizeSessionMode(liveRec.mode, intent.mode);
+      const isExistingLive = isProtectedTabMode(liveMode);
+      proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+        tabId: liveTabId,
+        session: candidateSession,
+        mode: liveMode,
+        closeOnDisconnect: isExistingLive
+          ? false
+          : typeof liveRec.closeOnDisconnect === "boolean"
+            ? liveRec.closeOnDisconnect
+            : liveMode === "temp-group",
+        background: typeof liveRec.background === "boolean" ? liveRec.background : intent.background,
+        color: liveRec.color || intent.color,
+        tabGroup: isExistingLive
+          ? false
+          : typeof liveRec.tabGroup === "boolean"
+            ? liveRec.tabGroup
+            : intent.tabGroup,
+        downloadPath: path.join(cfg.paths.outputDir, "traces"),
+        allowBrowserStateMutation: Boolean(intent.allowBrowserStateMutation),
+        ...commonExtras,
+      });
+    } else if (allowCreate && (requestedSession || opts.url || intent.resume)) {
+      proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+        create: true,
+        resume: Boolean(intent.resume),
+        url: opts.url || "about:blank",
+        session: candidateSession,
+        color: intent.color,
+        tabGroup: intent.tabGroup,
+        background: intent.background,
+        closeOnDisconnect: intent.closeOnDisconnect,
+        downloadPath: path.join(cfg.paths.outputDir, "traces"),
+        allowBrowserStateMutation: Boolean(intent.allowBrowserStateMutation),
+        meta: buildCallerMeta({ label: intent.label, mode: intent.mode, ttlMs: intent.ttlMs }),
+        ...commonExtras,
+      });
+    } else if (requestedSession) {
+      die(`live session '${requestedSession}' not found (pass --url or open the session first, or omit --session to target the active tab)`);
+    } else {
+      const tabsRes = await bridgeRpc(bridge, "GET", "/tabs");
+      const tabs = Array.isArray(tabsRes?.tabs) ? tabsRes.tabs : [];
+      const activeTab = tabs.find((t) => t.active) || tabs[0] || null;
+      if (!activeTab) {
+        die(`no open tabs found in profile '${profile.name}' (${profile.dir})`);
+      }
+      proxy = await bridgeRpc(bridge, "POST", "/proxy-url", {
+        tab: String(activeTab.tabId),
+        session: "",
+        background: intent.background,
+        preserveExistingPolicy: true,
+        downloadPath: path.join(cfg.paths.outputDir, "traces"),
+        allowBrowserStateMutation: Boolean(intent.allowBrowserStateMutation),
+        ...commonExtras,
+      });
+    }
+  }
+
+  const cdpUrl = proxyCdpUrl(proxy);
+  const tabId = Number(proxy?.tabId ?? proxy?.target?.tabId);
+  const session = String(proxy?.session || "");
+  const cacheKey = `${cfg.browser}:${profile.dir}:${session || `tab-${tabId}`}:${tabId}`;
+  return {
+    bridge,
+    profile,
+    tabId,
+    session,
+    mode: normalizeSessionMode(proxy?.mode, intent.mode),
+    cdpUrl,
+    target: proxy?.target || null,
+    created: Boolean(proxy?.created),
+    resumed: Boolean(proxy?.resumed),
+    cacheKey,
+    domainPolicy,
+  };
+}
+
+async function resolveTelemetryTarget(cfg, opts, { commandHint = "pw-chrome console Work" } = {}) {
+  const profile = await resolveTargetProfile(opts.profileFlag || opts.positionals?.[0], cfg, {
+    allowProtected: Boolean(opts.allowProtected),
+    commandHint,
+  });
+  const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch !== false });
+
+  if (opts.tab || opts.tabMatch) {
+    const tabsRes = await bridgeRpc(bridge, "GET", "/tabs");
+    const tabs = Array.isArray(tabsRes?.tabs) ? tabsRes.tabs : [];
+    const target = resolveBridgeTarget(tabs, { tab: opts.tab, match: opts.tabMatch });
+    return {
+      bridge,
+      profile,
+      tabId: Number(target.tabId),
+      session: opts.session || target.ownedBySession || "",
+      attached: Boolean(target.attached),
+    };
+  }
+
+  const candidateSession = opts.session || defaultSessionName(profile, { sharedSession: Boolean(opts.sharedSession) });
+  const liveRec = await fetchLiveSessionRecord(bridge, candidateSession);
+  if (liveRec) {
+    const tabId = await resolveLiveSessionTabId(bridge, candidateSession, liveRec);
+    if (Number.isFinite(tabId)) {
+      const attached = Array.isArray(liveRec.tabs)
+        ? liveRec.tabs.some((t) => Number(t.tabId) === tabId && t.attached)
+        : Number(liveRec.attachedCount || 0) > 0;
+      return { bridge, profile, tabId, session: candidateSession, attached };
+    }
+  }
+  if (opts.session) {
+    die(`live session '${opts.session}' not found (run 'pw-chrome sessions' to list active sessions)`);
+  }
+
+  const tabsRes = await bridgeRpc(bridge, "GET", "/tabs");
+  const tabs = Array.isArray(tabsRes?.tabs) ? tabsRes.tabs : [];
+  const chosen = tabs.find((t) => t.attached) || tabs.find((t) => t.active) || tabs[0] || null;
+  if (!chosen) {
+    die(`no open tabs found in profile '${profile.name}' (${profile.dir})`);
+  }
+  return {
+    bridge,
+    profile,
+    tabId: Number(chosen.tabId),
+    session: chosen.ownedBySession || "",
+    attached: Boolean(chosen.attached),
+  };
+}
+
+async function cmdSnapshot(argv) {
+  const opts = parseFlags(
+    argv,
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      ...OPT_GROUPS.session,
+      ...OPT_GROUPS.guard,
+      "url",
+      "interactive",
+      "diff",
+      "full",
+      "depth",
+      "maxChars",
+      "json",
+    ],
+    {
+      usage:
+        "usage: pw-chrome snapshot [profile] [--session NAME | --tab ID|IDX | --tab-match STR] [--interactive] [--diff] [--full] [--depth N] [--max-chars N] [--expect-origin URL] [--expect-url PAT] [--json]",
+    }
+  );
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const target = await mintDirectCdpTarget(cfg, opts, {
+    allowCreate: Boolean(opts.url),
+    commandHint: "pw-chrome snapshot Work",
+  });
+  const { captureAriaSnapshot } = await import("./lib/cdp-tools.mjs");
+  const res = await captureAriaSnapshot(target.cdpUrl, {
+    interactive: opts.interactive,
+    depth: opts.depth || 15,
+    maxChars: opts.maxChars || 30000,
+    diff: opts.diff,
+    full: opts.full,
+    cacheKey: target.cacheKey,
+    stateDir: cfg.paths.stateDir,
+    expectOrigin: opts.expectOrigin,
+    expectUrl: opts.expectUrl,
+  });
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ...res,
+          tab_id: target.tabId,
+          session: target.session,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  process.stdout.write(res.text.endsWith("\n") ? res.text : `${res.text}\n`);
+}
+
+async function cmdText(argv) {
+  const opts = parseFlags(
+    argv,
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      ...OPT_GROUPS.session,
+      ...OPT_GROUPS.guard,
+      "url",
+      "maxChars",
+      "json",
+    ],
+    {
+      usage:
+        "usage: pw-chrome text [profile] [--session NAME | --tab ID|IDX | --tab-match STR] [--max-chars N] [--expect-origin URL] [--expect-url PAT] [--json]",
+    }
+  );
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const target = await mintDirectCdpTarget(cfg, opts, {
+    allowCreate: Boolean(opts.url),
+    commandHint: "pw-chrome text Work",
+  });
+  const { extractPageText } = await import("./lib/cdp-tools.mjs");
+  const res = await extractPageText(target.cdpUrl, {
+    maxChars: opts.maxChars || 30000,
+    expectOrigin: opts.expectOrigin,
+    expectUrl: opts.expectUrl,
+  });
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ...res,
+          tab_id: target.tabId,
+          session: target.session,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  const out = `URL: ${res.url}\nTitle: ${res.title}\n\n${res.text}`;
+  process.stdout.write(out.endsWith("\n") ? out : `${out}\n`);
+}
+
+async function cmdScreenshot(argv) {
+  const opts = parseFlags(
+    argv,
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      ...OPT_GROUPS.session,
+      ...OPT_GROUPS.guard,
+      "url",
+      "output",
+      "jpeg",
+      "format",
+      "quality",
+      "scale",
+      "maxWidth",
+      "region",
+      "json",
+    ],
+    {
+      usage:
+        "usage: pw-chrome screenshot [profile] [--session NAME | --tab ID|IDX | --tab-match STR] [--output PATH] [--jpeg | --format png|jpeg|webp] [--quality N] [--scale F] [--max-width N] [--region x,y,w,h] [--expect-origin URL] [--expect-url PAT] [--json]",
+    }
+  );
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const target = await mintDirectCdpTarget(cfg, opts, {
+    allowCreate: Boolean(opts.url),
+    commandHint: "pw-chrome screenshot Work --jpeg --max-width 1024",
+  });
+  const format = opts.format || "png";
+  const ext = format === "jpeg" ? "jpg" : format;
+  const outputPath =
+    opts.output ||
+    (!opts.json ? path.join(cfg.paths.outputDir, `screenshot-${target.tabId}-${Date.now()}.${ext}`) : "");
+  const { captureSmartScreenshot } = await import("./lib/cdp-tools.mjs");
+  const res = await captureSmartScreenshot(target.cdpUrl, {
+    format,
+    quality: opts.quality || 80,
+    scale: opts.scale,
+    maxWidth: opts.maxWidth,
+    region: opts.region || null,
+    outputPath,
+    expectOrigin: opts.expectOrigin,
+    expectUrl: opts.expectUrl,
+  });
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ...res,
+          tab_id: target.tabId,
+          session: target.session,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(
+    `saved screenshot (${res.format}, ${res.bytes} bytes, scale=${res.scale}, viewport=${res.viewport?.width || 0}x${res.viewport?.height || 0}) -> ${res.path}`
+  );
+}
+
+async function cmdConsole(argv) {
+  const opts = parseFlags(
+    argv,
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      "session",
+      "sharedSession",
+      "tab",
+      "tabMatch",
+      "onlyErrors",
+      "pattern",
+      "clear",
+      "limit",
+      "json",
+    ],
+    {
+      usage:
+        "usage: pw-chrome console [profile] [--session NAME | --tab ID|IDX | --tab-match STR] [--only-errors] [--pattern RE] [--clear] [--limit N] [--json]",
+    }
+  );
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const target = await resolveTelemetryTarget(cfg, opts, { commandHint: "pw-chrome console Work" });
+  const res = await bridgeRpc(target.bridge, "POST", "/telemetry/console", {
+    tabId: target.tabId,
+    session: target.session,
+    onlyErrors: opts.onlyErrors,
+    pattern: opts.pattern,
+    clear: opts.clear,
+    limit: opts.limit || 100,
+    enableCapture: true,
+  });
+  const isAttached = typeof res.attached === "boolean" ? res.attached : target.attached;
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ...res,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+          attached: isAttached,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  const entries = Array.isArray(res.entries) ? res.entries : [];
+  if (entries.length === 0) {
+    console.log(
+      isAttached
+        ? `(no console entries for tab=${res.tabId}; capture enabled)`
+        : `(no console entries for tab=${res.tabId}; tab is not currently attached — run/attach a session or batch to capture live events)`
+    );
+    return;
+  }
+  for (const e of entries) {
+    const loc = e.url ? ` (${e.url}${e.lineNumber ? `:${e.lineNumber}` : ""})` : "";
+    console.log(`[${String(e.level || "log").toUpperCase()}] ${e.text}${loc}`);
+  }
+  if (res.truncated) {
+    console.error(`(showing ${entries.length} of ${res.total} console entries)`);
+  }
+}
+
+async function cmdNetwork(argv) {
+  const opts = parseFlags(
+    argv,
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      "session",
+      "sharedSession",
+      "tab",
+      "tabMatch",
+      "urlPattern",
+      "statusMin",
+      "failedOnly",
+      "clear",
+      "limit",
+      "json",
+    ],
+    {
+      usage:
+        "usage: pw-chrome network [profile] [--session NAME | --tab ID|IDX | --tab-match STR] [--url-pattern RE] [--status-min N] [--failed-only] [--clear] [--limit N] [--json]",
+    }
+  );
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const target = await resolveTelemetryTarget(cfg, opts, { commandHint: "pw-chrome network Work" });
+  const res = await bridgeRpc(target.bridge, "POST", "/telemetry/network", {
+    tabId: target.tabId,
+    session: target.session,
+    urlPattern: opts.urlPattern,
+    statusMin: opts.statusMin,
+    failedOnly: opts.failedOnly,
+    clear: opts.clear,
+    limit: opts.limit || 100,
+    enableCapture: true,
+  });
+  const isAttached = typeof res.attached === "boolean" ? res.attached : target.attached;
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ...res,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+          attached: isAttached,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  const entries = Array.isArray(res.entries) ? res.entries : [];
+  if (entries.length === 0) {
+    console.log(
+      isAttached
+        ? `(no network entries for tab=${res.tabId}; capture enabled)`
+        : `(no network entries for tab=${res.tabId}; tab is not currently attached — run/attach a session or batch to capture live events)`
+    );
+    return;
+  }
+  const rows = [
+    ["STATUS", "METHOD", "TYPE", "URL"],
+    ...entries.map((e) => [
+      e.failed ? `ERR(${e.errorText || "failed"})` : e.status != null ? String(e.status) : "pending",
+      String(e.method || "GET"),
+      String(e.resourceType || "-"),
+      String(e.url || ""),
+    ]),
+  ];
+  console.log(formatTable(rows));
+  if (res.truncated) {
+    console.error(`(showing ${entries.length} of ${res.total} network entries)`);
+  }
+}
+
+function makeBatchTelemetryFetcher(target) {
+  return async (kind, params = {}) => {
+    if (kind === "network") {
+      const statusMinRaw = params.statusMin ?? params.status_min;
+      return await bridgeRpc(target.bridge, "POST", "/telemetry/network", {
+        tabId: target.tabId,
+        session: target.session,
+        urlPattern: String(params.urlPattern ?? params.url_pattern ?? ""),
+        statusMin: statusMinRaw !== undefined && statusMinRaw !== null && statusMinRaw !== "" ? Number(statusMinRaw) : null,
+        failedOnly: Boolean(params.failedOnly ?? params.failed_only),
+        clear: Boolean(params.clear),
+        limit: Number(params.limit) > 0 ? Number(params.limit) : 100,
+        enableCapture: true,
+      });
+    }
+    return await bridgeRpc(target.bridge, "POST", "/telemetry/console", {
+      tabId: target.tabId,
+      session: target.session,
+      onlyErrors: Boolean(params.onlyErrors ?? params.only_errors),
+      pattern: String(params.pattern || ""),
+      clear: Boolean(params.clear),
+      limit: Number(params.limit) > 0 ? Number(params.limit) : 100,
+      enableCapture: true,
+    });
+  };
+}
+
+async function cmdBatch(argv) {
+  const opts = parseFlags(
+    argv,
+    [
+      ...OPT_GROUPS.browser,
+      ...OPT_GROUPS.profile,
+      ...OPT_GROUPS.session,
+      ...OPT_GROUPS.guard,
+      "url",
+      "steps",
+      "file",
+      "json",
+    ],
+    {
+      usage:
+        "usage: pw-chrome batch [profile] [--session NAME | --tab ID|IDX | --tab-match STR] (--steps JSON | --file PATH) [--expect-origin URL] [--expect-url PAT] [--json]",
+    }
+  );
+  if (opts.help) return;
+  if (opts.steps && opts.file) die("cannot combine --steps and --file");
+  if (!opts.steps && !opts.file) die("batch requires --steps JSON or --file PATH");
+
+  let rawJson = opts.steps;
+  if (opts.file) {
+    try {
+      rawJson = fs.readFileSync(opts.file, "utf8");
+    } catch (err) {
+      die(`cannot read batch file ${opts.file}: ${err.message}`);
+    }
+  }
+  let steps;
+  try {
+    steps = JSON.parse(rawJson);
+  } catch (err) {
+    die(`invalid JSON in batch steps: ${err.message}`);
+  }
+  if (!Array.isArray(steps) || steps.length === 0) {
+    die("batch steps must be a non-empty JSON array");
+  }
+
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const target = await mintDirectCdpTarget(cfg, opts, {
+    allowCreate: Boolean(opts.session || opts.url || opts.resume),
+    commandHint: "pw-chrome batch Work --steps '[{\"op\":\"snapshot\"}]'",
+  });
+  const telemetryFetcher = makeBatchTelemetryFetcher(target);
+  const { runCdpBatch } = await import("./lib/cdp-tools.mjs");
+  const res = await runCdpBatch(target.cdpUrl, {
+    steps,
+    expectOrigin: opts.expectOrigin,
+    expectUrl: opts.expectUrl,
+    domainPolicy: target.domainPolicy,
+    stateDir: cfg.paths.stateDir,
+    cacheKey: target.cacheKey,
+    telemetryFetcher,
+  });
+  if (!res.ok) process.exitCode = 1;
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ...res,
+          tab_id: target.tabId,
+          session: target.session,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(`batch: ${res.completed}/${res.total} steps ${res.ok ? "ok" : "failed"} (${res.url || ""})`);
+  for (const s of res.steps || []) {
+    const status = s.ok === false ? `FAIL: ${s.error || "error"}` : "ok";
+    console.log(`  [${s.index}] ${s.op}: ${status}`);
+    if (s.text && (s.op === "snapshot" || s.op === "text")) {
+      console.log(s.text);
+    }
+  }
+  if (!res.ok && res.error) {
+    console.error(`pw-chrome: batch stopped: ${res.error}`);
+  }
+}
+
+function mcpNormalizeOpts(args = {}, defaults = {}) {
+  const allowProtected =
+    args.allowProtected !== undefined
+      ? Boolean(args.allowProtected)
+      : args.allow_protected !== undefined
+        ? Boolean(args.allow_protected)
+        : Boolean(defaults.allowProtected);
+  let explicitMode = "";
+  if (args.mode !== undefined && args.mode !== null && String(args.mode).trim() !== "") {
+    const rawMode = String(args.mode).trim().toLowerCase();
+    if (!["temp-group", "keep-open", "existing-tab"].includes(rawMode)) {
+      die(`invalid mode '${args.mode}' (expected: temp-group, keep-open, existing-tab)`);
+    }
+    explicitMode = rawMode;
+  }
+  const foreground = args.foreground === true || args.focus === true;
+  const handoff = args.handoff === true;
+  const background =
+    handoff || foreground
+      ? false
+      : args.background !== undefined
+        ? Boolean(args.background)
+        : null;
+  let keepOpen =
+    handoff
+      ? true
+      : args.keepOpen !== undefined
+        ? Boolean(args.keepOpen)
+        : args.keep_open !== undefined
+          ? Boolean(args.keep_open)
+          : args.closeOnStop === true || args.close_on_stop === true
+            ? false
+            : null;
+  if (keepOpen === null) {
+    if (explicitMode === "keep-open") keepOpen = true;
+    else if (explicitMode === "temp-group") keepOpen = false;
+  }
+  const ttlRaw = args.ttl ?? args.ttlMs ?? args.ttl_ms;
+  const idleTimeoutMs =
+    ttlRaw !== undefined && ttlRaw !== null && ttlRaw !== "" ? parseDurationOpt(ttlRaw, "ttl") : null;
+  const labelRaw = args.label;
+  const hasExplicitLabel = typeof labelRaw === "string";
+  const followPopupsRaw = args.followPopups ?? args.follow_popups;
+  return {
+    browser: String(args.browser || defaults.browser || ""),
+    userDataDir: String(args.userDataDir || args.user_data_dir || defaults.userDataDir || ""),
+    profileFlag: String(args.profile || ""),
+    positionals: [],
+    allowProtected,
+    allowLaunch: args.noLaunch === true || args.no_launch === true || args.allowLaunch === false ? false : true,
+    sharedSession: Boolean(args.sharedSession ?? args.shared_session),
+    session: String(args.session || ""),
+    explicitMode,
+    color: args.color ? parseColorOpt(args.color) : "",
+    label: hasExplicitLabel ? labelRaw.trim() : "",
+    hasExplicitLabel,
+    handoff,
+    background,
+    keepOpen,
+    noTabGroup: Boolean(args.noTabGroup ?? args.no_tab_group),
+    allowBrowserStateMutation:
+      args.allowBrowserStateMutation !== undefined
+        ? Boolean(args.allowBrowserStateMutation)
+        : args.allow_browser_state_mutation !== undefined
+          ? Boolean(args.allow_browser_state_mutation)
+          : null,
+    followPopups: followPopupsRaw !== undefined && followPopupsRaw !== null ? Boolean(followPopupsRaw) : null,
+    denyDomains: normalizeDomainRuleList(args.denyDomains ?? args.deniedDomains ?? args.deny_domains ?? args.denied_domains),
+    allowDomains: normalizeDomainRuleList(args.allowDomains ?? args.allowedDomains ?? args.allow_domains ?? args.allowed_domains),
+    expectOrigin: String(args.expectOrigin ?? args.expect_origin ?? "").trim(),
+    expectUrl: String(args.expectUrl ?? args.expect_url ?? "").trim(),
+    resume: Boolean(args.resume),
+    idleTimeoutMs,
+    tab: args.tab !== undefined && args.tab !== null ? String(args.tab) : args.tabId !== undefined && args.tabId !== null ? String(args.tabId) : "",
+    tabMatch: String(args.tabMatch ?? args.tab_match ?? ""),
+    url: String(args.url || ""),
+  };
+}
+
+export function createMcpToolsImpl(defaults = {}) {
+  const cfgFor = (args = {}) =>
+    loadConfig({
+      browserOverride: args.browser || defaults.browser || "",
+      userDataDirOverride: args.userDataDir || args.user_data_dir || defaults.userDataDir || "",
+    });
+
+  return {
+    async profiles(args = {}) {
+      const cfg = cfgFor(args);
+      const profiles = readChromeProfiles(cfg);
+      const liveBridges = await listLiveBridges(cfg.paths.stateDir, bridgeFilterOpts(cfg));
+      const openNames = new Set(
+        (listOpenSessions(cfg).browsers || []).filter((b) => b.status === "open").map((b) => b.name)
+      );
+      return {
+        ok: true,
+        browser: cfg.browser,
+        profiles: buildProfileSummaries(cfg, profiles, liveBridges, {
+          sharedSession: Boolean(args.sharedSession ?? args.shared_session),
+          openNames,
+        }),
+      };
+    },
+
+    async tabs(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const profile = await resolveTargetProfile(opts.profileFlag, cfg, {
+        allowProtected: opts.allowProtected,
+        commandHint: "pw_chrome_tabs",
+      });
+      const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch });
+      const qs = new URLSearchParams();
+      if (args.match) qs.set("match", String(args.match));
+      if (args.url) qs.set("url", String(args.url));
+      if (args.title) qs.set("title", String(args.title));
+      if (args.context) qs.set("context", String(args.context));
+      if (args.group) qs.set("group", String(args.group));
+      if (Number(args.limit) > 0) qs.set("limit", String(Number(args.limit)));
+      if (args.fullUrls || args.full_urls || args.keepQuery || args.keep_query) qs.set("keepQuery", "1");
+      return await bridgeRpc(bridge, "GET", `/tabs?${qs.toString()}`);
+    },
+
+    async open(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      if (opts.tab || opts.tabMatch || opts.resume || opts.explicitMode === "existing-tab") {
+        const target = await mintDirectCdpTarget(cfg, opts, {
+          allowCreate: opts.explicitMode !== "existing-tab",
+          commandHint: "pw_chrome_open",
+        });
+        return {
+          ok: true,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+          session: target.session,
+          tab_id: target.tabId,
+          mode: target.mode,
+          created: target.created,
+          resumed: target.resumed,
+          target: target.target,
+        };
+      }
+
+      const profile = await resolveTargetProfile(opts.profileFlag, cfg, {
+        allowProtected: opts.allowProtected,
+        commandHint: "pw_chrome_open",
+      });
+      const intent = buildSessionIntent(cfg, profile, opts);
+      const requestedUrl = opts.url || "about:blank";
+      if ((intent.expectOrigin || intent.expectUrl) && opts.url) {
+        const check = checkExpectedTarget(requestedUrl, {
+          expectOrigin: intent.expectOrigin,
+          expectUrl: intent.expectUrl,
+        });
+        if (!check.ok) die(`TARGET_MISMATCH: ${check.reason}`);
+      }
+
+      const wantsSession = Boolean(
+        opts.session ||
+          opts.explicitMode ||
+          opts.handoff ||
+          opts.hasExplicitLabel ||
+          opts.idleTimeoutMs !== null ||
+          opts.keepOpen !== null
+      );
+      if (wantsSession) {
+        const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch });
+        const candidateSession =
+          intent.explicitSession || defaultSessionName(profile, { sharedSession: intent.sharedSession });
+        const liveRec = await fetchLiveSessionRecord(bridge, candidateSession);
+        if (liveRec && opts.url) {
+          if (isProtectedTabMode(liveRec.mode)) {
+            die(`refusing to create tab under existing-tab session '${candidateSession}'`);
+          }
+          const nextCloseOnDisconnect =
+            opts.handoff || opts.keepOpen !== null
+              ? intent.closeOnDisconnect
+              : typeof liveRec.closeOnDisconnect === "boolean"
+                ? liveRec.closeOnDisconnect
+                : intent.closeOnDisconnect;
+          const nextBackground =
+            opts.handoff || opts.background !== null
+              ? intent.background
+              : typeof liveRec.background === "boolean"
+                ? liveRec.background
+                : intent.background;
+          const body = {
+            url: requestedUrl,
+            active: nextBackground === false,
+            session: candidateSession,
+            mode: normalizeSessionMode(
+              opts.handoff || opts.keepOpen !== null ? intent.mode : liveRec.mode,
+              intent.mode
+            ),
+            closeOnDisconnect: nextCloseOnDisconnect,
+            background: nextBackground,
+            color: liveRec.color || intent.color,
+            tabGroup: typeof liveRec.tabGroup === "boolean" ? liveRec.tabGroup : intent.tabGroup,
+          };
+          if (opts.hasExplicitLabel) body.label = opts.label;
+          if (opts.idleTimeoutMs !== null) body.ttlMs = opts.idleTimeoutMs;
+          if (hasDomainPolicy(intent.domainPolicy)) body.domainPolicy = intent.domainPolicy;
+          const res = await bridgeRpc(bridge, "POST", "/new", body);
+          if (intent.hasExplicitPolicyChange) {
+            await syncLiveSessionPolicy(bridge, candidateSession, intent.livePolicyPatch).catch(() => {});
+          }
+          return {
+            ok: true,
+            profile_dir: profile.dir,
+            profile_name: profile.name,
+            session: candidateSession,
+            tab_id: res.tabId,
+            mode: res.mode || body.mode,
+            url: res.url,
+            group_id: res.groupId ?? null,
+            created: true,
+          };
+        }
+        const target = await mintDirectCdpTarget(
+          cfg,
+          { ...opts, session: candidateSession },
+          { allowCreate: true, commandHint: "pw_chrome_open" }
+        );
+        return {
+          ok: true,
+          profile_dir: target.profile.dir,
+          profile_name: target.profile.name,
+          session: target.session,
+          tab_id: target.tabId,
+          mode: target.mode,
+          created: target.created,
+          resumed: target.resumed,
+          target: target.target,
+        };
+      }
+
+      const bridge = await ensureProfileBridge(cfg, profile, { allowLaunch: opts.allowLaunch });
+      const body = {
+        url: requestedUrl,
+        active: intent.background === false,
+        session: "",
+        color: intent.color,
+        tabGroup: intent.tabGroup,
+      };
+      if (hasDomainPolicy(intent.domainPolicy)) body.domainPolicy = intent.domainPolicy;
+      const res = await bridgeRpc(bridge, "POST", "/new", body);
+      return {
+        ok: true,
+        profile_dir: profile.dir,
+        profile_name: profile.name,
+        tab_id: res.tabId,
+        url: res.url,
+        group_id: res.groupId ?? null,
+        created: true,
+      };
+    },
+
+    async snapshot(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const target = await mintDirectCdpTarget(cfg, opts, {
+        allowCreate: Boolean(opts.url),
+        commandHint: "pw_chrome_snapshot",
+      });
+      const { captureAriaSnapshot } = await import("./lib/cdp-tools.mjs");
+      const res = await captureAriaSnapshot(target.cdpUrl, {
+        interactive: Boolean(args.interactive),
+        depth: Number(args.depth) > 0 ? Number(args.depth) : 15,
+        maxChars: Number(args.maxChars ?? args.max_chars) > 0 ? Number(args.maxChars ?? args.max_chars) : 30000,
+        diff: Boolean(args.diff),
+        full: Boolean(args.full),
+        cacheKey: target.cacheKey,
+        stateDir: cfg.paths.stateDir,
+        expectOrigin: opts.expectOrigin,
+        expectUrl: opts.expectUrl,
+      });
+      return {
+        ...res,
+        tab_id: target.tabId,
+        session: target.session,
+        profile_dir: target.profile.dir,
+        profile_name: target.profile.name,
+      };
+    },
+
+    async text(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const target = await mintDirectCdpTarget(cfg, opts, {
+        allowCreate: Boolean(opts.url),
+        commandHint: "pw_chrome_text",
+      });
+      const { extractPageText } = await import("./lib/cdp-tools.mjs");
+      const res = await extractPageText(target.cdpUrl, {
+        maxChars: Number(args.maxChars ?? args.max_chars) > 0 ? Number(args.maxChars ?? args.max_chars) : 30000,
+        expectOrigin: opts.expectOrigin,
+        expectUrl: opts.expectUrl,
+      });
+      return {
+        ...res,
+        tab_id: target.tabId,
+        session: target.session,
+        profile_dir: target.profile.dir,
+        profile_name: target.profile.name,
+      };
+    },
+
+    async screenshot(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const target = await mintDirectCdpTarget(cfg, opts, {
+        allowCreate: Boolean(opts.url),
+        commandHint: "pw_chrome_screenshot",
+      });
+      const format = args.jpeg ? "jpeg" : args.format ? parseScreenshotFormat(args.format) : "png";
+      const outputRaw = args.outputPath ?? args.output_path ?? args.output ?? "";
+      const { captureSmartScreenshot } = await import("./lib/cdp-tools.mjs");
+      const res = await captureSmartScreenshot(target.cdpUrl, {
+        format,
+        quality: Number(args.quality) > 0 ? Number(args.quality) : 80,
+        scale: args.scale !== undefined && args.scale !== null ? Number(args.scale) : null,
+        maxWidth:
+          args.maxWidth !== undefined && args.maxWidth !== null
+            ? Number(args.maxWidth)
+            : args.max_width !== undefined && args.max_width !== null
+              ? Number(args.max_width)
+              : null,
+        region: args.region || null,
+        outputPath: outputRaw ? expandTilde(String(outputRaw)) : "",
+        expectOrigin: opts.expectOrigin,
+        expectUrl: opts.expectUrl,
+      });
+      return {
+        ...res,
+        tab_id: target.tabId,
+        session: target.session,
+        profile_dir: target.profile.dir,
+        profile_name: target.profile.name,
+      };
+    },
+
+    async batch(args = {}) {
+      if (!Array.isArray(args.steps) || args.steps.length === 0) {
+        die("batch requires a non-empty 'steps' array");
+      }
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const target = await mintDirectCdpTarget(cfg, opts, {
+        allowCreate: Boolean(opts.session || opts.url || opts.resume),
+        commandHint: "pw_chrome_batch",
+      });
+      const telemetryFetcher = makeBatchTelemetryFetcher(target);
+      const { runCdpBatch } = await import("./lib/cdp-tools.mjs");
+      const res = await runCdpBatch(target.cdpUrl, {
+        steps: args.steps,
+        expectOrigin: opts.expectOrigin,
+        expectUrl: opts.expectUrl,
+        domainPolicy: target.domainPolicy,
+        stateDir: cfg.paths.stateDir,
+        cacheKey: target.cacheKey,
+        telemetryFetcher,
+      });
+      return {
+        ...res,
+        tab_id: target.tabId,
+        session: target.session,
+        profile_dir: target.profile.dir,
+        profile_name: target.profile.name,
+      };
+    },
+
+    async console(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const target = await resolveTelemetryTarget(cfg, opts, { commandHint: "pw_chrome_console" });
+      return await bridgeRpc(target.bridge, "POST", "/telemetry/console", {
+        tabId: target.tabId,
+        session: target.session,
+        onlyErrors: Boolean(args.onlyErrors ?? args.only_errors),
+        pattern: String(args.pattern || ""),
+        clear: Boolean(args.clear),
+        limit: Number(args.limit) > 0 ? Number(args.limit) : 100,
+        enableCapture: true,
+      });
+    },
+
+    async network(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const target = await resolveTelemetryTarget(cfg, opts, { commandHint: "pw_chrome_network" });
+      const statusMinRaw = args.statusMin ?? args.status_min;
+      return await bridgeRpc(target.bridge, "POST", "/telemetry/network", {
+        tabId: target.tabId,
+        session: target.session,
+        urlPattern: String(args.urlPattern ?? args.url_pattern ?? ""),
+        statusMin: statusMinRaw !== undefined && statusMinRaw !== null ? Number(statusMinRaw) : null,
+        failedOnly: Boolean(args.failedOnly ?? args.failed_only),
+        clear: Boolean(args.clear),
+        limit: Number(args.limit) > 0 ? Number(args.limit) : 100,
+        enableCapture: true,
+      });
+    },
+
+    async sessionControl(args = {}) {
+      const cfg = cfgFor(args);
+      const opts = mcpNormalizeOpts(args, defaults);
+      const action = String(args.action || "list").trim().toLowerCase();
+      if (action === "list") {
+        let profile = null;
+        if (opts.profileFlag) {
+          profile = await resolveTargetProfile(opts.profileFlag, cfg, {
+            allowProtected: opts.allowProtected,
+            commandHint: "pw_chrome_session_control",
+          });
+        }
+        const entries = await listAllLiveSessions(cfg, { profile });
+        return {
+          ok: true,
+          count: entries.length,
+          sessions: entries.map(({ bridge, session: s }) => ({
+            profile_dir: bridge.profileDir || "",
+            profile_name: bridge.profileName || bridge.profileDir || "",
+            ...s,
+          })),
+        };
+      }
+
+      const requireLive = ["handoff", "keep", "extend", "policy", "set-policy", "set_policy"].includes(action);
+      const { profile, session, bridge, found } = await resolveSessionTarget(cfg, opts, {
+        commandHint: "pw_chrome_session_control",
+        requireLive,
+      });
+
+      if (action === "handoff") {
+        const payload = { session, closeOnDisconnect: false, background: false, focus: true };
+        if (opts.hasExplicitLabel) payload.label = opts.label;
+        if (opts.idleTimeoutMs !== null) payload.ttlMs = opts.idleTimeoutMs;
+        const res = await bridgeRpc(bridge, "POST", "/session-policy", payload);
+        return {
+          ok: true,
+          action,
+          session,
+          focused: res?.focused !== undefined ? Boolean(res.focused) : res?.focusedTabId != null,
+          focused_tab_id: res?.focusedTabId ?? null,
+          profile_dir: bridge.profileDir || profile?.dir || "",
+        };
+      }
+      if (action === "keep") {
+        const payload = { session };
+        if (opts.idleTimeoutMs !== null) payload.ttlMs = opts.idleTimeoutMs;
+        return await bridgeRpc(bridge, "POST", "/session-keep", payload);
+      }
+      if (action === "extend") {
+        const byRaw = args.by ?? args.deltaMs ?? args.delta_ms ?? args.ttl ?? args.ttlMs ?? args.ttl_ms;
+        const deltaMs = byRaw !== undefined && byRaw !== null && byRaw !== "" ? parseDurationOpt(byRaw, "by") : DEFAULT_EXTEND_BY_MS;
+        if (deltaMs <= 0) die("extend duration must be greater than 0");
+        return await bridgeRpc(bridge, "POST", "/session-extend", { session, deltaMs });
+      }
+      if (action === "policy" || action === "set-policy" || action === "set_policy") {
+        const patch = buildLivePolicyPatch(opts, { isExisting: isProtectedTabMode(found?.session?.mode) });
+        if (!patch) die("set-policy action requires at least one policy field (keepOpen, background, focus, label, ttl, followPopups)");
+        return await syncLiveSessionPolicy(bridge, session, patch);
+      }
+      if (action === "deliverable" || action === "detach" || action === "close") {
+        const deliverable = action === "deliverable" || Boolean(args.deliverable);
+        const explicitClose = action === "close" || Boolean(args.closeTabs ?? args.close_tabs) || opts.keepOpen === false;
+        const explicitKeep = opts.keepOpen === true;
+        const cwd = resolveSessionCwd(cfg, session, found?.session || null);
+        const res = await teardownSession(cfg, {
+          bridge,
+          session,
+          liveRec: found?.session || null,
+          explicitClose,
+          explicitKeep,
+          deliverable,
+          cwd,
+          inherit: false,
+          requireCli: false,
+        });
+        return { ok: true, action, session, ...res };
+      }
+      die(`unknown session_control action: ${action} (expected: list, handoff, keep, extend, set-policy, detach, deliverable, close)`);
+    },
+  };
+}
+
+async function cmdMcp(argv) {
+  const opts = parseFlags(argv, [...OPT_GROUPS.browser, "allowProtected"], {
+    usage: "usage: pw-chrome mcp [--browser CH] [--user-data-dir DIR] [--allow-protected]",
+  });
+  if (opts.help) return;
+  const cfg = loadConfig({ browserOverride: opts.browser, userDataDirOverride: opts.userDataDir });
+  const bridgeSt = bridgeInstallStatus({ browser: cfg.browser, dataDir: cfg.paths.dataDir });
+  const version = resolveExpectedExtVersion(bridgeSt) || "0.5.0";
+  const { runStdioMcpServer } = await import("./lib/mcp-server.mjs");
+  await runStdioMcpServer({
+    version,
+    toolsImpl: createMcpToolsImpl({
+      browser: opts.browser,
+      userDataDir: opts.userDataDir,
+      allowProtected: opts.allowProtected,
+    }),
+  });
 }
 
 async function cmdSessions(argv) {
@@ -2389,7 +3741,7 @@ async function cmdConfigure(argv) {
     const a = argv[i];
     if (a === "-h" || a === "--help") {
       console.log(
-        "usage: pw-chrome configure [--default-profile P] [--protect P] [--unprotect P] [--temp-ttl DUR] [--keep-ttl DUR] [--ttl DUR] [--browser CH] [--user-data-dir DIR] [--background BOOL] [--allow-browser-state-mutation BOOL] [--config FILE] [--write]"
+        "usage: pw-chrome configure [--default-profile P] [--protect P] [--unprotect P] [--deny-domains LIST] [--allow-domains LIST] [--temp-ttl DUR] [--keep-ttl DUR] [--ttl DUR] [--browser CH] [--user-data-dir DIR] [--background BOOL] [--allow-browser-state-mutation BOOL] [--config FILE] [--write]"
       );
       return;
     }
@@ -2448,6 +3800,30 @@ async function cmdConfigure(argv) {
       case "--allow-browser-state-mutation": {
         const r = takeFlagValue(argv, i, name);
         updates.allow_browser_state_mutation = parseBool(r.val, "--allow-browser-state-mutation");
+        i = r.next;
+        break;
+      }
+      case "--deny-domains":
+      case "--deny-domain": {
+        const r = takeFlagValue(argv, i, name);
+        const clean = ensureSingleLine(name, r.val);
+        const items = normalizeDomainRuleList(clean);
+        updates.denied_domains =
+          items.length === 0 && clean === ""
+            ? []
+            : normalizeDomainRuleList([...(updates.denied_domains || []), ...items]);
+        i = r.next;
+        break;
+      }
+      case "--allow-domains":
+      case "--allow-domain": {
+        const r = takeFlagValue(argv, i, name);
+        const clean = ensureSingleLine(name, r.val);
+        const items = normalizeDomainRuleList(clean);
+        updates.allowed_domains =
+          items.length === 0 && clean === ""
+            ? []
+            : normalizeDomainRuleList([...(updates.allowed_domains || []), ...items]);
         i = r.next;
         break;
       }
@@ -2947,7 +4323,7 @@ Commands:
   profiles    [--json] [--browser CH] [--user-data-dir DIR]
   sessions    [profile] [--json]
   bridge      <install|status|path|bind|uninstall> [--all-browsers] [options]
-  configure   [--default-profile P] [--protect P] [--unprotect P] [--temp-ttl DUR] [--keep-ttl DUR] [--write]
+  configure   [--default-profile P] [--protect P] [--unprotect P] [--deny-domains LIST] [--allow-domains LIST] [--temp-ttl DUR] [--keep-ttl DUR] [--write]
   install     [--bin-dir DIR]
   uninstall   [--bin-dir DIR]
   tabs        [profile] [--match STR] [--url STR] [--title STR] [--group STR] [--limit N] [--keep-query] [--json]
@@ -2962,6 +4338,13 @@ Commands:
   extend      <profile|@default> [--session NAME] [--by DUR] [--json]
   detach      <profile|@default> [--session NAME] [--close-tabs | --keep-open | --deliverable]
   cleanup     [--conversation ID] [--all] [--close-tabs | --keep-tabs] [--allow-protected]
+  snapshot    [profile] [--session|--tab|--tab-match] [--interactive] [--diff] [--full] [--depth N] [--max-chars N] [--json]
+  text        [profile] [--session|--tab|--tab-match] [--max-chars N] [--json]
+  screenshot  [profile] [--session|--tab|--tab-match] [--output PATH] [--jpeg] [--scale F] [--max-width N] [--region x,y,w,h] [--json]
+  console     [profile] [--session|--tab|--tab-match] [--only-errors] [--pattern RE] [--clear] [--limit N] [--json]
+  network     [profile] [--session|--tab|--tab-match] [--url-pattern RE] [--status-min N] [--failed-only] [--clear] [--limit N] [--json]
+  batch       [profile] [--session|--tab|--tab-match] (--steps JSON | --file PATH) [--json]
+  mcp         [--browser CH] [--user-data-dir DIR] [--allow-protected]
 
 Common Options:
   --profile/-p NAME     Target browser profile (display name, dir name, or @default)
@@ -2971,6 +4354,7 @@ Common Options:
   --label TEXT          Short task description displayed in the PW Browser Bridge popup
   --tab ID|IDX          Attach silently to a single existing tab (never auto-closed)
   --tab-match STR       Attach silently to the first existing tab matching title/URL substring
+  --follow-popups       Track popup/child tabs opened by an existing-tab session (never auto-closes user tabs)
   --resume              Re-adopt a unique grey orphaned Tab Group matching --session
   --foreground          Bring tab to foreground (implies --keep-open)
   --background          Silent background attach (default)
@@ -2979,6 +4363,10 @@ Common Options:
   --close-on-stop       Close temporary session tabs on detach/expiry (alias: --no-keep-open)
   --deliverable         (detach) Ungroup tabs and leave them open with zero grey orphan group
   --by DUR              (extend) Duration to extend live session TTL (default: 15m)
+  --deny-domain RULE    Block matching domain/origin (repeatable; e.g. '*.bank.com')
+  --allow-domain RULE   Restrict navigation to matching domain/origin (repeatable)
+  --expect-origin URL   Fail closed (409) if target tab origin does not match
+  --expect-url PAT      Fail closed (409) if target tab URL does not match prefix or glob
   --allow-protected     Allow protected profile access (alias: --allow-personal)
   --allow-browser-state-mutation
                         Allow destructive profile-wide CDP commands (clearCookies/clearCache/resetPermissions)
@@ -3033,6 +4421,20 @@ export async function main(argv = process.argv.slice(2)) {
       return cmdDetach(rest);
     case "cleanup":
       return cmdCleanup(rest);
+    case "snapshot":
+      return cmdSnapshot(rest);
+    case "text":
+      return cmdText(rest);
+    case "screenshot":
+      return cmdScreenshot(rest);
+    case "console":
+      return cmdConsole(rest);
+    case "network":
+      return cmdNetwork(rest);
+    case "batch":
+      return cmdBatch(rest);
+    case "mcp":
+      return cmdMcp(rest);
     case "stop-hook":
       return cmdStopHookLegacyNoop(rest);
     case "-h":
@@ -3046,7 +4448,7 @@ export async function main(argv = process.argv.slice(2)) {
       return;
     default:
       die(
-        `unknown subcommand: ${sub} (try: doctor, profiles, sessions, bridge, configure, install, tabs, tab-focus, tab-close, tab-new, attach, run, endpoint, handoff, keep, extend, detach, cleanup)`
+        `unknown subcommand: ${sub} (try: doctor, profiles, sessions, bridge, configure, install, tabs, tab-focus, tab-close, tab-new, attach, run, endpoint, handoff, keep, extend, detach, cleanup, snapshot, text, screenshot, console, network, batch, mcp)`
       );
   }
 }
