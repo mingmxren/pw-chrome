@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * Real-pipe full-stack integration test suite for pw-chrome Phase 1.
+ * Real-pipe full-stack integration test suite for pw-chrome.
  *
  * Wires REAL `BridgeServer` (`skills/pw-chrome/scripts/native-host.mjs`) directly to REAL
- * `extension/background.js` (loaded in a VM sandbox) over an actual 4-byte length-prefixed
- * binary Native Messaging pipe (`createNativeMessagingBridge`), with NO fake extension harness.
+ * `extension/background.js` (`createExtensionRuntime` via native ES module import — zero `vm`
+ * sandbox hacks!) over an actual 4-byte length-prefixed binary Native Messaging pipe
+ * (`createNativeMessagingBridge`), with NO fake extension harness.
  */
 
 import assert from "node:assert/strict";
@@ -15,18 +16,16 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const bgPath = path.join(repoRoot, "extension/background.js");
-const bgSource = fs.readFileSync(bgPath, "utf8");
 const cliScript = path.join(repoRoot, "skills/pw-chrome/scripts/pw-chrome.mjs");
 
 const ipcMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/ipc.mjs")).href);
 const sessionMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/session.mjs")).href);
 const hostMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/native-host.mjs")).href);
+const extBgMod = await import(pathToFileURL(path.join(repoRoot, "extension/background.js")).href);
 const cwsMod = await import(pathToFileURL(path.join(repoRoot, "scripts/pack-cws.mjs")).href);
 
 const OPAQUE_CDP_URL_RE = /^ws:\/\/127\.0\.0\.1:\d+\/cdp\/[0-9a-f]{64}$/;
@@ -153,6 +152,7 @@ function makeFakeUserDataDir(tmpRoot, profiles) {
  */
 function createMockChromeWorld({
   initialTabs = [],
+  initialWindows = null,
   downloadsPermission = false,
   userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.7632.110 Safari/537.36",
 } = {}) {
@@ -174,6 +174,9 @@ function createMockChromeWorld({
       },
     ])
   );
+  const windows = new Map(
+    (initialWindows || [{ id: 1, type: "normal", focused: true }]).map((w) => [w.id, { ...w }])
+  );
   const groups = new Map();
   const alarms = new Map();
   const attachedTabs = new Set(); // tabs owned by our extension's chrome.debugger
@@ -183,6 +186,8 @@ function createMockChromeWorld({
   const cancelledDownloadIds = [];
   const cdpHistory = [];
   const focusCalls = [];
+  const windowFocusCalls = [];
+  const ungroupedTabIds = [];
   let nextTabId = 400;
   let nextGroupId = 50;
   let reloadCount = 0;
@@ -191,6 +196,7 @@ function createMockChromeWorld({
     localStore,
     sessionStore,
     tabs,
+    windows,
     groups,
     alarms,
     attachedTabs,
@@ -200,6 +206,8 @@ function createMockChromeWorld({
     cancelledDownloadIds,
     cdpHistory,
     focusCalls,
+    windowFocusCalls,
+    ungroupedTabIds,
     downloadsPermission,
     userAgent,
     nextTabId: () => nextTabId++,
@@ -214,8 +222,8 @@ function createMockChromeWorld({
 }
 
 /**
- * Boots REAL `extension/background.js` in a VM wired via REAL binary-framed Native Messaging pipe
- * (`createNativeMessagingBridge`) to a REAL `BridgeServer`.
+ * Boots REAL `extension/background.js` (`createExtensionRuntime` via native ES module import)
+ * wired via REAL binary-framed Native Messaging pipe (`createNativeMessagingBridge`) to a REAL `BridgeServer`.
  */
 async function startRealPipeStack({
   world,
@@ -246,12 +254,17 @@ async function startRealPipeStack({
 
   const listeners = {
     onMessage: new Set(),
+    onConnect: new Set(),
+    onStartup: new Set(),
+    onInstalled: new Set(),
     onAlarm: new Set(),
     onTabCreated: new Set(),
     onTabUpdated: new Set(),
     onTabActivated: new Set(),
     onTabRemoved: new Set(),
     onGroupRemoved: new Set(),
+    onWindowCreated: new Set(),
+    onWindowFocusChanged: new Set(),
     onWindowRemoved: new Set(),
     onDebuggerEvent: new Set(),
     onDebuggerDetach: new Set(),
@@ -261,6 +274,11 @@ async function startRealPipeStack({
     onDownloadChanged: new Set(),
     onUpdateAvailable: new Set(),
   };
+
+  const makeEvent = (set) => ({
+    addListener: (fn) => set.add(fn),
+    removeListener: (fn) => set.delete(fn),
+  });
 
   const logs = [];
   let activeBridge = null;
@@ -272,7 +290,7 @@ async function startRealPipeStack({
     runtime: {
       id: hostMod.BRIDGE_EXT_ID,
       lastError: null,
-      getManifest: () => ({ version: "0.3.0" }),
+      getManifest: () => ({ version: "0.4.0" }),
       connectNative: () => {
         if (disposed) throw new Error("Specified native messaging host not found.");
         connectNativeCount += 1;
@@ -295,11 +313,11 @@ async function startRealPipeStack({
       reload: () => {
         world.incReload();
       },
-      onMessage: { addListener: (fn) => listeners.onMessage.addListener ? listeners.onMessage.addListener(fn) : listeners.onMessage.add(fn) },
-      onConnect: { addListener: () => {} },
-      onStartup: { addListener: () => {} },
-      onInstalled: { addListener: () => {} },
-      onUpdateAvailable: { addListener: (fn) => listeners.onUpdateAvailable.add(fn) },
+      onMessage: makeEvent(listeners.onMessage),
+      onConnect: makeEvent(listeners.onConnect),
+      onStartup: makeEvent(listeners.onStartup),
+      onInstalled: makeEvent(listeners.onInstalled),
+      onUpdateAvailable: makeEvent(listeners.onUpdateAvailable),
     },
     storage: {
       local: {
@@ -343,7 +361,7 @@ async function startRealPipeStack({
       clear: async (name) => {
         return world.alarms.delete(name);
       },
-      onAlarm: { addListener: (fn) => listeners.onAlarm.add(fn) },
+      onAlarm: makeEvent(listeners.onAlarm),
     },
     permissions: {
       contains: async ({ permissions }) => {
@@ -352,18 +370,12 @@ async function startRealPipeStack({
         }
         return false;
       },
-      onAdded: { addListener: (fn) => listeners.onPermAdded.add(fn) },
-      onRemoved: { addListener: (fn) => listeners.onPermRemoved.add(fn) },
+      onAdded: makeEvent(listeners.onPermAdded),
+      onRemoved: makeEvent(listeners.onPermRemoved),
     },
     downloads: {
-      onCreated: {
-        addListener: (fn) => listeners.onDownloadCreated.add(fn),
-        removeListener: (fn) => listeners.onDownloadCreated.delete(fn),
-      },
-      onChanged: {
-        addListener: (fn) => listeners.onDownloadChanged.add(fn),
-        removeListener: (fn) => listeners.onDownloadChanged.delete(fn),
-      },
+      onCreated: makeEvent(listeners.onDownloadCreated),
+      onChanged: makeEvent(listeners.onDownloadChanged),
       search: async (q = {}) => {
         const all = [...world.downloads.values()];
         if (q.id !== undefined) return all.filter((d) => Number(d.id) === Number(q.id));
@@ -378,8 +390,11 @@ async function startRealPipeStack({
     tabs: {
       query: async (q = {}) => {
         const list = [...world.tabs.values()];
-        if (q.groupId !== undefined) return list.filter((t) => t.groupId === q.groupId);
-        return list;
+        return list.filter((t) => {
+          if (q.groupId !== undefined && t.groupId !== q.groupId) return false;
+          if (q.windowId !== undefined && t.windowId !== q.windowId) return false;
+          return true;
+        });
       },
       get: async (id) => {
         const t = world.tabs.get(Number(id));
@@ -428,44 +443,87 @@ async function startRealPipeStack({
         for (const fn of [...listeners.onTabRemoved]) fn(tid);
       },
       group: async ({ groupId, tabIds }) => {
+        const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+        const firstTab = world.tabs.get(Number(ids[0]));
         const gid = groupId ?? world.nextGroupId();
-        if (!world.groups.has(gid)) world.groups.set(gid, { id: gid, windowId: 1, title: "", color: "blue" });
-        for (const tid of tabIds) {
+        if (!world.groups.has(gid)) {
+          world.groups.set(gid, { id: gid, windowId: firstTab?.windowId ?? 1, title: "", color: "blue" });
+        }
+        for (const tid of ids) {
           const t = world.tabs.get(Number(tid));
           if (t) t.groupId = gid;
         }
         return gid;
       },
-      onCreated: { addListener: (fn) => listeners.onTabCreated.add(fn) },
-      onUpdated: {
-        addListener: (fn) => listeners.onTabUpdated.add(fn),
-        removeListener: (fn) => listeners.onTabUpdated.delete(fn),
+      ungroup: async (tabIds) => {
+        const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+        for (const tid of ids) {
+          const t = world.tabs.get(Number(tid));
+          if (t && t.groupId >= 0) {
+            t.groupId = -1;
+            world.ungroupedTabIds.push(Number(tid));
+          }
+        }
       },
-      onActivated: { addListener: (fn) => listeners.onTabActivated.add(fn) },
-      onRemoved: {
-        addListener: (fn) => listeners.onTabRemoved.add(fn),
-        removeListener: (fn) => listeners.onTabRemoved.delete(fn),
-      },
+      onCreated: makeEvent(listeners.onTabCreated),
+      onUpdated: makeEvent(listeners.onTabUpdated),
+      onActivated: makeEvent(listeners.onTabActivated),
+      onRemoved: makeEvent(listeners.onTabRemoved),
     },
     tabGroups: {
-      get: async (id) => world.groups.get(id),
-      query: async () => [...world.groups.values()],
+      get: async (id) => {
+        const g = world.groups.get(Number(id));
+        if (!g) throw new Error(`No group with id: ${id}`);
+        return g;
+      },
+      query: async (q = {}) =>
+        [...world.groups.values()].filter((g) => {
+          if (q.title !== undefined && g.title !== q.title) return false;
+          if (q.color !== undefined && g.color !== q.color) return false;
+          if (q.windowId !== undefined && g.windowId !== q.windowId) return false;
+          return true;
+        }),
       update: async (id, patch) => {
-        const g = world.groups.get(id);
+        const g = world.groups.get(Number(id));
         if (g) Object.assign(g, patch);
         return g;
       },
-      onRemoved: { addListener: (fn) => listeners.onGroupRemoved.add(fn) },
+      onRemoved: makeEvent(listeners.onGroupRemoved),
     },
     windows: {
-      update: async () => ({}),
+      getAll: async (opts = {}) => {
+        const types = Array.isArray(opts?.windowTypes) ? new Set(opts.windowTypes) : null;
+        return [...world.windows.values()].filter((w) => !types || types.has(w.type || "normal"));
+      },
+      getLastFocused: async (opts = {}) => {
+        const types = Array.isArray(opts?.windowTypes) ? new Set(opts.windowTypes) : null;
+        const list = [...world.windows.values()].filter((w) => !types || types.has(w.type || "normal"));
+        const focused = list.find((w) => w.focused) || list[0];
+        if (!focused) throw new Error("No window found");
+        return focused;
+      },
+      update: async (winId, patch = {}) => {
+        const wid = Number(winId);
+        const w = world.windows.get(wid) || { id: wid, type: "normal", focused: false };
+        world.windows.set(wid, w);
+        if (patch.focused) {
+          world.windowFocusCalls.push(wid);
+          for (const other of world.windows.values()) other.focused = other.id === wid;
+        }
+        Object.assign(w, patch);
+        return w;
+      },
       create: async ({ url, focused }) => {
         const id = world.nextTabId();
-        const t = { id, windowId: 2, index: 0, active: Boolean(focused), title: "New Win", url: url || "about:blank", groupId: -1, discarded: false, status: "complete" };
+        const winId = Math.max(2, ...[...world.windows.keys()], 1) + 1;
+        world.windows.set(winId, { id: winId, type: "normal", focused: Boolean(focused) });
+        const t = { id, windowId: winId, index: 0, active: Boolean(focused), title: "New Win", url: url || "about:blank", groupId: -1, discarded: false, status: "complete" };
         world.tabs.set(id, t);
-        return { id: 2, tabs: [t] };
+        return { id: winId, tabs: [t] };
       },
-      onRemoved: { addListener: (fn) => listeners.onWindowRemoved.add(fn) },
+      onCreated: makeEvent(listeners.onWindowCreated),
+      onFocusChanged: makeEvent(listeners.onWindowFocusChanged),
+      onRemoved: makeEvent(listeners.onWindowRemoved),
     },
     debugger: {
       getTargets: async () => {
@@ -526,38 +584,18 @@ async function startRealPipeStack({
         }
         return {};
       },
-      onEvent: { addListener: (fn) => listeners.onDebuggerEvent.add(fn) },
-      onDetach: { addListener: (fn) => listeners.onDebuggerDetach.add(fn) },
+      onEvent: makeEvent(listeners.onDebuggerEvent),
+      onDetach: makeEvent(listeners.onDebuggerDetach),
     },
   };
 
-  const sandbox = {
-    chrome: mockChrome,
+  const runtime = extBgMod.createExtensionRuntime(mockChrome, {
     crypto,
     navigator: { userAgent: world.userAgent },
-    URL,
-    Uint8Array,
-    TextDecoder,
-    atob,
-    btoa,
     setTimeout: trackedSetTimeout,
     clearTimeout: trackedClearTimeout,
-    console,
-    Date,
-    Map,
-    Set,
-    Promise,
-    JSON,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Array,
-    Object,
-    Error,
-  };
-
-  vm.runInNewContext(bgSource, sandbox, { filename: "extension/background.js" });
+  });
+  runtime.start();
 
   if (autoConnect) {
     await waitUntil(() => activeBridge && activeBridge.server.socketPath && activeBridge.server.binding, {
@@ -577,6 +615,7 @@ async function startRealPipeStack({
     });
 
   return {
+    runtime,
     get server() {
       return activeBridge?.server || null;
     },
@@ -599,6 +638,18 @@ async function startRealPipeStack({
       world.attachedTabs.delete(Number(tabId));
       for (const fn of [...listeners.onDebuggerDetach]) fn({ tabId: Number(tabId) }, reason);
     },
+    fireTabCreated: (tab) => {
+      world.tabs.set(Number(tab.id), tab);
+      for (const fn of [...listeners.onTabCreated]) fn(tab);
+    },
+    fireTabActivated: (windowId, tabId) => {
+      const wid = Number(windowId);
+      const tid = Number(tabId);
+      for (const t of world.tabs.values()) {
+        if (t.windowId === wid) t.active = t.id === tid;
+      }
+      for (const fn of [...listeners.onTabActivated]) fn({ windowId: wid, tabId: tid });
+    },
     fireTabRemoved: (tabId) => {
       const tid = Number(tabId);
       world.tabs.delete(tid);
@@ -608,6 +659,23 @@ async function startRealPipeStack({
     fireTabUpdated: (tabId, changeInfo) => {
       const t = world.tabs.get(Number(tabId));
       for (const fn of [...listeners.onTabUpdated]) fn(Number(tabId), changeInfo, t);
+    },
+    fireGroupRemoved: (group) => {
+      for (const fn of [...listeners.onGroupRemoved]) fn(group);
+    },
+    fireWindowCreated: (win) => {
+      world.windows.set(Number(win.id), { ...win });
+      for (const fn of [...listeners.onWindowCreated]) fn(win);
+    },
+    fireWindowFocusChanged: (windowId) => {
+      const wid = Number(windowId);
+      for (const w of world.windows.values()) w.focused = w.id === wid;
+      for (const fn of [...listeners.onWindowFocusChanged]) fn(wid);
+    },
+    fireWindowRemoved: (windowId) => {
+      const wid = Number(windowId);
+      world.windows.delete(wid);
+      for (const fn of [...listeners.onWindowRemoved]) fn(wid);
     },
     firePermAdded: (perms) => {
       if (perms.includes("downloads")) world.downloadsPermission = true;
@@ -630,6 +698,7 @@ async function startRealPipeStack({
     },
     async dispose() {
       disposed = true;
+      runtime.dispose();
       for (const b of [...connectBridges]) {
         b.disconnect();
         await b.server.close({ pipeAlive: false }).catch(() => {});
@@ -1894,72 +1963,20 @@ process.stdout.write("RAN:" + session + ":" + rest.join(" ") + "\\n");
 // 11. Constant & Guard Parity: extension/background.js <-> skills/pw-chrome/scripts/lib/*
 // ===========================================================================
 await test("[Parity] RESTRICTED_PROTOCOLS, VALID_MODES, GROUP_COLORS, isDebuggableUrl, and CWS preflight match across extension & lib", async () => {
-  // Load background.js constants into a passive sandbox (no boot side effects needed beyond inspecting exports)
-  const stubAdd = () => {};
-  const passiveChrome = {
-    runtime: {
-      id: hostMod.BRIDGE_EXT_ID,
-      getManifest: () => ({ version: "0.3.0" }),
-      connectNative: () => ({ postMessage() {}, disconnect() {}, onMessage: { addListener: stubAdd }, onDisconnect: { addListener: stubAdd } }),
-      onMessage: { addListener: stubAdd },
-      onConnect: { addListener: stubAdd },
-      onStartup: { addListener: stubAdd },
-      onInstalled: { addListener: stubAdd },
-      onUpdateAvailable: { addListener: stubAdd },
-    },
-    storage: { local: { get: async () => ({ pwChromePaused: true }), set: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setBadgeTextColor: async () => {} },
-    alarms: { create: stubAdd, clear: async () => {}, onAlarm: { addListener: stubAdd } },
-    permissions: { contains: async () => false, onAdded: { addListener: stubAdd }, onRemoved: { addListener: stubAdd } },
-    tabs: { query: async () => [], onCreated: { addListener: stubAdd }, onUpdated: { addListener: stubAdd }, onActivated: { addListener: stubAdd }, onRemoved: { addListener: stubAdd } },
-    tabGroups: { onRemoved: { addListener: stubAdd } },
-    windows: { onRemoved: { addListener: stubAdd } },
-    debugger: { getTargets: async () => [], onEvent: { addListener: stubAdd }, onDetach: { addListener: stubAdd } },
-  };
-  const sandbox = {
-    chrome: passiveChrome,
-    crypto,
-    navigator: { userAgent: "ParityTest" },
-    URL,
-    Uint8Array,
-    TextDecoder,
-    atob,
-    btoa,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
-    console,
-    Date,
-    Map,
-    Set,
-    Promise,
-    JSON,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Array,
-    Object,
-    Error,
-  };
-  vm.runInNewContext(
-    `${bgSource}\nglobalThis.__EXPORTS__ = { RESTRICTED_PROTOCOLS, VALID_MODES, GROUP_COLORS, isDebuggableUrl };`,
-    sandbox,
-    { filename: "extension/background.js" }
-  );
-  const ext = sandbox.__EXPORTS__;
+  assert.equal(typeof extBgMod.createExtensionRuntime, "function", "extension/background.js must export createExtensionRuntime with zero side effects");
 
   assert.deepEqual(
-    [...ext.RESTRICTED_PROTOCOLS].sort(),
+    [...extBgMod.RESTRICTED_PROTOCOLS].sort(),
     [...ipcMod.RESTRICTED_PROTOCOLS].sort(),
     "RESTRICTED_PROTOCOLS must match between extension/background.js and lib/ipc.mjs"
   );
   assert.deepEqual(
-    [...ext.VALID_MODES].sort(),
+    [...extBgMod.VALID_MODES].sort(),
     [...sessionMod.VALID_SESSION_MODES].sort(),
     "VALID_MODES must match between extension/background.js and lib/session.mjs"
   );
   assert.deepEqual(
-    [...ext.GROUP_COLORS].sort(),
+    [...extBgMod.GROUP_COLORS].sort(),
     [...sessionMod.SUPPORTED_COLORS].sort(),
     "GROUP_COLORS must match between extension/background.js and lib/session.mjs"
   );
@@ -1988,7 +2005,7 @@ await test("[Parity] RESTRICTED_PROTOCOLS, VALID_MODES, GROUP_COLORS, isDebuggab
   ];
   for (const u of testUrls) {
     assert.equal(
-      ext.isDebuggableUrl(u),
+      extBgMod.isDebuggableUrl(u),
       ipcMod.isDebuggableUrl(u),
       `isDebuggableUrl parity mismatch for ${JSON.stringify(u)}`
     );
@@ -1996,6 +2013,352 @@ await test("[Parity] RESTRICTED_PROTOCOLS, VALID_MODES, GROUP_COLORS, isDebuggab
 
   const cws = cwsMod.validateExtensionForCws(path.join(repoRoot, "extension"));
   assert.equal(cws.ok, true, `CWS preflight failed: ${cws.errors.join("; ")}`);
+});
+
+// ===========================================================================
+// 12. [P1-10] Multi-Window TabGroup Drag Preservation & Same-Window Atomic POST /new
+// ===========================================================================
+await test("[P1-10] Cross-window tabGroups.onRemoved preserves group ownership, tabs.create avoids popups, and POST /new atomically sets keep-open vs temp-group", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-rp-multiwin-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  const world = createMockChromeWorld({
+    initialWindows: [
+      { id: 1, type: "normal", focused: false },
+      { id: 2, type: "normal", focused: false },
+      { id: 3, type: "popup", focused: true },
+    ],
+    initialTabs: [
+      { id: 101, windowId: 1, title: "Normal Win 1", url: "https://w1.test/" },
+      { id: 102, windowId: 2, title: "Normal Win 2", url: "https://w2.test/" },
+      { id: 103, windowId: 3, title: "Focused Popup", url: "https://popup.test/" },
+    ],
+  });
+  const stack = await startRealPipeStack({ world, stateDir, userDataDir });
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    assert.equal(live.length, 1);
+
+    // Atomic POST /new defaults to keep-open (NOT temp-group!) and avoids focused popup window 3
+    const created1 = await hostMod.bridgeRpc(live[0], "POST", "/new", {
+      url: "https://keep.test/1",
+      session: "win-sess",
+      color: "purple",
+    });
+    assert.equal(created1.mode, "keep-open");
+    const tab1 = world.tabs.get(created1.tabId);
+    assert.ok(tab1.windowId === 1 || tab1.windowId === 2, `POST /new must target normal window, got ${tab1.windowId}`);
+    assert.notEqual(tab1.windowId, 3, "POST /new must NEVER create session tabs inside a popup window");
+    const sessSnap1 = (await hostMod.bridgeRpc(live[0], "GET", "/sessions")).sessions.find((s) => s.session === "win-sess");
+    assert.equal(sessSnap1?.mode, "keep-open");
+    assert.equal(sessSnap1?.closeOnDisconnect, false);
+
+    // Simulate cross-window TabGroup drag: Chrome updates group.windowId to the other normal window
+    // and fires tabGroups.onRemoved for the old window while chrome.tabGroups.get(gid) STILL resolves!
+    const gid = created1.groupId;
+    assert.ok(Number.isFinite(gid));
+    const destWinId = tab1.windowId === 1 ? 2 : 1;
+    world.groups.get(gid).windowId = destWinId;
+    tab1.windowId = destWinId;
+    stack.fireGroupRemoved({ id: gid, windowId: tab1.windowId === 1 ? 2 : 1 });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(
+      stack.runtime.store.sessionOfGroup(gid),
+      "win-sess",
+      "cross-window drag must preserve group -> session ownership"
+    );
+    assert.equal(
+      stack.runtime.store.getGroupForWindow("win-sess", destWinId),
+      gid,
+      "cross-window drag must update groupIdsByWindow to destination window"
+    );
+
+    // Subsequent POST /new for same session defaults to destination window destWinId!
+    const created2 = await hostMod.bridgeRpc(live[0], "POST", "/new", {
+      url: "https://keep.test/2",
+      session: "win-sess",
+    });
+    assert.equal(world.tabs.get(created2.tabId).windowId, destWinId, "same-session tabs.create must reuse dragged group's window");
+    assert.equal(world.tabs.get(created2.tabId).groupId, gid);
+
+    // True group removal (group no longer exists in chrome.tabGroups.get) DOES unregister cleanly
+    world.groups.delete(gid);
+    stack.fireGroupRemoved({ id: gid, windowId: destWinId });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(stack.runtime.store.sessionOfGroup(gid), "", "deleted group must be unregistered");
+
+    // Atomic POST /new with closeOnDisconnect: true creates temp-group
+    const createdTemp = await hostMod.bridgeRpc(live[0], "POST", "/new", {
+      url: "https://temp.test/1",
+      session: "temp-new",
+      closeOnDisconnect: true,
+    });
+    assert.equal(createdTemp.mode, "temp-group");
+    const sessTemp = (await hostMod.bridgeRpc(live[0], "GET", "/sessions")).sessions.find((s) => s.session === "temp-new");
+    assert.equal(sessTemp?.mode, "temp-group");
+    assert.equal(sessTemp?.closeOnDisconnect, true);
+  } finally {
+    await stack.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// 13. [P2] Full-Stack session.keep, session.extend, session.deliverable (+ existing-tab guard + popup dismiss), & Multi-Tab session.resume
+// ===========================================================================
+await test("[P2] Real-pipe session.keep, session.extend, session.deliverable (with existing-tab protection & popup.dismissSession), and multi-tab session.resume + ambiguous 409 work end-to-end", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-rp-lifecycle-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  const world = createMockChromeWorld({
+    initialTabs: [
+      { id: 101, title: "User Grouped Tab", url: "https://user.group.test/", groupId: 99 },
+      { id: 811, title: "Grey Multi 1", url: "https://resume.test/1", groupId: 801 },
+      { id: 812, title: "Grey Multi 2", url: "https://resume.test/2", groupId: 801 },
+      { id: 821, title: "Grey Ambig 1", url: "https://ambig.test/1", groupId: 802 },
+      { id: 822, title: "Grey Ambig 2", url: "https://ambig.test/2", groupId: 803 },
+    ],
+  });
+  world.groups.set(99, { id: 99, windowId: 1, title: "User Personal Group", color: "green" });
+  world.groups.set(801, { id: 801, windowId: 1, title: "resume-multi", color: "grey" });
+  world.groups.set(802, { id: 802, windowId: 1, title: "resume-ambig", color: "grey" });
+  world.groups.set(803, { id: 803, windowId: 1, title: "resume-ambig", color: "grey" });
+
+  const stack = await startRealPipeStack({ world, stateDir, userDataDir });
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    assert.equal(live.length, 1);
+
+    // 1. Create temp-group session -> attach over WS -> keep -> extend -> deliverable -> WS close must NOT close tab!
+    const p1 = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      create: true,
+      url: "https://deliver.test/",
+      session: "deliv-sess",
+      closeOnDisconnect: true,
+      color: "blue",
+    });
+    const ws1 = await ipcMod.wsConnect(p1.wsUrl);
+    await wsRpc(ws1, { id: 1, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    assert.ok(world.attachedTabs.has(p1.tabId));
+
+    const kept = await hostMod.bridgeRpc(live[0], "POST", "/session-keep", { session: "deliv-sess", ttlMs: 3600000 });
+    assert.equal(kept.ok, true);
+    assert.equal(kept.session.mode, "keep-open");
+    assert.equal(kept.session.closeOnDisconnect, false);
+
+    const ext = await hostMod.bridgeRpc(live[0], "POST", "/session-extend", { session: "deliv-sess", deltaMs: 1200000 });
+    assert.equal(ext.ok, true);
+    assert.ok(ext.session.userExtendedUntil > Date.now());
+
+    const deliv = await hostMod.bridgeRpc(live[0], "POST", "/session-deliverable", { session: "deliv-sess" });
+    assert.equal(deliv.ok, true);
+    assert.deepEqual(deliv.ungroupedTabs, [p1.tabId]);
+    assert.equal(world.tabs.get(p1.tabId).groupId, -1, "deliverable tab must be ungrouped");
+    assert.equal(world.attachedTabs.has(p1.tabId), false, "deliverable debugger must be detached");
+
+    // Closing the WS after /session-deliverable must NOT close or re-orphan the delivered tab!
+    ws1.close(1000, "cli detach");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(world.tabs.has(p1.tabId), "delivered tab must stay open after WS disconnect");
+
+    // 2. Existing-tab session inside user's personal group: /session-deliverable must NEVER ungroup user's group!
+    const pEx = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      tab: 101,
+      session: "bridge-tab-work-101",
+    });
+    const wsEx = await ipcMod.wsConnect(pEx.wsUrl);
+    await wsRpc(wsEx, { id: 2, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    const delivEx = await hostMod.bridgeRpc(live[0], "POST", "/session-deliverable", { session: "bridge-tab-work-101" });
+    assert.equal(delivEx.ok, true);
+    assert.deepEqual(delivEx.ungroupedTabs, [], "existing-tab deliverable must NEVER ungroup user's group");
+    assert.equal(world.tabs.get(101).groupId, 99, "user's personal tab group must remain intact");
+    wsEx.close(1000, "done");
+    await new Promise((r) => setTimeout(r, 50));
+
+    // 3. Popup popup.dismissSession ungroups kept session and removes card without closing tabs
+    const pPop = await hostMod.bridgeRpc(live[0], "POST", "/new", {
+      url: "https://dismiss.test/",
+      session: "popup-dismiss-sess",
+      color: "cyan",
+    });
+    const dismissRes = await stack.popupReq({ type: "popup.dismissSession", session: "popup-dismiss-sess" });
+    assert.equal(dismissRes.ok, true);
+    assert.deepEqual(dismissRes.ungroupedTabs, [pPop.tabId]);
+    assert.ok(world.tabs.has(pPop.tabId));
+    assert.equal(world.tabs.get(pPop.tabId).groupId, -1);
+
+    // 4. Multi-tab grey group resume: adopts BOTH tabs [811, 812], recolors group, and WS auto-attaches BOTH!
+    const pRes = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      create: true,
+      resume: true,
+      session: "resume-multi",
+      color: "purple",
+      closeOnDisconnect: false,
+    });
+    assert.equal(pRes.resumed, true);
+    assert.equal(pRes.created, false);
+    assert.deepEqual(pRes.tabIds, [811, 812]);
+    assert.equal(world.groups.get(801).color, "purple");
+
+    const wsRes = await ipcMod.wsConnect(pRes.wsUrl);
+    const resEvents = [];
+    wsRes.on("message", (raw) => {
+      const m = JSON.parse(String(raw));
+      if (!m.id) resEvents.push(m);
+    });
+    await wsRpc(wsRes, { id: 10, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    const attachedSids = resEvents
+      .filter((e) => e.method === "Target.attachedToTarget")
+      .map((e) => e.params.sessionId)
+      .sort();
+    assert.deepEqual(attachedSids, ["pw-tab-811", "pw-tab-812"], "multi-tab resumed grey group must auto-attach ALL tabs");
+    const targetsRes = await wsRpc(wsRes, { id: 11, method: "Target.getTargets", params: {} });
+    assert.equal(targetsRes.targetInfos.length, 2);
+    const eval811 = await wsRpc(wsRes, { id: 12, sessionId: "pw-tab-811", method: "Runtime.evaluate", params: { expression: "a" } });
+    const eval812 = await wsRpc(wsRes, { id: 13, sessionId: "pw-tab-812", method: "Runtime.evaluate", params: { expression: "b" } });
+    assert.equal(eval811.result.value, "eval:811:a");
+    assert.equal(eval812.result.value, "eval:812:b");
+    wsRes.close(1000, "done resume");
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 5. Ambiguous (>1 free grey groups) MUST be rejected (HTTP 409) even without requireResume, creating ZERO new tabs!
+    const tabCountBeforeAmbig = world.tabs.size;
+    await assert.rejects(
+      hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+        create: true,
+        resume: true,
+        session: "resume-ambig",
+        color: "orange",
+      }),
+      /ambiguous grey tab groups/i
+    );
+    assert.equal(world.tabs.size, tabCountBeforeAmbig, "ambiguous resume must NOT create a 3rd tab/group");
+    assert.equal(world.groups.get(802).color, "grey");
+    assert.equal(world.groups.get(803).color, "grey");
+
+    // 6. Zero matching grey groups: requireResume=true -> 404; without requireResume -> falls through & creates new tab
+    await assert.rejects(
+      hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+        create: true,
+        resume: true,
+        requireResume: true,
+        session: "resume-missing",
+      }),
+      /no free grey tab group/i
+    );
+    const pFall = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", {
+      create: true,
+      resume: true,
+      session: "resume-missing",
+      closeOnDisconnect: false,
+    });
+    assert.equal(pFall.resumed, false);
+    assert.equal(pFall.created, true);
+  } finally {
+    await stack.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// 14. [P2] WindowFocusGuard Cross-Session Manual Switch & Standalone Background Popup Window Restore
+// ===========================================================================
+await test("[P2] WindowFocusGuard preserves cross-session manual tab switch and restores normal user window when background session spawns standalone popup window", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-rp-focusguard-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  const world = createMockChromeWorld({
+    initialWindows: [{ id: 1, type: "normal", focused: true }],
+    initialTabs: [{ id: 101, windowId: 1, active: true, title: "User Inbox", url: "https://mail.test/" }],
+  });
+  const stack = await startRealPipeStack({ world, stateDir, userDataDir });
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    assert.equal(live.length, 1);
+
+    // Create two background sessions sess-a and sess-b in window 1
+    const sA = await hostMod.bridgeRpc(live[0], "POST", "/new", {
+      url: "https://a.test/",
+      session: "sess-a",
+      background: true,
+    });
+    const sB = await hostMod.bridgeRpc(live[0], "POST", "/new", {
+      url: "https://b.test/",
+      session: "sess-b",
+      background: true,
+    });
+
+    // Part A: User manually switches from User Inbox (101) to sess-b's tab (sB.tabId) while sess-a is background.
+    // Then sess-a opens a child popup tab (700) in window 1 and Chrome activates it -> MUST restore sB.tabId (NOT 101)!
+    stack.fireTabActivated(1, sB.tabId);
+    world.focusCalls.length = 0;
+    const childSameWin = {
+      id: 700,
+      windowId: 1,
+      openerTabId: sA.tabId,
+      index: 3,
+      active: true,
+      title: "SessA Child",
+      url: "https://a.test/child",
+      groupId: -1,
+    };
+    stack.fireTabActivated(1, 700);
+    stack.fireTabCreated(childSameWin);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      world.focusCalls.at(-1),
+      sB.tabId,
+      "cross-session manual switch must restore user's chosen sess-b tab instead of older non-session tab"
+    );
+
+    // Part B: User is focused on normal window 1 (viewing User Inbox 101).
+    // Background session sess-a spawns a standalone popup window (windowId=4, type="popup") ->
+    // WindowFocusGuard MUST restore normal window 1 via chrome.windows.update(1, { focused: true })!
+    stack.fireTabActivated(1, 101);
+    stack.fireWindowFocusChanged(1);
+    world.windowFocusCalls.length = 0;
+    stack.fireWindowCreated({ id: 4, type: "popup", focused: true });
+    stack.fireWindowFocusChanged(4);
+    stack.fireTabCreated({
+      id: 701,
+      windowId: 4,
+      openerTabId: sA.tabId,
+      index: 0,
+      active: true,
+      title: "Background OAuth Popup",
+      url: "https://a.test/popup",
+      groupId: -1,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(
+      world.windowFocusCalls.includes(1),
+      "background session standalone popup window must restore focus to user's previous normal window 1"
+    );
+
+    // Part C: User manually opens & focuses a normal window 5 (no background opener) -> MUST NOT snap back to window 1!
+    world.windowFocusCalls.length = 0;
+    stack.fireWindowCreated({ id: 5, type: "normal", focused: true });
+    stack.fireWindowFocusChanged(5);
+    stack.fireTabCreated({
+      id: 702,
+      windowId: 5,
+      index: 0,
+      active: true,
+      title: "User New Window",
+      url: "https://user-new.test/",
+      groupId: -1,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      world.windowFocusCalls.length,
+      0,
+      "user-initiated new normal window must NOT have focus stolen back to window 1"
+    );
+  } finally {
+    await stack.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 console.log(`\nAll ${passed} Real-Pipe Integration tests passed!`);
