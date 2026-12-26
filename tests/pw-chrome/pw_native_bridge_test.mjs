@@ -10,7 +10,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
 const brokerMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/ipc.mjs")).href);
+const browsersMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/lib/browsers.mjs")).href);
 const hostMod = await import(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/native-host.mjs")).href);
+const extBgMod = await import(pathToFileURL(path.join(repoRoot, "extension/background.js")).href);
 const cwsMod = await import(pathToFileURL(path.join(repoRoot, "scripts/pack-cws.mjs")).href);
 const cliScript = path.join(repoRoot, "skills/pw-chrome/scripts/pw-chrome.mjs");
 
@@ -380,7 +382,7 @@ await test("extension lives at repo root (not inside skill), has v0.2.0 alarms +
   const manifestPath = path.join(repoRoot, "extension/manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "0.3.0");
+  assert.equal(manifest.version, "0.4.0");
   assert.ok(!manifest.host_permissions, "should not request host_permissions / <all_urls>");
   assert.ok(manifest.permissions.includes("debugger"));
   assert.ok(manifest.permissions.includes("nativeMessaging"));
@@ -1091,10 +1093,8 @@ await test("BridgeServer auto-binds profile, lists 200 tabs with 0 attach, and i
   }
 });
 
-// 4b. Extension Service Worker (extension/background.js) direct lifecycle, provenance, Keep/+15m/Close, and chrome.alarms TTL sweep
+// 4b. Extension Service Worker (extension/background.js) direct ESM runtime lifecycle, provenance, Keep/+15m/Close, and chrome.alarms TTL sweep
 await test("extension/background.js tracks provenance, handles Keep/+15m/Close, refuses closing existing-tab, and sweeps expired TTLs via chrome.alarms", async () => {
-  const vm = await import("node:vm");
-  const bgSource = fs.readFileSync(path.join(repoRoot, "extension/background.js"), "utf8");
 
   const localStore = {};
   const sessionStore = {};
@@ -1133,7 +1133,7 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     runtime: {
       id: hostMod.BRIDGE_EXT_ID,
       lastError: null,
-      getManifest: () => ({ version: "0.3.0" }),
+      getManifest: () => ({ version: "0.4.0" }),
       connectNative: () => ({
         postMessage: (m) => hostOutbox.push(m),
         disconnect: () => {},
@@ -1309,27 +1309,12 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
     },
   };
 
-  const sandbox = {
-    chrome: mockChrome,
+  const runtime = extBgMod.createExtensionRuntime(mockChrome, {
     crypto,
     navigator: { userAgent: "TestChrome/130" },
-    setTimeout,
-    clearTimeout,
-    console,
-    Date,
-    Map,
-    Set,
-    Promise,
-    JSON,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Array,
-    Object,
-    Error,
-  };
-  vm.runInNewContext(bgSource, sandbox, { filename: "extension/background.js" });
+  });
+  runtime.start();
+  try {
   await new Promise((r) => setTimeout(r, 30));
 
   let reqId = 1;
@@ -1715,6 +1700,9 @@ await test("extension/background.js tracks provenance, handles Keep/+15m/Close, 
   await popupReq({ type: "popup.closeSession", session: "temp-ui" });
   assert.ok(!tabs.has(created.tabId));
   assert.equal(alarms.size, 0, "alarms must be cleared when no active sessions remain");
+  } finally {
+    runtime.dispose();
+  }
 });
 
 // 5. CLI integration: bridge install/status/uninstall + pw-chrome tabs Test + guardrails
@@ -1831,6 +1819,490 @@ await test("CLI bridge install/status/uninstall and per-profile tabs routing wor
     assert.equal(un.status, 0, un.stderr);
     assert.equal(fs.existsSync(meta.manifestPath), false);
     assert.equal(fs.existsSync(meta.launcherPath), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// 6. Virtual sessionId multiplexing & Target.createTarget mid-dispose orphan cleanup
+await test("Virtual sessionId multiplexing routes commands, fans out tab events cleanly, preserves debugger on secondary/primary detach, and closes orphan tabs on mid-flight dispose", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-bridge-vsess-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const userDataDir = makeFakeUserDataDir(tmpRoot, [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+
+  let attachDelayMs = 0;
+  let createTabDeferred = null;
+  const closedTabs = [];
+  const detachedTabs = [];
+  let harness = null;
+
+  const server = new hostMod.BridgeServer({
+    sendExtensionMessage: (msg) => {
+      if (msg.type === "req" && msg.method === "cdp.attach" && attachDelayMs > 0) {
+        const delay = attachDelayMs;
+        setTimeout(() => void harness.handleFromHost(msg), delay);
+        return;
+      }
+      if (msg.type === "req" && msg.method === "cdp.detach") {
+        detachedTabs.push(Number(msg.params?.tabId));
+      }
+      if (msg.type === "req" && msg.method === "tabs.close") {
+        for (const tid of msg.params?.tabIds || []) closedTabs.push(Number(tid));
+      }
+      if (msg.type === "req" && msg.method === "tabs.create" && createTabDeferred) {
+        const d = createTabDeferred;
+        createTabDeferred = null;
+        d.onStart(msg);
+        return;
+      }
+      void harness.handleFromHost(msg);
+    },
+    stateDir,
+    browser: "chrome",
+    userDataDir,
+  });
+
+  harness = createFakeExtensionHarness(server, [
+    {
+      tabId: 501,
+      windowId: 1,
+      windowIndex: 0,
+      active: true,
+      title: "Mux Page 1",
+      url: "https://mux.example.test/1",
+      discarded: false,
+      groupId: null,
+      groupTitle: "",
+      groupColor: "",
+    },
+    {
+      tabId: 502,
+      windowId: 1,
+      windowIndex: 1,
+      active: false,
+      title: "Mux Page 2",
+      url: "https://mux.example.test/2",
+      discarded: false,
+      groupId: null,
+      groupTitle: "",
+      groupColor: "",
+    },
+  ]);
+
+  await server.handleExtensionMessage({
+    type: "hello",
+    extVersion: "0.4.0",
+    instanceId: "vsess-bridge-1",
+    binding: { profileDir: "Profile 1", profileName: "Work" },
+    paused: false,
+  });
+
+  try {
+    const live = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir });
+    assert.equal(live.length, 1);
+
+    // Part A: Already-attached secondary attach + fan-out + detach isolation + external detach fan-out
+    const proxyRes = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", { tab: 501 });
+    const ws = await brokerMod.wsConnect(proxyRes.wsUrl);
+    const events = [];
+    ws.on("message", (raw) => {
+      const m = JSON.parse(String(raw));
+      if (!m.id) events.push(m);
+    });
+
+    await wsRpc(ws, { id: 1, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
+    const primaryAttached = events.find((e) => e.method === "Target.attachedToTarget" && e.params?.sessionId === "pw-tab-501");
+    assert.ok(primaryAttached, "primary virtual session pw-tab-501 must attach");
+    const targetId = primaryAttached.params.targetInfo.targetId;
+
+    // Explicit Target.attachToTarget on already-attached tab creates a distinct secondary virtual sessionId
+    const sec1 = await wsRpc(ws, { id: 2, method: "Target.attachToTarget", params: { targetId, flatten: true } });
+    assert.match(sec1.sessionId, /^pw-tab-501-s\d+$/);
+    assert.notEqual(sec1.sessionId, "pw-tab-501");
+    assert.ok(events.some((e) => e.method === "Target.attachedToTarget" && e.params?.sessionId === sec1.sessionId));
+
+    // Commands sent on primary and secondary both route cleanly and reply with their own sessionId
+    const rPrimary = await wsRpc(ws, { id: 3, sessionId: "pw-tab-501", method: "Runtime.evaluate", params: { expression: "1" } });
+    const rSec1 = await wsRpc(ws, { id: 4, sessionId: sec1.sessionId, method: "Runtime.evaluate", params: { expression: "2" } });
+    assert.equal(rPrimary.result.value, "tab=501;sid=root;expr=1");
+    assert.equal(rSec1.result.value, "tab=501;sid=root;expr=2");
+
+    // Tab-level CDP event fans out to BOTH virtual sessions; child OOPIF event emits ONCE; root download emits ONCE
+    events.length = 0;
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 501,
+      cdpSessionId: "",
+      method: "Page.frameNavigated",
+      params: { frame: { id: "F1", url: "https://mux.example.test/1" } },
+    });
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 501,
+      cdpSessionId: "",
+      method: "Target.attachedToTarget",
+      params: { sessionId: "oopif-child-1", targetInfo: { targetId: "OOPIF_1", type: "iframe" }, waitingForDebugger: false },
+    });
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 501,
+      cdpSessionId: "oopif-child-1",
+      method: "Runtime.consoleAPICalled",
+      params: { type: "log", args: [{ value: "hi-iframe" }] },
+    });
+    await server.handleExtensionMessage({
+      type: "cdp.event",
+      tabId: 501,
+      cdpSessionId: "",
+      method: "Page.downloadWillBegin",
+      params: { guid: "g-mux-1", url: "https://mux.example.test/a.bin", suggestedFilename: "a.bin" },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const navEvents = events.filter((e) => e.method === "Page.frameNavigated");
+    assert.deepEqual(
+      navEvents.map((e) => e.sessionId).sort(),
+      ["pw-tab-501", sec1.sessionId].sort(),
+      "tab-level CDP events must fan out to all active virtual sessions"
+    );
+    const childConsoleEvents = events.filter((e) => e.method === "Runtime.consoleAPICalled");
+    assert.equal(childConsoleEvents.length, 1, "child OOPIF event must NOT duplicate across virtual sessions");
+    assert.equal(childConsoleEvents[0].sessionId, "oopif-child-1");
+    const dlEvents = events.filter((e) => e.method === "Browser.downloadWillBegin");
+    assert.equal(dlEvents.length, 1, "root download event must NOT duplicate across virtual sessions");
+    assert.equal(dlEvents[0].sessionId, undefined);
+
+    // Detaching secondary virtual session leaves primary and chrome.debugger intact
+    events.length = 0;
+    const detachBefore = detachedTabs.length;
+    await wsRpc(ws, { id: 5, method: "Target.detachFromTarget", params: { sessionId: sec1.sessionId } });
+    assert.equal(detachedTabs.length, detachBefore, "detaching secondary virtual session must NOT detach chrome.debugger");
+    assert.ok(events.some((e) => e.method === "Target.detachedFromTarget" && e.params?.sessionId === sec1.sessionId));
+    assert.ok(!events.some((e) => e.method === "Target.detachedFromTarget" && e.params?.sessionId === "pw-tab-501"));
+    const rAfterSecDetach = await wsRpc(ws, { id: 6, sessionId: "pw-tab-501", method: "Runtime.evaluate", params: { expression: "still-alive" } });
+    assert.equal(rAfterSecDetach.result.value, "tab=501;sid=root;expr=still-alive");
+
+    // Attach two more virtual sessions (sec2 & sec3), then detach primary: sec2 promoted to primary, debugger stays alive!
+    const sec2 = await wsRpc(ws, { id: 7, method: "Target.attachToTarget", params: { targetId, flatten: true } });
+    const sec3 = await wsRpc(ws, { id: 8, method: "Target.attachToTarget", params: { targetId, flatten: true } });
+    await wsRpc(ws, { id: 9, method: "Target.detachFromTarget", params: { sessionId: "pw-tab-501" } });
+    assert.equal(detachedTabs.length, detachBefore, "primary detach while secondaries remain must keep chrome.debugger alive");
+
+    // Detach sec2 (promoted primary) while sec3 still exists -> sec3 promoted, debugger STILL alive!
+    await wsRpc(ws, { id: 10, method: "Target.detachFromTarget", params: { sessionId: sec2.sessionId } });
+    assert.equal(detachedTabs.length, detachBefore, "promoted primary detach while sec3 remains must keep debugger alive");
+    const rSec3 = await wsRpc(ws, { id: 11, sessionId: sec3.sessionId, method: "Runtime.evaluate", params: { expression: "sec3-ok" } });
+    assert.equal(rSec3.result.value, "tab=501;sid=root;expr=sec3-ok");
+
+    // Attach sec4, then simulate external cdp.detached -> emits Target.detachedFromTarget for ALL remaining virtual sessions
+    const sec4 = await wsRpc(ws, { id: 12, method: "Target.attachToTarget", params: { targetId, flatten: true } });
+    events.length = 0;
+    await server.handleExtensionMessage({ type: "cdp.detached", tabId: 501, reason: "canceled_by_user" });
+    await new Promise((r) => setTimeout(r, 30));
+    const extDetachedSids = events
+      .filter((e) => e.method === "Target.detachedFromTarget")
+      .map((e) => e.params.sessionId)
+      .sort();
+    assert.deepEqual(
+      extDetachedSids,
+      [sec3.sessionId, sec4.sessionId].sort(),
+      "external cdp.detached must emit Target.detachedFromTarget for every active virtual session"
+    );
+    ws.close(1000, "done part A");
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Part B: Concurrent Target.attachToTarget on unattached tab produces distinct virtual sessionIds & last detach releases debugger
+    attachDelayMs = 40;
+    const proxyRes2 = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", { tab: 502 });
+    const ws2 = await brokerMod.wsConnect(proxyRes2.wsUrl);
+    const [attA, attB] = await Promise.all([
+      wsRpc(ws2, { id: 21, method: "Target.attachToTarget", params: { targetId: "tab-502", flatten: true } }),
+      wsRpc(ws2, { id: 22, method: "Target.attachToTarget", params: { targetId: "tab-502", flatten: true } }),
+    ]);
+    attachDelayMs = 0;
+    assert.notEqual(attA.sessionId, attB.sessionId, "concurrent Target.attachToTarget must yield distinct sessionIds");
+    assert.equal(attA.sessionId, "pw-tab-502");
+    assert.match(attB.sessionId, /^pw-tab-502-s\d+$/);
+
+    const detachBeforeLast = detachedTabs.length;
+    await wsRpc(ws2, { id: 23, method: "Target.detachFromTarget", params: { sessionId: attA.sessionId } });
+    assert.equal(detachedTabs.length, detachBeforeLast, "debugger stays attached until last virtual session detaches");
+    await wsRpc(ws2, { id: 24, method: "Target.detachFromTarget", params: { sessionId: attB.sessionId } });
+    assert.equal(detachedTabs.length, detachBeforeLast + 1, "last virtual session detach must release chrome.debugger");
+    assert.equal(detachedTabs.at(-1), 502);
+    ws2.close(1000, "done part B");
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Part C: Target.createTarget mid-flight WS dispose closes the newly created orphan tab cleanly
+    const proxyRes3 = await hostMod.bridgeRpc(live[0], "POST", "/proxy-url", { tab: 501 });
+    const ws3 = await brokerMod.wsConnect(proxyRes3.wsUrl);
+    let capturedCreateMsg = null;
+    const createStarted = new Promise((resolve) => {
+      createTabDeferred = {
+        onStart: (m) => {
+          capturedCreateMsg = m;
+          resolve();
+        },
+      };
+    });
+    ws3.send(JSON.stringify({ id: 31, method: "Target.createTarget", params: { url: "https://orphan.example.test/" } }));
+    await createStarted;
+    // Close WS while tabs.create is still in-flight
+    ws3.close(1000, "client crashed mid-create");
+    await new Promise((r) => setTimeout(r, 50));
+    // Now resolve the delayed tabs.create from extension
+    const tabsBefore = new Set(harness.tabs.keys());
+    await harness.handleFromHost(capturedCreateMsg);
+    await new Promise((r) => setTimeout(r, 80));
+    const newlyCreatedId = [...closedTabs].find((id) => !tabsBefore.has(id));
+    assert.ok(newlyCreatedId, "Target.createTarget completing after WS dispose must immediately close orphan tab");
+    assert.ok(!harness.tabs.has(newlyCreatedId), "orphan tab must be removed from browser");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// 7. Multi-browser channels (13), Chrome vs Edge Profile 1 isolation, win32 named pipes/manifests/.cmd, uninstall preservation, and log rotation
+await test("Multi-browser channels, Chrome vs Edge Profile 1 isolation, win32 named pipes/manifests/launchers, uninstall preservation, and log rotation work", async () => {
+  const expectedChannels = [
+    "chrome",
+    "chrome-beta",
+    "chrome-dev",
+    "chrome-canary",
+    "msedge",
+    "msedge-beta",
+    "msedge-dev",
+    "msedge-canary",
+    "brave",
+    "arc",
+    "chromium",
+    "vivaldi",
+    "opera",
+  ];
+  assert.deepEqual(Object.keys(browsersMod.BROWSER_CHANNELS).sort(), [...expectedChannels].sort());
+  for (const ch of expectedChannels) {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      const env =
+        platform === "win32"
+          ? { USERPROFILE: "C:\\Users\\Alice", LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local", APPDATA: "C:\\Users\\Alice\\AppData\\Roaming" }
+          : { HOME: "/home/alice" };
+      const ud = browsersMod.defaultUserDataDirForBrowser(ch, { platform, env });
+      const mp = browsersMod.nativeMessagingManifestPath(ch, hostMod.BRIDGE_HOST_NAME, { platform, env, dataDir: "C:\\Users\\Alice\\AppData\\Local\\pw-chrome" });
+      assert.ok(ud && ud.length > 5, `${ch}/${platform} userDataDir must be non-empty`);
+      assert.ok(mp && mp.endsWith(".json"), `${ch}/${platform} manifestPath must end with .json`);
+    }
+  }
+
+  // Windows named-pipe bridgePaths & per-browser manifest isolation
+  const winPaths1 = hostMod.bridgePaths("C:\\state", "chrome-1234", { platform: "win32", env: { USERNAME: "Alice" } });
+  const winPaths2 = hostMod.bridgePaths("C:\\state", "msedge-1234", { platform: "win32", env: { USERNAME: "Alice" } });
+  assert.match(winPaths1.socketPath, /^\\\\\.\\pipe\\pw-chrome-alice-[0-9a-f]{16}$/);
+  assert.match(winPaths2.socketPath, /^\\\\\.\\pipe\\pw-chrome-alice-[0-9a-f]{16}$/);
+  assert.notEqual(winPaths1.socketPath, winPaths2.socketPath);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-bridge-multibrowser-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const dataDirPosix = path.join(tmpRoot, "data-posix");
+  const dataDirWin = path.join(tmpRoot, "data-win");
+  const fakeHome = path.join(tmpRoot, "home");
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  // Windows installBridge + per-browser .cmd launchers & manifests + uninstallBridge preservation
+  // Run inside cwd=tmpRoot so path.win32.join backslash paths on POSIX hosts stay strictly inside tmpRoot.
+  const winSub = await new Promise((resolve, reject) => {
+    const script = `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import path from "node:path";
+      import * as hostMod from ${JSON.stringify(pathToFileURL(path.join(repoRoot, "skills/pw-chrome/scripts/native-host.mjs")).href)};
+      const stateDir = ${JSON.stringify(stateDir)};
+      const dataDirWin = ${JSON.stringify(dataDirWin)};
+      const winEnv = { USERPROFILE: ${JSON.stringify(tmpRoot)}, LOCALAPPDATA: ${JSON.stringify(tmpRoot)}, APPDATA: ${JSON.stringify(tmpRoot)} };
+      const winChrome = hostMod.installBridge({ browser: "chrome", stateDir, dataDir: dataDirWin, platform: "win32", env: winEnv });
+      const winEdge = hostMod.installBridge({ browser: "msedge", stateDir, dataDir: dataDirWin, platform: "win32", env: winEnv });
+      assert.ok(winChrome.launcherPath.endsWith("pw-chrome-native-host-chrome.cmd"));
+      assert.ok(winEdge.launcherPath.endsWith("pw-chrome-native-host-msedge.cmd"));
+      assert.notEqual(winChrome.manifestPath, winEdge.manifestPath, "win32 manifests must be per-browser");
+      assert.ok(fs.readFileSync(winChrome.launcherPath, "utf8").includes("@echo off\\r\\n"));
+      assert.ok(fs.readFileSync(winEdge.launcherPath, "utf8").includes("--browser=msedge"));
+      const winUn = hostMod.uninstallBridge({ browser: "chrome", dataDir: dataDirWin, platform: "win32", env: winEnv });
+      assert.ok(winUn.removed.includes(winChrome.manifestPath));
+      assert.equal(fs.existsSync(winChrome.manifestPath), false);
+      assert.equal(fs.existsSync(winChrome.launcherPath), false);
+      assert.equal(fs.existsSync(winEdge.manifestPath), true, "Edge win32 manifest must survive Chrome uninstall");
+      assert.equal(fs.existsSync(winEdge.launcherPath), true, "Edge win32 launcher must survive Chrome uninstall");
+      assert.equal(fs.existsSync(path.join(dataDirWin, "extension", "manifest.json")), true, "shared extension must remain while Edge installed");
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: tmpRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stderr }));
+  });
+  assert.equal(winSub.status, 0, `win32 installBridge sub-check failed: ${winSub.stderr}`);
+
+  // POSIX per-browser installBridge + legacy fallback + uninstall preservation
+  const posixEnv = { HOME: fakeHome, XDG_CONFIG_HOME: path.join(fakeHome, ".config") };
+  const pxChrome = hostMod.installBridge({ browser: "chrome", stateDir, dataDir: dataDirPosix, env: posixEnv });
+  const pxBrave = hostMod.installBridge({ browser: "brave", stateDir, dataDir: dataDirPosix, env: posixEnv });
+  assert.ok(pxChrome.launcherPath.endsWith("pw-chrome-native-host-chrome"));
+  assert.ok(pxBrave.launcherPath.endsWith("pw-chrome-native-host-brave"));
+  assert.notEqual(pxChrome.manifestPath, pxBrave.manifestPath);
+  const pxStatus = hostMod.bridgeInstallStatus({ browser: "brave", dataDir: dataDirPosix, env: posixEnv });
+  assert.equal(pxStatus.installed, true);
+  assert.equal(pxStatus.launcherPath, pxBrave.launcherPath);
+
+  // Live Chrome vs Edge bridges with identical "Profile 1" must NEVER collide!
+  const chromeUd = makeFakeUserDataDir(path.join(tmpRoot, "chrome-root"), [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  const edgeUd = makeFakeUserDataDir(path.join(tmpRoot, "edge-root"), [{ dir: "Profile 1", name: "Work", bridgeInstalled: true }]);
+  let chromeHarness = null;
+  let edgeHarness = null;
+  const chromeSrv = new hostMod.BridgeServer({
+    sendExtensionMessage: (m) => void chromeHarness.handleFromHost(m),
+    stateDir,
+    browser: "chrome",
+    userDataDir: chromeUd,
+  });
+  const edgeSrv = new hostMod.BridgeServer({
+    sendExtensionMessage: (m) => void edgeHarness.handleFromHost(m),
+    stateDir,
+    browser: "msedge",
+    userDataDir: edgeUd,
+  });
+  chromeHarness = createFakeExtensionHarness(chromeSrv, [
+    { tabId: 111, windowId: 1, windowIndex: 0, active: true, title: "Chrome Tab", url: "https://chrome.only/", discarded: false, groupId: null, groupTitle: "", groupColor: "" },
+  ]);
+  edgeHarness = createFakeExtensionHarness(edgeSrv, [
+    { tabId: 222, windowId: 1, windowIndex: 0, active: true, title: "Edge Tab", url: "https://edge.only/", discarded: false, groupId: null, groupTitle: "", groupColor: "" },
+  ]);
+
+  try {
+    await chromeSrv.handleExtensionMessage({
+      type: "hello",
+      extVersion: "0.4.0",
+      instanceId: "iso-chrome-1",
+      binding: { profileDir: "Profile 1", profileName: "Work" },
+      paused: false,
+    });
+    await edgeSrv.handleExtensionMessage({
+      type: "hello",
+      extVersion: "0.4.0",
+      instanceId: "iso-edge-1",
+      binding: { profileDir: "Profile 1", profileName: "Work" },
+      paused: false,
+    });
+
+    const chromeOnly = await hostMod.listLiveBridges(stateDir, { browser: "chrome", userDataDir: chromeUd });
+    const edgeOnly = await hostMod.listLiveBridges(stateDir, { browser: "msedge", userDataDir: edgeUd });
+    assert.equal(chromeOnly.length, 1);
+    assert.equal(chromeOnly[0].instanceId, "iso-chrome-1");
+    assert.equal(edgeOnly.length, 1);
+    assert.equal(edgeOnly[0].instanceId, "iso-edge-1");
+
+    const foundChrome = await hostMod.findBridgeForProfile(stateDir, { dir: "Profile 1", name: "Work" }, { browser: "chrome", userDataDir: chromeUd });
+    const foundEdge = await hostMod.findBridgeForProfile(stateDir, { dir: "Profile 1", name: "Work" }, { browser: "msedge", userDataDir: edgeUd });
+    assert.equal(foundChrome?.instanceId, "iso-chrome-1");
+    assert.equal(foundEdge?.instanceId, "iso-edge-1");
+
+    // Log rotation (rotateLogIfNeeded): under limit no-op; over limit rotates .log -> .log.1
+    const logPath = path.join(tmpRoot, "native-host.log");
+    fs.writeFileSync(logPath, "small\n");
+    assert.equal(hostMod.rotateLogIfNeeded(logPath, 64), false);
+    assert.equal(fs.existsSync(`${logPath}.1`), false);
+    fs.writeFileSync(logPath, "x".repeat(120));
+    assert.equal(hostMod.rotateLogIfNeeded(logPath, 64), true);
+    assert.equal(fs.existsSync(logPath), false);
+    assert.equal(fs.readFileSync(`${logPath}.1`, "utf8").length, 120);
+  } finally {
+    await chromeSrv.close();
+    await edgeSrv.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// 8. scripts/pack-cws.mjs recursive JS scan, PNG IHDR validation, and ZIP preserving extension/lib/*.js
+await test("pack-cws.mjs recursively validates extension/lib/*.js, rejects non-8bit/non-RGBA/interlaced PNG IHDR, and packs lib/*.js into ZIP", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pw-cws-test-"));
+  const extCopy = path.join(tmpRoot, "extension");
+  fs.cpSync(path.join(repoRoot, "extension"), extCopy, { recursive: true });
+
+  const makePng = ({ width = 128, height = 128, bitDepth = 8, colorType = 6, interlace = 0 }) => {
+    const sig = Buffer.from("89504e470d0a1a0a", "hex");
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = bitDepth;
+    ihdr[9] = colorType;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = interlace;
+    const chunk = (type, body) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(body.length, 0);
+      const t = Buffer.from(type, "ascii");
+      const crc = Buffer.alloc(4);
+      return Buffer.concat([len, t, body, crc]);
+    };
+    return Buffer.concat([sig, chunk("IHDR", ihdr), chunk("IEND", Buffer.alloc(0))]);
+  };
+
+  try {
+    // Baseline real extension passes cleanly
+    const clean = cwsMod.validateExtensionForCws(extCopy);
+    assert.equal(clean.ok, true, `clean extension failed CWS preflight: ${clean.errors.join("; ")}`);
+
+    // Forbidden patterns inside nested extension/lib/*.js MUST be caught!
+    const badFile = path.join(extCopy, "lib", "nested-bad.js");
+    fs.writeFileSync(badFile, 'export function bad(el) { el.innerHTML = "<b>x</b>"; }\n');
+    const rInner = cwsMod.validateExtensionForCws(extCopy);
+    assert.equal(rInner.ok, false);
+    assert.ok(rInner.errors.some((e) => e.includes("nested-bad.js") && e.includes(".innerHTML")));
+
+    fs.writeFileSync(badFile, 'export const fn = () => eval("1+1");\n');
+    const rEval = cwsMod.validateExtensionForCws(extCopy);
+    assert.equal(rEval.ok, false);
+    assert.ok(rEval.errors.some((e) => e.includes("nested-bad.js") && e.includes("dynamic code eval")));
+
+    fs.writeFileSync(badFile, 'export const remote = "https://cdn.evil.test/payload.js";\n');
+    const rRemote = cwsMod.validateExtensionForCws(extCopy);
+    assert.equal(rRemote.ok, false);
+    assert.ok(rRemote.errors.some((e) => e.includes("nested-bad.js") && e.includes("remote JS URL")));
+    fs.unlinkSync(badFile);
+
+    // PNG IHDR validation rejects non-8bit, non-RGBA (colorType=2), and interlaced=1 PNGs
+    for (const [label, opts] of [
+      ["16-bit depth", { bitDepth: 16, colorType: 6, interlace: 0 }],
+      ["non-RGBA RGB colorType=2", { bitDepth: 8, colorType: 2, interlace: 0 }],
+      ["interlaced=1", { bitDepth: 8, colorType: 6, interlace: 1 }],
+    ]) {
+      const p = path.join(tmpRoot, `bad-${label.replace(/[^a-z0-9]+/gi, "-")}.png`);
+      fs.writeFileSync(p, makePng(opts));
+      assert.throws(() => cwsMod.inspectPngPadding(p), /unsupported PNG IHDR/i, `${label} must be rejected`);
+    }
+
+    // packCws ZIP preserves extension/lib/*.js directory structure
+    const zipOut = path.join(tmpRoot, "out.zip");
+    const packed = cwsMod.packCws({ outPath: zipOut });
+    assert.ok(fs.existsSync(packed.zipPath) && packed.bytes > 0);
+    const zipBuf = fs.readFileSync(packed.zipPath);
+    for (const entry of [
+      "manifest.json",
+      "background.js",
+      "lib/constants.js",
+      "lib/runtime.js",
+      "lib/session-store.js",
+      "lib/debugger-manager.js",
+      "lib/tab-closer.js",
+      "lib/focus-guard.js",
+      "lib/chunk-reassembler.js",
+    ]) {
+      assert.ok(zipBuf.includes(Buffer.from(entry, "utf8")), `CWS zip must contain ${entry}`);
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
