@@ -298,6 +298,7 @@ function createSessionCardView(sessionName) {
     keepBtn: document.createElement("button"),
     extBtn: document.createElement("button"),
     detachSessionBtn: document.createElement("button"),
+    dismissBtn: document.createElement("button"),
     closeBtn: document.createElement("button"),
   };
 
@@ -355,6 +356,14 @@ function createSessionCardView(sessionName) {
     void runAction(view.detachSessionBtn, { type: "popup.detachSession", session: sessionName });
   });
 
+  view.dismissBtn.type = "button";
+  view.dismissBtn.className = "mini-btn keep hidden";
+  view.dismissBtn.textContent = "Ungroup";
+  view.dismissBtn.title = "Ungroup and dismiss this session card while keeping tabs open";
+  view.dismissBtn.addEventListener("click", () => {
+    void runAction(view.dismissBtn, { type: "popup.dismissSession", session: sessionName });
+  });
+
   view.closeBtn.type = "button";
   view.closeBtn.className = "mini-btn danger hidden";
   view.closeBtn.title = "Detach and close all temporary tabs in this session";
@@ -362,7 +371,7 @@ function createSessionCardView(sessionName) {
     void runAction(view.closeBtn, { type: "popup.closeSession", session: sessionName });
   });
 
-  actions.append(view.keepBtn, view.extBtn, view.detachSessionBtn, view.closeBtn);
+  actions.append(view.keepBtn, view.extBtn, view.detachSessionBtn, view.dismissBtn, view.closeBtn);
   root.appendChild(actions);
   return view;
 }
@@ -448,14 +457,18 @@ function updateSessionCardView(view, s, now) {
   const showKeep = s.mode === "temp-group";
   const showExtend = s.expiresAt !== null && s.expiresAt !== undefined;
   const showDetach = s.mode !== "temp-group" && s.attachedCount > 0;
+  const showDismiss = s.mode === "keep-open" && s.attachedCount === 0;
   const showClose = s.mode !== "existing-tab";
 
   view.keepBtn.classList.toggle("hidden", !showKeep);
   view.extBtn.classList.toggle("hidden", !showExtend);
   view.detachSessionBtn.classList.toggle("hidden", !showDetach);
+  view.dismissBtn.classList.toggle("hidden", !showDismiss);
+  view.dismissBtn.textContent = s.tabGroup === false ? "Dismiss" : "Ungroup";
+  view.dismissBtn.classList.toggle("spacer-right", showDismiss && !showDetach);
   view.closeBtn.classList.toggle("hidden", !showClose);
   view.closeBtn.textContent = s.tabGroup === false ? "Close Tabs" : "Close Group";
-  view.closeBtn.classList.toggle("spacer-right", showClose && !showDetach);
+  view.closeBtn.classList.toggle("spacer-right", showClose && !showDetach && !showDismiss);
 }
 
 function renderSessions(sessions, now) {

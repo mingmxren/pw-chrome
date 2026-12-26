@@ -18,7 +18,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 const extDir = path.join(repoRoot, "extension");
 
-function inspectPngPadding(filePath) {
+export function inspectPngPadding(filePath) {
   const data = fs.readFileSync(filePath);
   if (data.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
     throw new Error(`${filePath}: not a valid PNG`);
@@ -26,18 +26,38 @@ function inspectPngPadding(filePath) {
   let pos = 8;
   let w = 0;
   let h = 0;
+  let bitDepth = -1;
+  let colorType = -1;
+  let interlace = -1;
+  let sawIhdr = false;
   const idatParts = [];
   while (pos < data.length) {
+    if (pos + 12 > data.length) {
+      throw new Error(`${filePath}: truncated PNG chunk`);
+    }
     const len = data.readUInt32BE(pos);
     const type = data.subarray(pos + 4, pos + 8).toString("ascii");
     const body = data.subarray(pos + 8, pos + 8 + len);
     pos += 12 + len;
     if (type === "IHDR") {
+      if (body.length < 13) throw new Error(`${filePath}: invalid PNG IHDR length ${body.length}`);
+      sawIhdr = true;
       w = body.readUInt32BE(0);
       h = body.readUInt32BE(4);
+      bitDepth = body[8];
+      colorType = body[9];
+      interlace = body[12];
     } else if (type === "IDAT") {
       idatParts.push(body);
     }
+  }
+  if (!sawIhdr || w <= 0 || h <= 0) {
+    throw new Error(`${filePath}: missing or invalid PNG IHDR`);
+  }
+  if (bitDepth !== 8 || colorType !== 6 || interlace !== 0) {
+    throw new Error(
+      `${filePath}: unsupported PNG IHDR (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace}; expected 8-bit non-interlaced RGBA)`
+    );
   }
   const raw = zlib.inflateSync(Buffer.concat(idatParts));
   const stride = w * 4;
@@ -118,22 +138,31 @@ export function validateExtensionForCws(dir = extDir) {
     errors.push("host_permissions should remain empty (use minimal permissions)");
   }
 
-  const icon128 = inspectPngPadding(path.join(dir, manifest.icons?.["128"] || "icons/icon-128.png"));
-  if (icon128.width !== 128 || icon128.height !== 128) {
-    errors.push(`icon-128.png must be 128x128, got ${icon128.width}x${icon128.height}`);
-  }
-  const minPad = Math.min(icon128.padLeft, icon128.padRight, icon128.padTop, icon128.padBottom);
-  if (minPad < 14) {
-    errors.push(
-      `icon-128.png transparent padding is ${minPad}px (CWS guideline expects 16px around 96x96 artwork)`
-    );
+  let icon128 = null;
+  try {
+    icon128 = inspectPngPadding(path.join(dir, manifest.icons?.["128"] || "icons/icon-128.png"));
+    if (icon128.width !== 128 || icon128.height !== 128) {
+      errors.push(`icon-128.png must be 128x128, got ${icon128.width}x${icon128.height}`);
+    }
+    const minPad = Math.min(icon128.padLeft, icon128.padRight, icon128.padTop, icon128.padBottom);
+    if (minPad < 14) {
+      errors.push(
+        `icon-128.png transparent padding is ${minPad}px (CWS guideline expects 16px around 96x96 artwork)`
+      );
+    }
+  } catch (err) {
+    errors.push(err?.message || String(err));
   }
 
-  for (const jsName of ["background.js", "popup.js"]) {
-    const src = fs.readFileSync(path.join(dir, jsName), "utf8");
-    if (/\.innerHTML\s*=/.test(src)) errors.push(`${jsName} contains .innerHTML assignment`);
-    if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(src)) errors.push(`${jsName} contains dynamic code eval`);
-    if (/https?:\/\/[^\s"'`]+\.js\b/i.test(src)) errors.push(`${jsName} references remote JS URL`);
+  const jsFiles = collectFiles(dir).filter((f) => /\.(?:m?js)$/i.test(f.rel));
+  if (jsFiles.length === 0) {
+    errors.push("extension directory contains no JS files");
+  }
+  for (const file of jsFiles) {
+    const src = fs.readFileSync(file.full, "utf8");
+    if (/\.innerHTML\s*=/.test(src)) errors.push(`${file.rel} contains .innerHTML assignment`);
+    if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(src)) errors.push(`${file.rel} contains dynamic code eval`);
+    if (/https?:\/\/[^\s"'`]+\.js\b/i.test(src)) errors.push(`${file.rel} references remote JS URL`);
   }
 
   return { ok: errors.length === 0, errors, manifest, icon128 };
