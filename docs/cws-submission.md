@@ -35,6 +35,7 @@ make pack-cws
   - **`tabGroups`**: Required to organize temporary automation tabs into a dedicated colored Tab Group (and turn kept-open groups grey upon detach) so automated tabs stay visually separated from the user's own tabs.
   - **`storage`**: Required to persist a random local instance UUID, profile-identification probe nonce, and user Pause preference in `chrome.storage.local`, plus transient session tab ownership, local caller metadata, and expiry timestamps in in-memory `chrome.storage.session`.
   - **`alarms`**: Required to wake the MV3 Service Worker when a session's idle expiry timer elapses so temporary automation tabs are automatically detached and closed (and kept-open/existing tabs are automatically detached without closing) even after the Service Worker suspends or if the local CLI disconnects unexpectedly.
+  - **`downloads` (optional permission)**: Strictly opt-in via an explicit user click ("Enable") in the extension popup. Used only on the local machine to correlate exact file paths for CLI-triggered downloads and support cancelling them without scanning `~/Downloads`. No download metadata ever leaves the user's device.
 
 - **Remote code certification:** `No, I am not using Remote code`
 - **Data usage disclosures:** Check **Does not collect or use user data** (zero remote transmission, zero analytics, strictly local stdio bridge on the user's own machine) and certify Limited Use compliance.
@@ -67,9 +68,8 @@ This extension is the companion Chrome bridge for the open-source local CLI `pw-
 
 > **Tip:** Attach a 60–90 second unlisted screen recording demonstrating Steps 1 & 2 to accelerate manual review of `debugger` + `nativeMessaging`.
 
-## 5. After Creating the CWS Draft (Adopt Official Store ID)
+## 5. Chrome Web Store Extension ID & Updates
 
-1. Upload `dist/pw-browser-bridge-cws-v0.1.0.zip` in the Chrome Web Store Developer Dashboard (do not publish yet, or submit for review).
-2. Copy the newly assigned **32-character Extension ID** from the dashboard.
-3. Put that ID into `BRIDGE_CWS_EXT_ID` in `skills/pw-chrome/scripts/native-host.mjs` so `pw-chrome bridge install` automatically authorizes both the official Chrome Web Store ID and the unpacked dev ID in `allowed_origins`.
-4. For future CWS updates, you can optionally copy the dashboard's **Package -> View public key** or continue packaging with `make pack-cws` (stripping `"key"` works for both initial upload and updates on CWS).
+1. Upload `dist/pw-browser-bridge-cws-v<version>.zip` in the Chrome Web Store Developer Dashboard (Package -> Upload new package).
+2. The official Chrome Web Store Extension ID (`pnodennfpmfbcaehhnahdhaclfbpngpi`) is already registered in `BRIDGE_CWS_EXT_ID` inside `skills/pw-chrome/scripts/lib/bridge-server.mjs`, so `pw-chrome bridge install` automatically authorizes both the Chrome Web Store ID and the unpacked dev ID in `allowed_origins`.
+3. For future CWS updates, bump `version` in `extension/manifest.json` (and footer version in `extension/popup.html`), update `PRIVACY.md` if any permissions change, and run `make pack-cws` (stripping `"key"` works for both initial upload and updates on CWS).
