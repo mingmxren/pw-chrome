@@ -1602,6 +1602,9 @@ async function captureSmartScreenshotWithClient(
     format: fmt,
     clip: cdpClip,
     fromSurface: true,
+    // Force Chromium's offscreen clipped surface path so background tabs on Linux X11/Xwayland
+    // don't hang waiting for a live SwapChain frame when clip matches the unscaled viewport.
+    captureBeyondViewport: true,
   };
   if (fmt !== "png") {
     captureParams.quality = parsedQuality;

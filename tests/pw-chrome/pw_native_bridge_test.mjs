@@ -2823,6 +2823,7 @@ await test("Phase 3 cdp-tools.mjs (ARIA tree/diff >2000-line fallback, snapshot 
     assert.equal(shotJpeg.coordinate_space, "css_viewport");
     assert.ok(typeof shotJpeg.base64 === "string" && shotJpeg.base64.length > 0);
     assert.equal(capturedShotParams[0].quality, 72);
+    assert.equal(capturedShotParams[0].captureBeyondViewport, true);
     assert.deepEqual(capturedShotParams[0].clip, { x: 10, y: 70, width: 800, height: 400, scale: 0.5 });
 
     const outPng = path.join(tmpRoot, "shot.png");
